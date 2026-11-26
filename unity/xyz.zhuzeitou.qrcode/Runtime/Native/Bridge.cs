@@ -21,6 +21,8 @@ namespace ZZT.QRCode.Native
                 _nativePtr = nativePtr;
             }
 
+            internal bool IsNull => _nativePtr == IntPtr.Zero;
+
             public static NativeDetector Null => new() { _nativePtr = IntPtr.Zero };
         }
 
@@ -32,6 +34,8 @@ namespace ZZT.QRCode.Native
             {
                 _nativePtr = nativePtr;
             }
+
+            internal bool IsNull => _nativePtr == IntPtr.Zero;
         }
 
         [DllImport(DLLName, EntryPoint = "zzt_qrcode_create_detector")]

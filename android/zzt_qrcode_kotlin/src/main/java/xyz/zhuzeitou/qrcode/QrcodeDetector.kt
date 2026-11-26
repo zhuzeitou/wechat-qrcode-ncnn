@@ -94,9 +94,13 @@ class QrcodeDetector : AutoCloseable {
             // Silently ignored — result/error remain at defaults.
         }
 
-        val qrCodeResults = QrcodeResults.parseResult(result, error)
-        NativeLib.releaseResult(result)
-        return qrCodeResults
+        return try {
+            QrcodeResults.parseResult(result, error)
+        } finally {
+            if (result != 0L) {
+                NativeLib.releaseResult(result)
+            }
+        }
     }
 
     /**
@@ -150,9 +154,13 @@ class QrcodeDetector : AutoCloseable {
             // Silently ignored — result/error remain at defaults.
         }
 
-        val qrCodeResults = QrcodeResults.parseResult(result, error)
-        NativeLib.releaseResult(result)
-        return qrCodeResults
+        return try {
+            QrcodeResults.parseResult(result, error)
+        } finally {
+            if (result != 0L) {
+                NativeLib.releaseResult(result)
+            }
+        }
     }
 
     /**
@@ -239,9 +247,13 @@ class QrcodeDetector : AutoCloseable {
             // Silently ignored — result/error remain at defaults.
         }
 
-        val qrCodeResults = QrcodeResults.parseResult(result, error)
-        NativeLib.releaseResult(result)
-        return qrCodeResults
+        return try {
+            QrcodeResults.parseResult(result, error)
+        } finally {
+            if (result != 0L) {
+                NativeLib.releaseResult(result)
+            }
+        }
     }
 
     /**
@@ -301,9 +313,13 @@ class QrcodeDetector : AutoCloseable {
             // Silently ignored — result/error remain at defaults.
         }
 
-        val qrCodeResults = QrcodeResults.parseResult(result, error)
-        NativeLib.releaseResult(result)
-        return qrCodeResults
+        return try {
+            QrcodeResults.parseResult(result, error)
+        } finally {
+            if (result != 0L) {
+                NativeLib.releaseResult(result)
+            }
+        }
     }
 
     /**

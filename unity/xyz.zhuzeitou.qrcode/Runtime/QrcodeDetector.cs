@@ -100,10 +100,17 @@ namespace ZZT.QRCode
         {
             int err = Bridge.DetectAndDecode(_detector, path, out Bridge.NativeResult resultPtr);
 
-            QrcodeResults ret = QrcodeResults.Parse(resultPtr, err);
-            Bridge.ReleaseResult(resultPtr);
-
-            return ret;
+            try
+            {
+                return QrcodeResults.Parse(resultPtr, err);
+            }
+            finally
+            {
+                if (!resultPtr.IsNull)
+                {
+                    Bridge.ReleaseResult(resultPtr);
+                }
+            }
         }
 
         /// <summary>
@@ -138,10 +145,17 @@ namespace ZZT.QRCode
 
             int err = Bridge.DetectAndDecode(_detector, in data[0], data.Length, out Bridge.NativeResult resultPtr);
 
-            QrcodeResults ret = QrcodeResults.Parse(resultPtr, err);
-            Bridge.ReleaseResult(resultPtr);
-
-            return ret;
+            try
+            {
+                return QrcodeResults.Parse(resultPtr, err);
+            }
+            finally
+            {
+                if (!resultPtr.IsNull)
+                {
+                    Bridge.ReleaseResult(resultPtr);
+                }
+            }
         }
 
         /// <summary>
@@ -208,10 +222,17 @@ namespace ZZT.QRCode
             int err = Bridge.DetectAndDecode(_detector, MemoryMarshal.GetReference(pixels),
                 (int)format, width, height, stride, out Bridge.NativeResult resultPtr);
 
-            QrcodeResults ret = QrcodeResults.Parse(resultPtr, err);
-            Bridge.ReleaseResult(resultPtr);
-
-            return ret;
+            try
+            {
+                return QrcodeResults.Parse(resultPtr, err);
+            }
+            finally
+            {
+                if (!resultPtr.IsNull)
+                {
+                    Bridge.ReleaseResult(resultPtr);
+                }
+            }
         }
 
         /// <summary>

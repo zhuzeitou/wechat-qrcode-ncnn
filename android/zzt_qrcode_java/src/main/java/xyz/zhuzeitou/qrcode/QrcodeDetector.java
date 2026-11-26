@@ -106,9 +106,13 @@ public class QrcodeDetector implements AutoCloseable {
         } catch (Exception ignored) {
         }
 
-        QrcodeResults qrCodeResults = QrcodeResults.parseResult(result, error);
-        NativeLib.releaseResult(result);
-        return qrCodeResults;
+        try {
+            return QrcodeResults.parseResult(result, error);
+        } finally {
+            if (result != 0L) {
+                NativeLib.releaseResult(result);
+            }
+        }
     }
 
     /**
@@ -146,9 +150,13 @@ public class QrcodeDetector implements AutoCloseable {
         } catch (Exception ignored) {
         }
 
-        QrcodeResults qrCodeResults = QrcodeResults.parseResult(result, error);
-        NativeLib.releaseResult(result);
-        return qrCodeResults;
+        try {
+            return QrcodeResults.parseResult(result, error);
+        } finally {
+            if (result != 0L) {
+                NativeLib.releaseResult(result);
+            }
+        }
     }
 
     /**
@@ -202,9 +210,13 @@ public class QrcodeDetector implements AutoCloseable {
         } catch (Exception ignored) {
         }
 
-        QrcodeResults qrCodeResults = QrcodeResults.parseResult(result, error);
-        NativeLib.releaseResult(result);
-        return qrCodeResults;
+        try {
+            return QrcodeResults.parseResult(result, error);
+        } finally {
+            if (result != 0L) {
+                NativeLib.releaseResult(result);
+            }
+        }
     }
 
     /**
@@ -244,9 +256,13 @@ public class QrcodeDetector implements AutoCloseable {
         } catch (Exception ignored) {
         }
 
-        QrcodeResults qrCodeResults = QrcodeResults.parseResult(result, error);
-        NativeLib.releaseResult(result);
-        return qrCodeResults;
+        try {
+            return QrcodeResults.parseResult(result, error);
+        } finally {
+            if (result != 0L) {
+                NativeLib.releaseResult(result);
+            }
+        }
     }
 
     /**
