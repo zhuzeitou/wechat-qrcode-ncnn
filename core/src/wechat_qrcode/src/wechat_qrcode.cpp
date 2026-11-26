@@ -111,6 +111,7 @@ vector<string> WeChatQRCode::Impl::decode(const Mat& img,
         return vector<string>();
     }
     vector<string> decode_results;
+    vector<vector<Point2f>> check_points;
     for (const auto& point : candidate_points) {
         Mat cropped_img;
         Align aligner;
@@ -124,12 +125,13 @@ vector<string> WeChatQRCode::Impl::decode(const Mat& img,
         for (auto cur_scale : scale_list) {
             Mat scaled_img =
                 super_resolution_model_->processImageScale(cropped_img, cur_scale, use_nn_sr_);
-            string result;
             DecoderMgr decodemgr;
-            vector<vector<Point2f>> zxing_points, check_points;
-            auto ret = decodemgr.decodeImage(scaled_img, use_nn_detector_, decode_results, zxing_points);
+            vector<string> candidate_results;
+            vector<vector<Point2f>> zxing_points;
+            auto ret = decodemgr.decodeImage(scaled_img, use_nn_detector_, candidate_results, zxing_points);
             if (ret == 0) {
-                for(size_t i = 0; i <zxing_points.size(); i++){
+                const size_t decoded_count = std::min(candidate_results.size(), zxing_points.size());
+                for (size_t i = 0; i < decoded_count; ++i) {
                     vector<Point2f> points_qr = zxing_points[i];
                     for (auto&& pt: points_qr) {
                         pt.x /= cur_scale;
@@ -147,25 +149,28 @@ vector<string> WeChatQRCode::Impl::decode(const Mat& img,
                     }
                     // try to find duplicate qr corners
                     bool isDuplicate = false;
-                    for (const auto &tmp_points: check_points) {
-                        const float eps = 10.f;
-                        for (size_t j = 0; j < tmp_points.size(); j++) {
-                            if (abs(tmp_points[j].x - points_qr[j].x) < eps &&
-                                abs(tmp_points[j].y - points_qr[j].y) < eps) {
-                                isDuplicate = true;
-                            }
-                            else {
-                                isDuplicate = false;
+                    const float eps = 10.f;
+                    for (const auto &tmp_points : check_points) {
+                        if (tmp_points.size() != points_qr.size() || tmp_points.empty()) {
+                            continue;
+                        }
+                        bool all_close = true;
+                        for (size_t j = 0; j < tmp_points.size(); ++j) {
+                            if (std::abs(tmp_points[j].x - points_qr[j].x) >= eps ||
+                                std::abs(tmp_points[j].y - points_qr[j].y) >= eps) {
+                                all_close = false;
                                 break;
                             }
                         }
+                        if (all_close) {
+                            isDuplicate = true;
+                            break;
+                        }
                     }
-                    if (isDuplicate == false) {
+                    if (!isDuplicate) {
+                        decode_results.push_back(std::move(candidate_results[i]));
                         points.push_back(point_to_save);
-                        check_points.push_back(points_qr);
-                    }
-                    else {
-                        decode_results.erase(decode_results.begin() + i, decode_results.begin() + i + 1);
+                        check_points.push_back(std::move(points_qr));
                     }
                 }
                 break;
