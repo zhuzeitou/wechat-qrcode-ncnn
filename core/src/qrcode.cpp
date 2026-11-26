@@ -15,7 +15,6 @@
 
 #include "handle.h"
 #include "logger.h"
-#include "mat.h"
 #include "opencv2/wechat_qrcode.hpp"
 #include "qrcode_result.h"
 #include "simpleocv.h"
@@ -118,6 +117,53 @@ static int bytes_per_pixel(zzt_qrcode_pixel_format_t format) {
             return 4;
         default:
             return 0;
+    }
+}
+
+#if defined(_MSC_VER) || defined(__GNUC__) || defined(__clang__)
+#define ZZT_RESTRICT __restrict
+#else
+#define ZZT_RESTRICT
+#endif
+
+static void copy_gray_pixels(const unsigned char* ZZT_RESTRICT src, int width, int height, size_t src_stride,
+                             unsigned char* ZZT_RESTRICT dst) {
+    const size_t w = static_cast<size_t>(width);
+    const size_t h = static_cast<size_t>(height);
+    if (src_stride == w) {
+        std::memcpy(dst, src, w * h);
+        return;
+    }
+    for (size_t y = 0; y < h; ++y) {
+        std::memcpy(dst + y * w, src + y * src_stride, w);
+    }
+}
+
+template <int Step, int RIdx, int GIdx, int BIdx>
+static void convert_pixels_to_gray(const unsigned char* ZZT_RESTRICT src, int width, int height, size_t src_stride,
+                                   unsigned char* ZZT_RESTRICT dst) {
+    const size_t w = static_cast<size_t>(width);
+    const size_t h = static_cast<size_t>(height);
+    const size_t row_bytes = w * static_cast<size_t>(Step);
+    if (src_stride == row_bytes) {
+        const size_t total = w * h;
+        for (size_t i = 0; i < total; ++i) {
+            const unsigned char* p = src + i * static_cast<size_t>(Step);
+            dst[i] = static_cast<unsigned char>((static_cast<unsigned int>(p[RIdx]) * 77u +
+                                                 static_cast<unsigned int>(p[GIdx]) * 150u +
+                                                 static_cast<unsigned int>(p[BIdx]) * 29u) >> 8);
+        }
+        return;
+    }
+    for (size_t y = 0; y < h; ++y) {
+        const unsigned char* row = src + y * src_stride;
+        unsigned char* out = dst + y * w;
+        for (size_t x = 0; x < w; ++x) {
+            const unsigned char* p = row + x * static_cast<size_t>(Step);
+            out[x] = static_cast<unsigned char>((static_cast<unsigned int>(p[RIdx]) * 77u +
+                                                 static_cast<unsigned int>(p[GIdx]) * 150u +
+                                                 static_cast<unsigned int>(p[BIdx]) * 29u) >> 8);
+        }
     }
 }
 
@@ -444,7 +490,7 @@ zzt_qrcode_detect_and_decode_pixels(zzt_qrcode_detector_h detector, const unsign
             log_warn_pixels("zzt_qrcode_detect_and_decode_pixels", "unsupported pixel format", format, width, height, stride);
             return ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
         }
-        if (stride > 0 && static_cast<long long>(stride) < static_cast<long long>(width) * pixel_stride) {
+        if (stride < 0 || (stride > 0 && static_cast<long long>(stride) < static_cast<long long>(width) * pixel_stride)) {
             log_warn_pixels("zzt_qrcode_detect_and_decode_pixels", "invalid stride", format, width, height, stride);
             return ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
         }
@@ -452,48 +498,40 @@ zzt_qrcode_detect_and_decode_pixels(zzt_qrcode_detector_h detector, const unsign
         cv::Mat img;
         {
             TimingGate prep_timing(ZZT_QRCODE_LOG_LEVEL_VERBOSE);
-            ncnn::Mat::PixelType pixel_type;
-            const unsigned char *actual_pixels = pixels;
-            switch (format) {
-                case ZZT_QRCODE_PIXEL_GRAY:
-                    pixel_type = ncnn::Mat::PIXEL_GRAY;
-                    break;
-                case ZZT_QRCODE_PIXEL_RGB:
-                    pixel_type = ncnn::Mat::PIXEL_RGB2GRAY;
-                    break;
-                case ZZT_QRCODE_PIXEL_BGR:
-                    pixel_type = ncnn::Mat::PIXEL_BGR2GRAY;
-                    break;
-                case ZZT_QRCODE_PIXEL_RGBA:
-                    pixel_type = ncnn::Mat::PIXEL_RGBA2GRAY;
-                    break;
-                case ZZT_QRCODE_PIXEL_BGRA:
-                    pixel_type = ncnn::Mat::PIXEL_BGRA2GRAY;
-                    break;
-                case ZZT_QRCODE_PIXEL_ARGB:
-                    pixel_type = ncnn::Mat::PIXEL_RGBA2GRAY;
-                    actual_pixels = pixels + 1;
-                    break;
-                case ZZT_QRCODE_PIXEL_ABGR:
-                    pixel_type = ncnn::Mat::PIXEL_BGRA2GRAY;
-                    actual_pixels = pixels + 1;
-                    break;
-                default:
-                    // This is unreachable since pixel_stride checks format range, but keep for safety.
-                    log_warn_pixels("zzt_qrcode_detect_and_decode_pixels", "unsupported pixel format", format, width, height,
-                                    stride);
-                    return ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
-            }
-
-            ncnn::Mat ncnn_img;
-            if (stride > 0) {
-                ncnn_img = ncnn::Mat::from_pixels(actual_pixels, pixel_type, width, height, stride);
-            } else {
-                ncnn_img = ncnn::Mat::from_pixels(actual_pixels, pixel_type, width, height);
-            }
-
+            const size_t actual_stride = stride > 0
+                ? static_cast<size_t>(stride)
+                : static_cast<size_t>(width) * static_cast<size_t>(pixel_stride);
             img.create(height, width, CV_8UC1);
-            ncnn_img.to_pixels(img.data, ncnn::Mat::PIXEL_GRAY);
+            if (!img.empty()) {
+                switch (format) {
+                    case ZZT_QRCODE_PIXEL_GRAY:
+                        copy_gray_pixels(pixels, width, height, actual_stride, img.data);
+                        break;
+                    case ZZT_QRCODE_PIXEL_RGB:
+                        convert_pixels_to_gray<3, 0, 1, 2>(pixels, width, height, actual_stride, img.data);
+                        break;
+                    case ZZT_QRCODE_PIXEL_BGR:
+                        convert_pixels_to_gray<3, 2, 1, 0>(pixels, width, height, actual_stride, img.data);
+                        break;
+                    case ZZT_QRCODE_PIXEL_RGBA:
+                        convert_pixels_to_gray<4, 0, 1, 2>(pixels, width, height, actual_stride, img.data);
+                        break;
+                    case ZZT_QRCODE_PIXEL_BGRA:
+                        convert_pixels_to_gray<4, 2, 1, 0>(pixels, width, height, actual_stride, img.data);
+                        break;
+                    case ZZT_QRCODE_PIXEL_ARGB:
+                        convert_pixels_to_gray<4, 1, 2, 3>(pixels, width, height, actual_stride, img.data);
+                        break;
+                    case ZZT_QRCODE_PIXEL_ABGR:
+                        convert_pixels_to_gray<4, 3, 2, 1>(pixels, width, height, actual_stride, img.data);
+                        break;
+                    default:
+                        // This is unreachable since pixel_stride checks format range, but keep for safety.
+                        log_warn_pixels("zzt_qrcode_detect_and_decode_pixels", "unsupported pixel format", format, width, height,
+                                        stride);
+                        return ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
+                }
+            }
 
             if (prep_timing.enabled) {
                 dispatch_log(ZZT_QRCODE_LOG_LEVEL_VERBOSE,

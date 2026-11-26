@@ -454,6 +454,61 @@ int test_timing_and_privacy() {
     EXPECT_EQ(zzt_qrcode_remove_runtime_log_sink(id), ZZT_QRCODE_OK, "remove timing sink");
     return 0;
 }
+
+int test_pixel_formats() {
+    struct FormatCase {
+        zzt_qrcode_pixel_format_t format;
+        int bpp;
+        const char *name;
+    };
+    const FormatCase cases[] = {
+        {ZZT_QRCODE_PIXEL_GRAY, 1, "GRAY"},
+        {ZZT_QRCODE_PIXEL_RGB, 3, "RGB"},
+        {ZZT_QRCODE_PIXEL_BGR, 3, "BGR"},
+        {ZZT_QRCODE_PIXEL_RGBA, 4, "RGBA"},
+        {ZZT_QRCODE_PIXEL_BGRA, 4, "BGRA"},
+        {ZZT_QRCODE_PIXEL_ARGB, 4, "ARGB"},
+        {ZZT_QRCODE_PIXEL_ABGR, 4, "ABGR"},
+    };
+    const struct SizeCase {
+        int width;
+        int height;
+    } sizes[] = {{16, 16}, {9, 7}};
+
+    zzt_qrcode_detector_h detector = zzt_qrcode_create_detector();
+    EXPECT_TRUE(detector != nullptr, "create pixel format detector");
+
+    for (const auto &fmt : cases) {
+        for (const auto &sz : sizes) {
+            std::vector<unsigned char> compact(static_cast<size_t>(sz.width) * static_cast<size_t>(sz.height) * static_cast<size_t>(fmt.bpp), 0x7F);
+            zzt_qrcode_result_h result = nullptr;
+            EXPECT_EQ(zzt_qrcode_detect_and_decode_pixels(detector, compact.data(), fmt.format, sz.width, sz.height, 0, &result),
+                      ZZT_QRCODE_OK, "compact pixel format decode");
+            EXPECT_TRUE(result != nullptr, "compact pixel format result handle");
+            EXPECT_EQ(zzt_qrcode_release_result(result), ZZT_QRCODE_OK, "release compact pixel format result");
+
+            const int padded_stride = sz.width * fmt.bpp + 7;
+            std::vector<unsigned char> padded(static_cast<size_t>(padded_stride) * static_cast<size_t>(sz.height), 0x55);
+            result = nullptr;
+            EXPECT_EQ(zzt_qrcode_detect_and_decode_pixels(detector, padded.data(), fmt.format, sz.width, sz.height, padded_stride, &result),
+                      ZZT_QRCODE_OK, "padded pixel format decode");
+            EXPECT_TRUE(result != nullptr, "padded pixel format result handle");
+            EXPECT_EQ(zzt_qrcode_release_result(result), ZZT_QRCODE_OK, "release padded pixel format result");
+        }
+    }
+
+    const unsigned char sample[64] = {};
+    zzt_qrcode_result_h invalid_result = nullptr;
+    EXPECT_EQ(zzt_qrcode_detect_and_decode_pixels(detector, sample, ZZT_QRCODE_PIXEL_RGBA, 4, 4, -1, &invalid_result),
+              ZZT_QRCODE_ERROR_INVALID_ARGUMENT, "negative stride rejected");
+    EXPECT_EQ(zzt_qrcode_detect_and_decode_pixels(detector, sample, ZZT_QRCODE_PIXEL_RGBA, 4, 4, 15, &invalid_result),
+              ZZT_QRCODE_ERROR_INVALID_ARGUMENT, "undersized stride rejected");
+    EXPECT_EQ(zzt_qrcode_detect_and_decode_pixels(detector, sample, static_cast<zzt_qrcode_pixel_format_t>(99), 4, 4, 0, &invalid_result),
+              ZZT_QRCODE_ERROR_INVALID_ARGUMENT, "invalid pixel format rejected");
+
+    EXPECT_EQ(zzt_qrcode_release_detector(detector), ZZT_QRCODE_OK, "release pixel format detector");
+    return 0;
+}
 }  // namespace
 
 int main() {
@@ -466,6 +521,7 @@ int main() {
     if (int result = test_decode_filter_boundaries()) return result;
     if (int result = test_detector_lifecycle()) return result;
     if (int result = test_timing_and_privacy()) return result;
+    if (int result = test_pixel_formats()) return result;
     std::cout << "All structured logger validation tests passed successfully!\n";
     return 0;
 }
