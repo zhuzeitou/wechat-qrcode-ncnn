@@ -1,5 +1,6 @@
 #include <jni.h>
 #include <malloc.h>
+#include <stdint.h>
 #include <string.h>
 #include <threads.h>
 #include <limits.h>
@@ -197,14 +198,15 @@ jlong zzt_qrcode_detect_and_decode_data_jni(JNIEnv *env, jclass clazz, jlong nat
 }
 
 static zzt_qrcode_result_h
-zzt_qrcode_detect_and_decode_pixels_jni(zzt_qrcode_detector_h detector, unsigned char *pixels, int pixel_len,
-                                        zzt_qrcode_pixel_format_t format, int width, int height, int stride) {
-    if (width <= 0 || height <= 0) {
+zzt_qrcode_detect_and_decode_pixels_jni(zzt_qrcode_detector_h detector, const unsigned char *pixels,
+                                        uint64_t pixel_len, zzt_qrcode_pixel_format_t format,
+                                        int width, int height, int stride) {
+    if (width <= 0 || height <= 0 || stride < 0) {
         last_error = ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
-        return 0;
+        return NULL;
     }
 
-    int bpp = 1;
+    uint64_t bpp = 0;
     switch (format) {
         case ZZT_QRCODE_PIXEL_GRAY:
             bpp = 1;
@@ -219,11 +221,21 @@ zzt_qrcode_detect_and_decode_pixels_jni(zzt_qrcode_detector_h detector, unsigned
         case ZZT_QRCODE_PIXEL_ABGR:
             bpp = 4;
             break;
+        default:
+            last_error = ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
+            return NULL;
     }
 
-    int row_bytes = stride <= 0 ? (width * bpp) : stride;
+    uint64_t min_row_bytes = (uint64_t) width * bpp;
+    if (stride > 0 && (uint64_t) stride < min_row_bytes) {
+        last_error = ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
+        return NULL;
+    }
 
-    if (row_bytes * height > pixel_len) {
+    uint64_t row_bytes = (stride == 0) ? min_row_bytes : (uint64_t) stride;
+    uint64_t required_bytes = (uint64_t) (height - 1) * row_bytes + min_row_bytes;
+
+    if (required_bytes > pixel_len) {
         last_error = ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
         return NULL;
     }
@@ -242,6 +254,10 @@ jlong zzt_qrcode_detect_and_decode_pixels_byte_jni(JNIEnv *env, jclass clazz, jl
     }
 
     jsize data_len = (*env)->GetArrayLength(env, data);
+    if (data_len <= 0) {
+        last_error = ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
+        return 0;
+    }
     jbyte *pixels = (*env)->GetByteArrayElements(env, data, NULL);
 
     if (pixels == NULL) {
@@ -250,7 +266,8 @@ jlong zzt_qrcode_detect_and_decode_pixels_byte_jni(JNIEnv *env, jclass clazz, jl
     }
 
     zzt_qrcode_result_h result = zzt_qrcode_detect_and_decode_pixels_jni((zzt_qrcode_detector_h) native_detector,
-                                                                         (unsigned char *) pixels, (int) data_len,
+                                                                         (const unsigned char *) pixels,
+                                                                         (uint64_t) data_len,
                                                                          format, width, height, stride);
 
     (*env)->ReleaseByteArrayElements(env, data, pixels, JNI_ABORT);
@@ -266,6 +283,10 @@ jlong zzt_qrcode_detect_and_decode_pixels_int_jni(JNIEnv *env, jclass clazz, jlo
     }
 
     jsize data_len = (*env)->GetArrayLength(env, data);
+    if (data_len <= 0) {
+        last_error = ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
+        return 0;
+    }
     jint *pixels = (*env)->GetIntArrayElements(env, data, NULL);
 
     if (pixels == NULL) {
@@ -274,7 +295,8 @@ jlong zzt_qrcode_detect_and_decode_pixels_int_jni(JNIEnv *env, jclass clazz, jlo
     }
 
     zzt_qrcode_result_h result = zzt_qrcode_detect_and_decode_pixels_jni((zzt_qrcode_detector_h) native_detector,
-                                                                         (unsigned char *) pixels, (int) data_len * 4,
+                                                                         (const unsigned char *) pixels,
+                                                                         (uint64_t) data_len * (uint64_t) sizeof(jint),
                                                                          format, width, height, stride);
 
     (*env)->ReleaseIntArrayElements(env, data, pixels, JNI_ABORT);
