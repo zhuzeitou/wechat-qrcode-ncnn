@@ -599,7 +599,7 @@ By default, this project uses a Git submodule to integrate `ncnn` and links it s
 If you wish to use a system-wide `ncnn` or a shared library:
 
 1.  Modify `core/CMakeLists.txt` to enable `find_package(ncnn)` or change the linking logic.
-2.  **Crucial**: Your external `ncnn` **MUST** be compiled with `-DNCNN_SIMPLEOCV=ON`. Otherwise, you will encounter missing symbol errors (e.g., `cv::Mat`).
+2.  **Crucial**: Your external `ncnn` **MUST** be compiled with `-DNCNN_SIMPLEOCV=ON`. Otherwise, you will encounter missing symbol errors (e.g., `cv::Mat`). On Windows, also compile external `ncnn` with `-DSTBI_WINDOWS_UTF8` so UTF-8/UTF-16 file paths work across all code pages.
 
 ## Architecture
 

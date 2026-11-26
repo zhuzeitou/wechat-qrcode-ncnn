@@ -1,12 +1,18 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #include "zzt_qrcode/qrcode.h"
 
@@ -509,6 +515,144 @@ int test_pixel_formats() {
     EXPECT_EQ(zzt_qrcode_release_detector(detector), ZZT_QRCODE_OK, "release pixel format detector");
     return 0;
 }
+
+int test_unicode_paths() {
+    const char suffix_u8[] = "zzt_qr_\xE6\xB5\x8B\xE8\xAF\x95_\xE3\x83\x86\xE3\x82\xB9\xE3\x83\x88_\xF0\x9F\x94\x8D.pgm";
+    const char16_t suffix_u16[] = {
+        u'z', u'z', u't', u'_', u'q', u'r', u'_',
+        0x6D4B, 0x8BD5, u'_',
+        0x30C6, 0x30B9, 0x30C8, u'_',
+        0xD83D, 0xDD0D,
+        u'.', u'p', u'g', u'm', 0
+    };
+
+    std::u16string path_u16;
+    std::vector<char8_t> path_u8;
+
+#ifdef _WIN32
+    wchar_t temp_dir[MAX_PATH + 1] = {};
+    const DWORD temp_len = GetTempPathW(MAX_PATH + 1, temp_dir);
+    EXPECT_TRUE(temp_len > 0 && temp_len <= MAX_PATH, "get windows temp directory");
+    path_u16.assign(reinterpret_cast<const char16_t *>(temp_dir), temp_len);
+    path_u16.append(suffix_u16);
+
+    const int u8_len = WideCharToMultiByte(
+            CP_UTF8, 0, reinterpret_cast<LPCWCH>(path_u16.c_str()), -1, nullptr, 0, nullptr, nullptr);
+    EXPECT_TRUE(u8_len > 0, "measure utf-8 temp path");
+    path_u8.resize(static_cast<size_t>(u8_len), 0);
+    EXPECT_TRUE(WideCharToMultiByte(
+                        CP_UTF8, 0, reinterpret_cast<LPCWCH>(path_u16.c_str()), -1,
+                        reinterpret_cast<LPSTR>(path_u8.data()), u8_len, nullptr, nullptr) > 0,
+                "convert temp path to utf-8");
+#else
+    const char *env_tmp = std::getenv("TMPDIR");
+    std::string dir_u8 = (env_tmp != nullptr && env_tmp[0] != '\0') ? env_tmp : "/tmp";
+    if (dir_u8.back() != '/') dir_u8.push_back('/');
+    const std::string full_u8 = dir_u8 + suffix_u8;
+    path_u8.assign(full_u8.begin(), full_u8.end());
+    path_u8.push_back(0);
+    for (size_t i = 0; i < full_u8.size(); ++i) {
+        const unsigned char b = static_cast<unsigned char>(full_u8[i]);
+        if (b < 0x80u) {
+            path_u16.push_back(b);
+        } else if ((b & 0xE0u) == 0xC0u && i + 1 < full_u8.size()) {
+            const uint32_t cp = ((b & 0x1Fu) << 6) | (static_cast<unsigned char>(full_u8[i + 1]) & 0x3Fu);
+            path_u16.push_back(static_cast<char16_t>(cp));
+            i += 1;
+        } else if ((b & 0xF0u) == 0xE0u && i + 2 < full_u8.size()) {
+            const uint32_t cp = ((b & 0x0Fu) << 12) |
+                                ((static_cast<unsigned char>(full_u8[i + 1]) & 0x3Fu) << 6) |
+                                (static_cast<unsigned char>(full_u8[i + 2]) & 0x3Fu);
+            path_u16.push_back(static_cast<char16_t>(cp));
+            i += 2;
+        } else if ((b & 0xF8u) == 0xF0u && i + 3 < full_u8.size()) {
+            uint32_t cp = ((b & 0x07u) << 18) |
+                          ((static_cast<unsigned char>(full_u8[i + 1]) & 0x3Fu) << 12) |
+                          ((static_cast<unsigned char>(full_u8[i + 2]) & 0x3Fu) << 6) |
+                          (static_cast<unsigned char>(full_u8[i + 3]) & 0x3Fu);
+            cp -= 0x10000u;
+            path_u16.push_back(static_cast<char16_t>(0xD800u | (cp >> 10)));
+            path_u16.push_back(static_cast<char16_t>(0xDC00u | (cp & 0x3FFu)));
+            i += 3;
+        }
+    }
+#endif
+
+    struct TempFileGuard {
+#ifdef _WIN32
+        std::u16string path;
+        ~TempFileGuard() {
+            if (!path.empty()) _wremove(reinterpret_cast<const wchar_t *>(path.c_str()));
+        }
+#else
+        std::string path;
+        ~TempFileGuard() {
+            if (!path.empty()) std::remove(path.c_str());
+        }
+#endif
+    } temp_guard{
+#ifdef _WIN32
+        path_u16
+#else
+        std::string(reinterpret_cast<const char *>(path_u8.data()))
+#endif
+    };
+
+    {
+#ifdef _WIN32
+        FILE *fp = _wfopen(reinterpret_cast<const wchar_t *>(path_u16.c_str()), L"wb");
+#else
+        FILE *fp = std::fopen(reinterpret_cast<const char *>(path_u8.data()), "wb");
+#endif
+        EXPECT_TRUE(fp != nullptr, "create unicode temp pgm file");
+        const char header[] = "P5\n24 24\n255\n";
+        const std::vector<unsigned char> pixels(24 * 24, 0);
+        const size_t wrote_hdr = std::fwrite(header, 1, sizeof(header) - 1, fp);
+        const size_t wrote_px = std::fwrite(pixels.data(), 1, pixels.size(), fp);
+        const int closed = std::fclose(fp);
+        EXPECT_TRUE(wrote_hdr == sizeof(header) - 1 && wrote_px == pixels.size() && closed == 0,
+                    "write unicode temp pgm file");
+    }
+
+    (void) suffix_u8;
+    (void) suffix_u16;
+
+    Capture capture;
+    zzt_qrcode_log_sink_id_t sink_id = 0;
+    auto sink_options = options(&capture, ZZT_QRCODE_LOG_LEVEL_WARN);
+    EXPECT_EQ(zzt_qrcode_add_runtime_log_sink(&sink_options, &sink_id), ZZT_QRCODE_OK, "add unicode path log sink");
+
+    zzt_qrcode_detector_h detector = zzt_qrcode_create_detector();
+    EXPECT_TRUE(detector != nullptr, "create unicode path detector");
+
+    zzt_qrcode_result_h result_u8 = nullptr;
+    EXPECT_EQ(zzt_qrcode_detect_and_decode_path_u8(detector, path_u8.data(), &result_u8),
+              ZZT_QRCODE_OK, "decode unicode path u8");
+    EXPECT_TRUE(result_u8 != nullptr, "unicode path u8 result handle");
+    EXPECT_EQ(zzt_qrcode_release_result(result_u8), ZZT_QRCODE_OK, "release unicode path u8 result");
+
+    zzt_qrcode_result_h result_u16 = nullptr;
+    EXPECT_EQ(zzt_qrcode_detect_and_decode_path_u16(detector, path_u16.c_str(), &result_u16),
+              ZZT_QRCODE_OK, "decode unicode path u16");
+    EXPECT_TRUE(result_u16 != nullptr, "unicode path u16 result handle");
+    EXPECT_EQ(zzt_qrcode_release_result(result_u16), ZZT_QRCODE_OK, "release unicode path u16 result");
+
+    clear(capture);
+    const char16_t lone_high[] = {0xD800, u'S', u'E', u'C', u'R', u'E', u'T', 0};
+    const char16_t lone_low[] = {0xDC00, u'S', u'E', u'C', u'R', u'E', u'T', 0};
+    zzt_qrcode_result_h invalid_result = nullptr;
+    EXPECT_EQ(zzt_qrcode_detect_and_decode_path_u16(detector, lone_high, &invalid_result),
+              ZZT_QRCODE_ERROR_INVALID_ARGUMENT, "reject lone high surrogate utf-16 path");
+    EXPECT_EQ(zzt_qrcode_detect_and_decode_path_u16(detector, lone_low, &invalid_result),
+              ZZT_QRCODE_ERROR_INVALID_ARGUMENT, "reject lone low surrogate utf-16 path");
+    for (const Event &event : snapshot(capture)) {
+        EXPECT_TRUE(!contains(event.message, "SECRET"), "invalid utf-16 log does not leak path");
+    }
+
+    EXPECT_EQ(zzt_qrcode_release_detector(detector), ZZT_QRCODE_OK, "release unicode path detector");
+    EXPECT_EQ(zzt_qrcode_remove_runtime_log_sink(sink_id), ZZT_QRCODE_OK, "remove unicode path log sink");
+    return 0;
+}
 }  // namespace
 
 int main() {
@@ -522,6 +666,7 @@ int main() {
     if (int result = test_detector_lifecycle()) return result;
     if (int result = test_timing_and_privacy()) return result;
     if (int result = test_pixel_formats()) return result;
+    if (int result = test_unicode_paths()) return result;
     std::cout << "All structured logger validation tests passed successfully!\n";
     return 0;
 }

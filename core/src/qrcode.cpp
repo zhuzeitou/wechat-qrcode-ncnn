@@ -4,8 +4,6 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
-#include <filesystem>
-#include <fstream>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -165,6 +163,43 @@ static void convert_pixels_to_gray(const unsigned char* ZZT_RESTRICT src, int wi
                                                  static_cast<unsigned int>(p[BIdx]) * 29u) >> 8);
         }
     }
+}
+
+static bool utf16_to_utf8(const char16_t* src, std::string& out) {
+    out.clear();
+    if (src == nullptr) {
+        return false;
+    }
+    for (size_t i = 0; src[i] != 0; ++i) {
+        uint32_t cp = static_cast<uint16_t>(src[i]);
+        if (cp >= 0xD800u && cp <= 0xDBFFu) {
+            const uint16_t lo = static_cast<uint16_t>(src[i + 1]);
+            if (lo < 0xDC00u || lo > 0xDFFFu) {
+                return false;
+            }
+            cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+            ++i;
+        } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+            return false;
+        }
+
+        if (cp <= 0x7Fu) {
+            out.push_back(static_cast<char>(cp));
+        } else if (cp <= 0x7FFu) {
+            out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else if (cp <= 0xFFFFu) {
+            out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else {
+            out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        }
+    }
+    return true;
 }
 
 }  // namespace
@@ -392,15 +427,11 @@ zzt_qrcode_detect_and_decode_path_u8(zzt_qrcode_detector_h detector, const char8
             return ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
         }
 
-#ifdef __cpp_lib_char8_t
-        std::filesystem::path fs_path(path);
-#else
-        std::filesystem::path fs_path = std::filesystem::u8path(reinterpret_cast<const char*>(path));
-#endif
+        const std::string utf8_path(reinterpret_cast<const char*>(path));
         cv::Mat img;
         {
             TimingGate load_timing(ZZT_QRCODE_LOG_LEVEL_VERBOSE);
-            img = cv::imread(fs_path.string(), cv::IMREAD_GRAYSCALE);
+            img = cv::imread(utf8_path, cv::IMREAD_GRAYSCALE);
             if (load_timing.enabled) {
                 dispatch_log(ZZT_QRCODE_LOG_LEVEL_VERBOSE,
                              "zzt_qrcode_detect_and_decode_path_u8: image load/decode duration: " +
@@ -438,11 +469,15 @@ zzt_qrcode_detect_and_decode_path_u16(zzt_qrcode_detector_h detector, const char
             return ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
         }
 
-        std::filesystem::path fs_path(path);
+        std::string utf8_path;
+        if (!utf16_to_utf8(path, utf8_path)) {
+            log_warn("zzt_qrcode_detect_and_decode_path_u16", "invalid utf-16 path");
+            return ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
+        }
         cv::Mat img;
         {
             TimingGate load_timing(ZZT_QRCODE_LOG_LEVEL_VERBOSE);
-            img = cv::imread(fs_path.string(), cv::IMREAD_GRAYSCALE);
+            img = cv::imread(utf8_path, cv::IMREAD_GRAYSCALE);
             if (load_timing.enabled) {
                 dispatch_log(ZZT_QRCODE_LOG_LEVEL_VERBOSE,
                              "zzt_qrcode_detect_and_decode_path_u16: image load/decode duration: " +
