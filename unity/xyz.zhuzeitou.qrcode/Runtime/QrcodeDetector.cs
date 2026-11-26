@@ -65,6 +65,7 @@ namespace ZZT.QRCode
         }
 
         private Bridge.NativeDetector _detector;
+        private int _disposed;
 
         private static readonly SemaphoreSlim GlobalSemaphore = new(Math.Max(1, Environment.ProcessorCount - 1));
 
@@ -88,7 +89,17 @@ namespace ZZT.QRCode
         /// </summary>
         public void Dispose()
         {
-            Bridge.ReleaseDetector(_detector);
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
+            Bridge.NativeDetector detector = _detector;
+            _detector = Bridge.NativeDetector.Null;
+            if (!detector.IsNull)
+            {
+                Bridge.ReleaseDetector(detector);
+            }
         }
 
         /// <summary>
