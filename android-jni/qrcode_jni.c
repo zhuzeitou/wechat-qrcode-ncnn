@@ -33,7 +33,6 @@ static int g_actual_enabled = 0;
 static int32_t g_desired_level = ZZT_QRCODE_LOG_LEVEL_WARN;
 static int32_t g_actual_level = ZZT_QRCODE_LOG_LEVEL_WARN;
 static int g_transitioning = 0;
-static int g_transition_destroy_owns_completion = 0;
 static int g_unloading = 0;
 static zzt_qrcode_error_t g_log_error = ZZT_QRCODE_OK;
 static thread_local int g_inside_log_callback = 0;
@@ -397,24 +396,11 @@ zzt_qrcode_get_result_points_jni(JNIEnv *env, jclass clazz, jlong native_result,
  * quiescence acknowledgement; it is deliberately separate from registration. */
 static void ZZT_QRCODE_CALLBACK native_log_sink_destroy(void *user_data) {
     NativeLogSinkLifetime *lifetime = (NativeLogSinkLifetime *) user_data;
-    int destroy_owned = 0;
     if (lifetime == NULL || !g_log_mutex_initialized) return;
     mtx_lock(&g_log_mutex);
     lifetime->destroyed = 1;
-    if (g_transitioning && g_log_lifetime == lifetime &&
-        g_transition_destroy_owns_completion) {
-        g_actual_enabled = 0;
-        g_log_sink_id = 0;
-        g_log_lifetime = NULL;
-        g_applied_generation = g_desired_generation;
-        g_transitioning = 0;
-        g_transition_destroy_owns_completion = 0;
-        destroy_owned = 1;
-        cnd_broadcast(&g_log_cv);
-    }
     cnd_broadcast(&g_log_cv);
     mtx_unlock(&g_log_mutex);
-    if (destroy_owned) free(lifetime);
 }
 
 static void ZZT_QRCODE_CALLBACK native_log_callback(
@@ -472,15 +458,16 @@ static void ZZT_QRCODE_CALLBACK native_log_callback(
 static zzt_qrcode_error_t reconcile_log_sink(int enabled, int32_t level) {
     if (!g_log_mutex_initialized) return ZZT_QRCODE_ERROR_INTERNAL;
     mtx_lock(&g_log_mutex);
-    if (enabled != g_desired_enabled || level != g_desired_level) {
-        g_desired_enabled = enabled;
-        g_desired_level = level;
-        ++g_desired_generation;
-    }
     if (level < ZZT_QRCODE_LOG_LEVEL_VERBOSE || level > ZZT_QRCODE_LOG_LEVEL_ERROR) {
         g_log_error = ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
         mtx_unlock(&g_log_mutex);
         return g_log_error;
+    }
+    if (g_unloading) enabled = 0;
+    if (enabled != g_desired_enabled || level != g_desired_level) {
+        g_desired_enabled = enabled;
+        g_desired_level = level;
+        ++g_desired_generation;
     }
     if (g_inside_log_callback) {
         mtx_unlock(&g_log_mutex);
@@ -489,9 +476,9 @@ static zzt_qrcode_error_t reconcile_log_sink(int enabled, int32_t level) {
     while (g_transitioning) cnd_wait(&g_log_cv, &g_log_mutex);
     if (g_actual_enabled == g_desired_enabled &&
         (!g_actual_enabled || g_actual_level == g_desired_level)) {
-        zzt_qrcode_error_t result = g_log_error;
+        g_log_error = ZZT_QRCODE_OK;
         mtx_unlock(&g_log_mutex);
-        return result;
+        return ZZT_QRCODE_OK;
     }
 
     const uint64_t token = ++g_transition_token;
@@ -502,7 +489,6 @@ static zzt_qrcode_error_t reconcile_log_sink(int enabled, int32_t level) {
     NativeLogSinkLifetime *lifetime = NULL;
     int remove = 0, update = 0;
     g_transitioning = 1;
-    g_transition_destroy_owns_completion = 0;
     if (target_enabled && !g_actual_enabled) {
         lifetime = calloc(1, sizeof(*lifetime));
         if (lifetime == NULL) {
@@ -516,7 +502,6 @@ static zzt_qrcode_error_t reconcile_log_sink(int enabled, int32_t level) {
     } else if (!target_enabled && g_actual_enabled) {
         remove = 1;
         lifetime = g_log_lifetime;
-        g_transition_destroy_owns_completion = 0;
     } else {
         update = 1;
     }
@@ -551,12 +536,13 @@ static zzt_qrcode_error_t reconcile_log_sink(int enabled, int32_t level) {
             g_log_lifetime = NULL;
             g_log_sink_id = 0;
             g_actual_enabled = 0;
+        } else if (update && error == ZZT_QRCODE_OK) {
+            g_actual_level = target_level;
         } else if (lifetime != NULL && !remove) {
             free(lifetime);
         }
         if (g_transitioning && token == g_transition_token) {
             g_transitioning = 0;
-            g_transition_destroy_owns_completion = 0;
             cnd_broadcast(&g_log_cv);
         }
         mtx_unlock(&g_log_mutex);
@@ -585,7 +571,6 @@ static zzt_qrcode_error_t reconcile_log_sink(int enabled, int32_t level) {
     g_log_error = error;
     g_applied_generation = generation;
     g_transitioning = 0;
-    g_transition_destroy_owns_completion = 0;
     cnd_broadcast(&g_log_cv);
     mtx_unlock(&g_log_mutex);
     return error;
@@ -615,12 +600,19 @@ jint JNI_OnLoad(JavaVM *vm, void *reserved) {
     g_log_class = (jclass) (*env)->NewGlobalRef(env, cls);
     if (g_log_class != NULL)
         g_log_method = (*env)->GetStaticMethodID(env, g_log_class, "dispatchLog", "(ILjava/lang/String;)V");
-    mtx_unlock(&g_log_mutex);
+    jclass failed_log_class = NULL;
     if (g_log_class == NULL || g_log_method == NULL) {
+        failed_log_class = g_log_class;
+        g_jvm = NULL;
+        g_log_class = NULL;
+        g_log_method = NULL;
+        mtx_unlock(&g_log_mutex);
         if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        if (failed_log_class != NULL) (*env)->DeleteGlobalRef(env, failed_log_class);
         (*env)->DeleteLocalRef(env, cls);
         return JNI_ERR;
     }
+    mtx_unlock(&g_log_mutex);
     JNINativeMethod methods[] = {
             {"createDetector", "()J", (void *) zzt_qrcode_create_detector_jni},
             {"releaseDetector", "(J)V", (void *) zzt_qrcode_release_detector_jni},
@@ -637,7 +629,18 @@ jint JNI_OnLoad(JavaVM *vm, void *reserved) {
     };
     jint result = (*env)->RegisterNatives(env, cls, methods, sizeof(methods) / sizeof(methods[0]));
     (*env)->DeleteLocalRef(env, cls);
-    return result == JNI_OK ? JNI_VERSION_1_6 : JNI_ERR;
+    if (result != JNI_OK) {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        mtx_lock(&g_log_mutex);
+        jclass reg_failed_class = g_log_class;
+        g_jvm = NULL;
+        g_log_class = NULL;
+        g_log_method = NULL;
+        mtx_unlock(&g_log_mutex);
+        if (reg_failed_class != NULL) (*env)->DeleteGlobalRef(env, reg_failed_class);
+        return JNI_ERR;
+    }
+    return JNI_VERSION_1_6;
 }
 
 void JNI_OnUnload(JavaVM *vm, void *reserved) {

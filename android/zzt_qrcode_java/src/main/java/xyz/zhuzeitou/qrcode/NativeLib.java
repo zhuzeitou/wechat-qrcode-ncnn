@@ -108,6 +108,7 @@ public class NativeLib {
             if (desiredLogLevel >= 0 && desiredLogLevel <= 4 &&
                     actualLogEnabled == desiredLogEnabled &&
                     (!actualLogEnabled || actualLogLevel == desiredLogLevel)) {
+                lastLogError = 0;
                 return;
             }
             reconcilingLogSink = true;

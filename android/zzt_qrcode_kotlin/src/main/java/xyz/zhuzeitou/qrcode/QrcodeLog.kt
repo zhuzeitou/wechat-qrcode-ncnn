@@ -119,6 +119,7 @@ object QrcodeLog {
             }
             if (desiredLevel in 0..4 && actualEnabled == desiredEnabled &&
                 (!actualEnabled || actualLevel == desiredLevel)) {
+                lastError = 0
                 return
             }
             reconciling = true
