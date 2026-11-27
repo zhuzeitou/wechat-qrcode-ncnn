@@ -13,7 +13,7 @@
 
 namespace zzt::qrcode {
 namespace {
-constexpr int32_t kNoLogLevel = ZZT_QRCODE_LOG_LEVEL_ERROR + 1;
+constexpr int32_t kNoLogLevel = std::numeric_limits<int32_t>::max();
 thread_local unsigned inside_log_user_code = 0;
 struct UserCodeScope { UserCodeScope() { ++inside_log_user_code; } ~UserCodeScope() { --inside_log_user_code; } };
 enum class RegistrationState { Active, Retiring, Destroying, Destroyed };
@@ -72,14 +72,30 @@ public:
             std::lock_guard<std::mutex> lock(writer_);
             auto old = std::atomic_load(&snapshot_); auto next = std::make_shared<SinkSnapshot>(); next->entries.reserve((old ? old->entries.size() : 0) + 1);
             if (old) for (const auto& e : old->entries) { std::lock_guard<std::mutex> gate(e.registration->mutex); if (e.registration->state == RegistrationState::Active) next->entries.push_back(e); }
-            next->entries.push_back({id, options->min_level, registration}); recompute(*next); std::atomic_store(&snapshot_, std::const_pointer_cast<const SinkSnapshot>(next)); *out = id; return ZZT_QRCODE_OK;
+            next->entries.push_back({id, options->min_level, registration}); publish_snapshot_locked(std::move(next)); *out = id; return ZZT_QRCODE_OK;
         } catch (const std::bad_alloc&) { return ZZT_QRCODE_ERROR_OUT_OF_MEMORY; } catch (...) { return ZZT_QRCODE_ERROR_INTERNAL; }
     }
     zzt_qrcode_error_t remove(uint64_t id) {
         if (!id) return ZZT_QRCODE_ERROR_INVALID_HANDLE;
         std::shared_ptr<SinkRegistration> target;
         { std::lock_guard<std::mutex> lock(writer_); auto current = std::atomic_load(&snapshot_); if (!current) return ZZT_QRCODE_ERROR_INVALID_HANDLE; for (const auto& e : current->entries) if (e.id == id) { target=e.registration; break; } if (!target) return ZZT_QRCODE_ERROR_INVALID_HANDLE;
-          std::lock_guard<std::mutex> gate(target->mutex); if (target->state != RegistrationState::Active) return ZZT_QRCODE_ERROR_INVALID_HANDLE; target->state=RegistrationState::Retiring; }
+          { std::lock_guard<std::mutex> gate(target->mutex); if (target->state != RegistrationState::Active) return ZZT_QRCODE_ERROR_INVALID_HANDLE; target->state=RegistrationState::Retiring; }
+          try {
+              auto next = std::make_shared<SinkSnapshot>();
+              if (current->entries.size() > 1) {
+                  next->entries.reserve(current->entries.size() - 1);
+              }
+              for (const auto& e : current->entries) {
+                  if (e.id == id) continue;
+                  std::lock_guard<std::mutex> gate(e.registration->mutex);
+                  if (e.registration->state == RegistrationState::Active) {
+                      next->entries.push_back(e);
+                  }
+              }
+              publish_snapshot_locked(std::move(next));
+          } catch (...) {
+          }
+        }
         bool destroy=false; { std::lock_guard<std::mutex> gate(target->mutex); destroy=claim_destroy_locked(target); }
         if (destroy) complete_destroy(target);
         if (inside_log_user_code) return ZZT_QRCODE_OK;
@@ -93,26 +109,44 @@ public:
           if (!valid_level(level)) return ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
           auto next=std::make_shared<SinkSnapshot>(); next->entries.reserve(old->entries.size());
           for (auto e: old->entries) { std::lock_guard<std::mutex> gate(e.registration->mutex); if (e.registration->state != RegistrationState::Active) continue; if (e.id == id) e.min_level=level; next->entries.push_back(std::move(e)); }
-          recompute(*next); std::atomic_store(&snapshot_, std::const_pointer_cast<const SinkSnapshot>(next)); return ZZT_QRCODE_OK;
+          publish_snapshot_locked(std::move(next)); return ZZT_QRCODE_OK;
         } catch (const std::bad_alloc&) { return ZZT_QRCODE_ERROR_OUT_OF_MEMORY; } catch (...) { return ZZT_QRCODE_ERROR_INTERNAL; }
     }
-    bool can_log(zzt_qrcode_log_level_t level) const { auto value=std::atomic_load(&snapshot_); return value && static_cast<int32_t>(level) >= value->min_level; }
+    bool can_log(zzt_qrcode_log_level_t level) const noexcept {
+        return static_cast<int32_t>(level) >= min_level_.load(std::memory_order_acquire);
+    }
     std::shared_ptr<const SinkSnapshot> snapshot() const { return std::atomic_load(&snapshot_); }
-    void retire_all() noexcept { auto current=std::atomic_load(&snapshot_); if (!current) return; for (const auto& e: current->entries) { bool destroy=false; { std::lock_guard<std::mutex> gate(e.registration->mutex); if (e.registration->state == RegistrationState::Active) e.registration->state=RegistrationState::Retiring; destroy=claim_destroy_locked(e.registration); } if (destroy) complete_destroy(e.registration); } }
+    void retire_all() noexcept {
+        std::shared_ptr<const SinkSnapshot> current;
+        {
+            std::lock_guard<std::mutex> lock(writer_);
+            current = std::atomic_exchange(&snapshot_, std::shared_ptr<const SinkSnapshot>{});
+            min_level_.store(kNoLogLevel, std::memory_order_release);
+        }
+        if (!current) return;
+        for (const auto& e: current->entries) { bool destroy=false; { std::lock_guard<std::mutex> gate(e.registration->mutex); if (e.registration->state == RegistrationState::Active) e.registration->state=RegistrationState::Retiring; destroy=claim_destroy_locked(e.registration); } if (destroy) complete_destroy(e.registration); }
+    }
 private:
+    void publish_snapshot_locked(std::shared_ptr<SinkSnapshot> next) {
+        recompute(*next);
+        min_level_.store(next->min_level, std::memory_order_release);
+        std::atomic_store(&snapshot_, std::const_pointer_cast<const SinkSnapshot>(std::move(next)));
+    }
     static void recompute(SinkSnapshot& snapshot) { snapshot.min_level=kNoLogLevel; for (const auto& e:snapshot.entries) snapshot.min_level=std::min(snapshot.min_level,e.min_level); }
-    mutable std::mutex writer_; std::shared_ptr<const SinkSnapshot> snapshot_;
+    mutable std::mutex writer_; std::shared_ptr<const SinkSnapshot> snapshot_; std::atomic<int32_t> min_level_{kNoLogLevel};
 };
 
 namespace {
 Logger& runtime_logger() noexcept { static Logger value; return value; }
 void dispatch_to(const std::shared_ptr<const SinkSnapshot>& snapshot, const LogContext& ctx, const char* operation, zzt_qrcode_log_level_t level, zzt_qrcode_error_t error, const std::string& message) noexcept {
     if (!snapshot || static_cast<int32_t>(level) < snapshot->min_level || message.size() > static_cast<size_t>(INT32_MAX)) return;
+    const char* op = operation ? operation : "";
+    const uint32_t op_len = static_cast<uint32_t>(std::strlen(op));
     for (const auto& entry : snapshot->entries) { if (static_cast<int32_t>(level) < entry.min_level) continue; auto r=entry.registration;
       bool already_active=false; for (auto* frame=active_registration_frame; frame; frame=frame->previous) if (frame->registration == r.get()) { already_active=true; break; }
       if (already_active) continue;
       bool invoke=false; { std::lock_guard<std::mutex> gate(r->mutex); if (r->state == RegistrationState::Active) { ++r->in_flight; invoke=true; } } if (!invoke) continue;
-      try { zzt_qrcode_log_event_t event{sizeof(event), static_cast<int32_t>(level), static_cast<int32_t>(error), ctx.detector_id, ctx.result_id, operation, static_cast<uint32_t>(std::strlen(operation)), message.c_str(), static_cast<uint32_t>(message.size())}; CallbackScope scope(r.get()); r->callback(&event, r->user_data); } catch (...) {}
+      try { zzt_qrcode_log_event_t event{sizeof(event), static_cast<int32_t>(level), static_cast<int32_t>(error), ctx.detector_id, ctx.result_id, op, op_len, message.c_str(), static_cast<uint32_t>(message.size())}; CallbackScope scope(r.get()); r->callback(&event, r->user_data); } catch (...) {}
       bool destroy=false; { std::lock_guard<std::mutex> gate(r->mutex); --r->in_flight; destroy=claim_destroy_locked(r); } if (destroy) complete_destroy(r);
     }
 }

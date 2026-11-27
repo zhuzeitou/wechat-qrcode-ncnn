@@ -767,6 +767,74 @@ int test_real_qrcode_decode() {
     EXPECT_EQ(zzt_qrcode_release_detector(detector), ZZT_QRCODE_OK, "release real QR decode detector");
     return 0;
 }
+
+int test_remove_updates_snapshot() {
+    Capture verbose, warn;
+    zzt_qrcode_log_sink_id_t verbose_id = 0, warn_id = 0;
+    auto verbose_options = options(&verbose, ZZT_QRCODE_LOG_LEVEL_VERBOSE, true);
+    auto warn_options = options(&warn, ZZT_QRCODE_LOG_LEVEL_WARN);
+    EXPECT_EQ(zzt_qrcode_add_runtime_log_sink(&verbose_options, &verbose_id), ZZT_QRCODE_OK, "add VERBOSE runtime sink");
+    EXPECT_EQ(zzt_qrcode_add_runtime_log_sink(&warn_options, &warn_id), ZZT_QRCODE_OK, "add WARN runtime sink");
+
+    EXPECT_EQ(zzt_qrcode_remove_runtime_log_sink(verbose_id), ZZT_QRCODE_OK, "remove VERBOSE runtime sink");
+    EXPECT_EQ(verbose.destroys, 1, "removed VERBOSE runtime sink destroyed once");
+    EXPECT_EQ(zzt_qrcode_remove_runtime_log_sink(verbose_id), ZZT_QRCODE_ERROR_INVALID_HANDLE,
+              "removing already removed runtime sink returns INVALID_HANDLE");
+
+    zzt_qrcode_detector_h detector = zzt_qrcode_create_detector();
+    EXPECT_TRUE(detector != nullptr, "create detector after VERBOSE removal");
+    clear(verbose); clear(warn);
+    const unsigned char pixels[100] = {};
+    zzt_qrcode_result_h result = nullptr;
+    EXPECT_EQ(zzt_qrcode_detect_and_decode_pixels(detector, pixels, ZZT_QRCODE_PIXEL_GRAY, 10, 10, 10, &result),
+              ZZT_QRCODE_OK, "valid decode after VERBOSE removal");
+    EXPECT_EQ(zzt_qrcode_release_result(result), ZZT_QRCODE_OK, "release valid decode result");
+    EXPECT_TRUE(snapshot(verbose).empty(), "removed VERBOSE sink receives no events");
+    EXPECT_TRUE(snapshot(warn).empty(), "remaining WARN sink receives no VERBOSE/DEBUG events");
+
+    EXPECT_EQ(invalid_pixels(detector), ZZT_QRCODE_ERROR_INVALID_ARGUMENT, "invalid decode after VERBOSE removal");
+    EXPECT_TRUE(snapshot(verbose).empty(), "removed VERBOSE sink still receives no events");
+    EXPECT_TRUE(!snapshot(warn).empty(), "remaining WARN sink receives WARN event");
+
+    EXPECT_EQ(zzt_qrcode_release_detector(detector), ZZT_QRCODE_OK, "release detector after snapshot test");
+    EXPECT_EQ(zzt_qrcode_remove_runtime_log_sink(warn_id), ZZT_QRCODE_OK, "remove WARN runtime sink");
+    EXPECT_EQ(zzt_qrcode_remove_runtime_log_sink(warn_id), ZZT_QRCODE_ERROR_INVALID_HANDLE,
+              "removing already removed WARN runtime sink returns INVALID_HANDLE");
+
+    // Repeat add/remove on a custom logger instance.
+    Capture custom_verbose, custom_warn;
+    zzt_qrcode_logger_h logger = nullptr;
+    EXPECT_EQ(zzt_qrcode_create_logger(&logger), ZZT_QRCODE_OK, "create custom logger for snapshot test");
+    zzt_qrcode_log_sink_id_t cv_id = 0, cw_id = 0;
+    auto cv_options = options(&custom_verbose, ZZT_QRCODE_LOG_LEVEL_VERBOSE, true);
+    auto cw_options = options(&custom_warn, ZZT_QRCODE_LOG_LEVEL_WARN);
+    EXPECT_EQ(zzt_qrcode_logger_add_sink(logger, &cv_options, &cv_id), ZZT_QRCODE_OK, "add custom VERBOSE sink");
+    EXPECT_EQ(zzt_qrcode_logger_add_sink(logger, &cw_options, &cw_id), ZZT_QRCODE_OK, "add custom WARN sink");
+    EXPECT_EQ(zzt_qrcode_logger_remove_sink(logger, cv_id), ZZT_QRCODE_OK, "remove custom VERBOSE sink");
+    EXPECT_EQ(custom_verbose.destroys, 1, "removed custom VERBOSE sink destroyed once");
+    EXPECT_EQ(zzt_qrcode_logger_remove_sink(logger, cv_id), ZZT_QRCODE_ERROR_INVALID_HANDLE,
+              "removing already removed custom sink returns INVALID_HANDLE");
+
+    zzt_qrcode_detector_options_t det_opts = ZZT_QRCODE_DETECTOR_OPTIONS_INIT;
+    det_opts.logger = logger;
+    zzt_qrcode_detector_h custom_det = nullptr;
+    EXPECT_EQ(zzt_qrcode_create_detector_with_options(&det_opts, &custom_det), ZZT_QRCODE_OK, "create custom snapshot detector");
+    clear(custom_verbose); clear(custom_warn);
+    result = nullptr;
+    EXPECT_EQ(zzt_qrcode_detect_and_decode_pixels(custom_det, pixels, ZZT_QRCODE_PIXEL_GRAY, 10, 10, 10, &result),
+              ZZT_QRCODE_OK, "custom valid decode after VERBOSE removal");
+    EXPECT_EQ(zzt_qrcode_release_result(result), ZZT_QRCODE_OK, "release custom valid decode result");
+    EXPECT_TRUE(snapshot(custom_verbose).empty(), "removed custom VERBOSE sink receives no events");
+    EXPECT_TRUE(snapshot(custom_warn).empty(), "remaining custom WARN sink receives no VERBOSE/DEBUG events");
+    EXPECT_EQ(invalid_pixels(custom_det), ZZT_QRCODE_ERROR_INVALID_ARGUMENT, "custom invalid decode after VERBOSE removal");
+    EXPECT_TRUE(snapshot(custom_verbose).empty(), "removed custom VERBOSE sink receives no events on warn");
+    EXPECT_TRUE(!snapshot(custom_warn).empty(), "remaining custom WARN sink receives WARN event");
+
+    EXPECT_EQ(zzt_qrcode_release_detector(custom_det), ZZT_QRCODE_OK, "release custom snapshot detector");
+    EXPECT_EQ(zzt_qrcode_logger_remove_sink(logger, cw_id), ZZT_QRCODE_OK, "remove custom WARN sink");
+    EXPECT_EQ(zzt_qrcode_release_logger(logger), ZZT_QRCODE_OK, "release custom snapshot logger");
+    return 0;
+}
 }  // namespace
 
 int main() {
@@ -782,6 +850,7 @@ int main() {
     if (int result = test_pixel_formats()) return result;
     if (int result = test_unicode_paths()) return result;
     if (int result = test_real_qrcode_decode()) return result;
+    if (int result = test_remove_updates_snapshot()) return result;
     std::cout << "All structured logger validation tests passed successfully!\n";
     return 0;
 }
