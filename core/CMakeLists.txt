@@ -30,7 +30,47 @@ if (NOT TARGET ncnn)
         set(NCNN_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
         set(NCNN_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
         set(NCNN_BUILD_BENCHMARK OFF CACHE BOOL "" FORCE)
-        
+
+        set(_zzt_ncnn_required_layers
+            batchnorm
+            cast
+            concat
+            convolution
+            convolutiondepthwise
+            crop
+            deconvolution
+            deconvolutiondepthwise
+            detectionoutput
+            eltwise
+            flatten
+            gemm
+            innerproduct
+            input
+            interp
+            packing
+            padding
+            permute
+            pooling
+            priorbox
+            relu
+            reshape
+            scale
+            softmax
+            split
+        )
+        file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ncnn/src/CMakeLists.txt" _zzt_ncnn_layer_lines
+             REGEX "ncnn_add_layer\\(")
+        foreach(_line IN LISTS _zzt_ncnn_layer_lines)
+            if(_line MATCHES "ncnn_add_layer\\(([A-Za-z0-9_]+)")
+                string(TOLOWER "${CMAKE_MATCH_1}" _layer_name)
+                if(_layer_name IN_LIST _zzt_ncnn_required_layers)
+                    set(WITH_LAYER_${_layer_name} ON CACHE BOOL "" FORCE)
+                else()
+                    set(WITH_LAYER_${_layer_name} OFF CACHE BOOL "" FORCE)
+                endif()
+            endif()
+        endforeach()
+
         add_subdirectory(third_party/ncnn EXCLUDE_FROM_ALL)
         if (WIN32)
             target_compile_definitions(ncnn PRIVATE STBI_WINDOWS_UTF8)

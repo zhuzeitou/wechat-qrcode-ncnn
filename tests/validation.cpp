@@ -653,6 +653,120 @@ int test_unicode_paths() {
     EXPECT_EQ(zzt_qrcode_remove_runtime_log_sink(sink_id), ZZT_QRCODE_OK, "remove unicode path log sink");
     return 0;
 }
+
+int test_real_qrcode_decode() {
+    static const char *kQrV1Hello[21] = {
+        "#######..#.##.#######",
+        "#.....#.#...#.#.....#",
+        "#.###.#..#..#.#.###.#",
+        "#.###.#.......#.###.#",
+        "#.###.#.#..##.#.###.#",
+        "#.....#..#.#..#.....#",
+        "#######.#.#.#.#######",
+        ".....................",
+        "#.#.#.#..##.#...#..#.",
+        "##..##..##.#.#.#....#",
+        "####.#######.###.#...",
+        "####.#.#.#.###.#####.",
+        "..##.#####.#.###..#.#",
+        "........#.#...#...#.#",
+        "#######..##.#...#.#..",
+        "#.....#..##...#...###",
+        "#.###.#.##..#.#.#.#.#",
+        "#.###.#....#.#.#.#.#.",
+        "#.###.#.####.###..#.#",
+        "#.....#...####.###.##",
+        "#######.##.#.###..#.#",
+    };
+
+    auto verify_qr_case = [&](zzt_qrcode_detector_h detector, zzt_qrcode_pixel_format_t format,
+                              int module_size, int quiet_zone, int extra_stride) -> int {
+        const int dim_modules = 21 + 2 * quiet_zone;
+        const int width = dim_modules * module_size;
+        const int height = dim_modules * module_size;
+        int bpp = 1;
+        if (format == ZZT_QRCODE_PIXEL_RGB || format == ZZT_QRCODE_PIXEL_BGR) bpp = 3;
+        else if (format != ZZT_QRCODE_PIXEL_GRAY) bpp = 4;
+
+        const int stride = extra_stride > 0 ? (width * bpp + extra_stride) : 0;
+        const int row_bytes = stride > 0 ? stride : (width * bpp);
+        std::vector<unsigned char> buffer(static_cast<size_t>(row_bytes) * static_cast<size_t>(height), 0xFF);
+
+        for (int y = 0; y < height; ++y) {
+            const int my = y / module_size - quiet_zone;
+            unsigned char *row = buffer.data() + static_cast<size_t>(y) * static_cast<size_t>(row_bytes);
+            for (int x = 0; x < width; ++x) {
+                const int mx = x / module_size - quiet_zone;
+                const bool black = (mx >= 0 && mx < 21 && my >= 0 && my < 21 && kQrV1Hello[my][mx] == '#');
+                const unsigned char v = black ? 0u : 255u;
+                unsigned char *px = row + static_cast<size_t>(x) * static_cast<size_t>(bpp);
+                if (format == ZZT_QRCODE_PIXEL_GRAY) {
+                    px[0] = v;
+                } else if (format == ZZT_QRCODE_PIXEL_RGB || format == ZZT_QRCODE_PIXEL_BGR) {
+                    px[0] = v;
+                    px[1] = v;
+                    px[2] = v;
+                } else if (format == ZZT_QRCODE_PIXEL_ARGB) {
+                    px[0] = 0xAA;
+                    px[1] = v;
+                    px[2] = v;
+                    px[3] = v;
+                } else if (format == ZZT_QRCODE_PIXEL_ABGR) {
+                    px[0] = 0x55;
+                    px[1] = v;
+                    px[2] = v;
+                    px[3] = v;
+                } else {
+                    px[0] = v;
+                    px[1] = v;
+                    px[2] = v;
+                    px[3] = 0xFF;
+                }
+            }
+        }
+
+        zzt_qrcode_result_h result = nullptr;
+        EXPECT_EQ(zzt_qrcode_detect_and_decode_pixels(detector, buffer.data(), format, width, height, stride, &result),
+                  ZZT_QRCODE_OK, "decode rendered QR code");
+        EXPECT_TRUE(result != nullptr, "rendered QR result handle");
+
+        int count = 0;
+        EXPECT_EQ(zzt_qrcode_get_result_size(result, &count), ZZT_QRCODE_OK, "get QR result count");
+        EXPECT_EQ(count, 1, "rendered QR code count == 1");
+
+        int text_len = 0;
+        EXPECT_EQ(zzt_qrcode_get_result_text(result, 0, nullptr, &text_len), ZZT_QRCODE_OK, "query QR text len");
+        EXPECT_EQ(text_len, 6, "QR text buffer size == 6");
+        std::vector<char> text(static_cast<size_t>(text_len), 0);
+        EXPECT_EQ(zzt_qrcode_get_result_text(result, 0, text.data(), &text_len), ZZT_QRCODE_OK, "read QR text");
+        EXPECT_TRUE(std::strcmp(text.data(), "HELLO") == 0, "decoded QR text == HELLO");
+
+        int pts_len = 0;
+        EXPECT_EQ(zzt_qrcode_get_result_points(result, 0, nullptr, &pts_len), ZZT_QRCODE_OK, "query QR points len");
+        EXPECT_EQ(pts_len, 6, "Version 1 QR has 3 points (6 floats)");
+        std::vector<float> pts(static_cast<size_t>(pts_len), -1.0f);
+        EXPECT_EQ(zzt_qrcode_get_result_points(result, 0, pts.data(), &pts_len), ZZT_QRCODE_OK, "read QR points");
+        for (int i = 0; i < pts_len / 2; ++i) {
+            EXPECT_TRUE(pts[i * 2] >= 0.0f && pts[i * 2] <= static_cast<float>(width), "QR point x in range");
+            EXPECT_TRUE(pts[i * 2 + 1] >= 0.0f && pts[i * 2 + 1] <= static_cast<float>(height), "QR point y in range");
+        }
+
+        EXPECT_EQ(zzt_qrcode_release_result(result), ZZT_QRCODE_OK, "release QR result");
+        return 0;
+    };
+
+    zzt_qrcode_detector_h detector = zzt_qrcode_create_detector();
+    EXPECT_TRUE(detector != nullptr, "create real QR decode detector");
+
+    if (int r = verify_qr_case(detector, ZZT_QRCODE_PIXEL_GRAY, 8, 4, 0)) return r;
+    if (int r = verify_qr_case(detector, ZZT_QRCODE_PIXEL_ARGB, 8, 4, 0)) return r;
+    if (int r = verify_qr_case(detector, ZZT_QRCODE_PIXEL_ABGR, 8, 4, 0)) return r;
+    if (int r = verify_qr_case(detector, ZZT_QRCODE_PIXEL_RGB, 8, 4, 5)) return r;
+    if (int r = verify_qr_case(detector, ZZT_QRCODE_PIXEL_GRAY, 2, 12, 0)) return r;
+
+    EXPECT_EQ(zzt_qrcode_release_detector(detector), ZZT_QRCODE_OK, "release real QR decode detector");
+    return 0;
+}
 }  // namespace
 
 int main() {
@@ -667,6 +781,7 @@ int main() {
     if (int result = test_timing_and_privacy()) return result;
     if (int result = test_pixel_formats()) return result;
     if (int result = test_unicode_paths()) return result;
+    if (int result = test_real_qrcode_decode()) return result;
     std::cout << "All structured logger validation tests passed successfully!\n";
     return 0;
 }
