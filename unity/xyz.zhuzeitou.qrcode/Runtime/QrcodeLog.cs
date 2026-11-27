@@ -31,7 +31,6 @@ namespace ZZT.QRCode
             lock (LogMessageLock)
             {
                 _desiredLevel = numericLevel;
-                ++_desiredLevelGeneration;
             }
             return (QrcodeResults.ErrorCode)ReconcileLogSink(false);
         }
@@ -46,17 +45,9 @@ namespace ZZT.QRCode
 
         private sealed class NativeSinkLifetime
         {
-            internal readonly ulong Generation;
-            internal readonly ulong TransitionToken;
             internal GCHandle Handle;
             internal bool Destroyed;
             internal bool HandleFreed;
-
-            internal NativeSinkLifetime(ulong generation, ulong transitionToken)
-            {
-                Generation = generation;
-                TransitionToken = transitionToken;
-            }
         }
 
         private static readonly object LogMessageLock = new();
@@ -68,15 +59,7 @@ namespace ZZT.QRCode
         private static int _desiredLevel = (int)LogLevel.Warn;
         private static int _actualLevel = (int)LogLevel.Warn;
         private static ulong _sinkId;
-        private static ulong _desiredEnabledGeneration;
-        private static ulong _desiredLevelGeneration;
         private static ulong _transitionToken;
-        private static ulong _lifetimeGeneration;
-        private static ulong _appliedLevelGeneration;
-        private static ulong _transitionDesiredEnabledGeneration;
-        private static ulong _transitionDesiredLevelGeneration;
-        private static ulong _transitionTargetId;
-        private static int _transitionTargetLevel;
         private static bool _transitioning;
         private static bool _unloading;
         private static int _lastLogError;
@@ -91,6 +74,10 @@ namespace ZZT.QRCode
         private static int _epoch;
 
         private static bool HasHandlersLocked() => _directHandlers != null || _mainThreadHandlers != null;
+
+        private static bool NeedsReconcileLocked() =>
+            (_desiredEnabled && (!_actualEnabled || _desiredLevel != _actualLevel)) ||
+            (!_desiredEnabled && _actualEnabled);
 
         private static void SubscribeBridgeIfNeeded()
         {
@@ -112,9 +99,7 @@ namespace ZZT.QRCode
         private static void MutateEnabledForHandlersLocked()
         {
             bool enabled = !_unloading && HasHandlersLocked();
-            if (_desiredEnabled == enabled) return;
             _desiredEnabled = enabled;
-            ++_desiredEnabledGeneration;
         }
 
         public static event LogMessageHandler OnLogMessage
@@ -193,7 +178,7 @@ namespace ZZT.QRCode
             {
                 while (_transitioning)
                 {
-                    if (_nativeLogCallbackDepth != 0) return _lastLogError;
+                    if (callbackOrigin || _nativeLogCallbackDepth != 0) return _lastLogError;
                     Monitor.Wait(LogMessageLock);
                 }
 
@@ -202,7 +187,7 @@ namespace ZZT.QRCode
                     action = 1;
                     targetLevel = _desiredLevel;
                     token = ++_transitionToken;
-                    lifetime = new NativeSinkLifetime(++_lifetimeGeneration, token);
+                    lifetime = new NativeSinkLifetime();
                     try
                     {
                         lifetime.Handle = GCHandle.Alloc(lifetime);
@@ -232,15 +217,12 @@ namespace ZZT.QRCode
                 }
                 else
                 {
-                    return _lastLogError;
+                    _lastLogError = 0;
+                    return 0;
                 }
 
                 _transitioning = true;
                 if (action != 3) _completionOwner = CompletionOwner.Initiator;
-                _transitionDesiredEnabledGeneration = _desiredEnabledGeneration;
-                _transitionDesiredLevelGeneration = _desiredLevelGeneration;
-                _transitionTargetId = sinkId;
-                _transitionTargetLevel = targetLevel;
             }
 
             int error;
@@ -284,7 +266,6 @@ namespace ZZT.QRCode
                     {
                         _actualEnabled = true;
                         _actualLevel = targetLevel;
-                        _appliedLevelGeneration = _transitionDesiredLevelGeneration;
                         _sinkId = sinkId;
                         _lifetime = lifetime;
                         _lastLogError = 0;
@@ -301,7 +282,6 @@ namespace ZZT.QRCode
                     if (error == 0)
                     {
                         _actualLevel = targetLevel;
-                        _appliedLevelGeneration = _transitionDesiredLevelGeneration;
                         _lastLogError = 0;
                     }
                     else
@@ -329,13 +309,33 @@ namespace ZZT.QRCode
                         Monitor.PulseAll(LogMessageLock);
                     }
                 }
+                else
+                {
+                    if (error == 0)
+                    {
+                        if (lifetime != null && lifetime.Destroyed)
+                        {
+                            CommitDestroyedLocked(lifetime, token);
+                        }
+                        // Otherwise _transitioning stays true until OnNativeLogSinkDestroyed commits it.
+                    }
+                    else if (error == (int)QrcodeResults.ErrorCode.ErrorInvalidHandle &&
+                             lifetime != null && lifetime.Destroyed)
+                    {
+                        CommitDestroyedLocked(lifetime, token);
+                    }
+                    else
+                    {
+                        _lastLogError = error;
+                        _transitioning = false;
+                        Monitor.PulseAll(LogMessageLock);
+                    }
+                }
 
-                reconcileAgain = !_transitioning &&
-                    ((_desiredEnabled && (!_actualEnabled || _desiredLevel != _actualLevel)) ||
-                     (!_desiredEnabled && _actualEnabled));
+                reconcileAgain = !_transitioning && NeedsReconcileLocked();
             }
 
-            if (reconcileAgain && error == 0) ReconcileLogSink(false);
+            if (reconcileAgain && error == 0) ReconcileLogSink(callbackOrigin);
             return error;
         }
 
@@ -358,13 +358,18 @@ namespace ZZT.QRCode
                 : GCHandle.FromIntPtr(userData).Target as NativeSinkLifetime;
             if (lifetime == null) return;
 
+            bool reconcileAfterDestroy = false;
             lock (LogMessageLock)
             {
                 lifetime.Destroyed = true;
                 if (_lifetime != lifetime) return;
                 if (_completionOwner == CompletionOwner.DestroyCallback)
+                {
                     CommitDestroyedLocked(lifetime, _transitionToken);
+                    reconcileAfterDestroy = !_transitioning && NeedsReconcileLocked();
+                }
             }
+            if (reconcileAfterDestroy) ReconcileLogSink(true);
         }
 
         internal static void FinalizeNativeLogSinkLifetime(IntPtr userData)

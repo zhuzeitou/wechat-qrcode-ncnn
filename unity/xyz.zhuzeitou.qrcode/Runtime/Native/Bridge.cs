@@ -142,6 +142,8 @@ namespace ZZT.QRCode.Native
                 QrcodeLog.EnterNativeLogCallback();
                 entered = true;
                 if (eventPtr == IntPtr.Zero) return;
+                uint structSize = (uint)Marshal.ReadInt32(eventPtr);
+                if (structSize < (uint)Marshal.SizeOf<NativeLogEvent>()) return;
                 NativeLogEvent nativeEvent = Marshal.PtrToStructure<NativeLogEvent>(eventPtr);
                 string message = PtrToUTF8(nativeEvent.message, nativeEvent.message_len);
                 LogMessageReceived?.Invoke(nativeEvent.level, message);
