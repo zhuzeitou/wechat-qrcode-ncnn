@@ -835,6 +835,50 @@ int test_remove_updates_snapshot() {
     EXPECT_EQ(zzt_qrcode_release_logger(logger), ZZT_QRCODE_OK, "release custom snapshot logger");
     return 0;
 }
+
+int test_qrcode_logging_edge_cases() {
+    Capture capture;
+    zzt_qrcode_log_sink_id_t sink_id = 0;
+    auto sink_options = options(&capture, ZZT_QRCODE_LOG_LEVEL_VERBOSE);
+    EXPECT_EQ(zzt_qrcode_add_runtime_log_sink(&sink_options, &sink_id), ZZT_QRCODE_OK, "add edge case runtime sink");
+
+    clear(capture);
+    EXPECT_EQ(zzt_qrcode_create_detector_with_options(nullptr, nullptr), ZZT_QRCODE_ERROR_INVALID_ARGUMENT,
+              "create_detector_with_options rejects null out_detector");
+    {
+        const auto events = snapshot(capture);
+        EXPECT_EQ(events.size(), static_cast<size_t>(1), "null out_detector emits 1 WARN event");
+        EXPECT_EQ(events[0].level, ZZT_QRCODE_LOG_LEVEL_WARN, "null out_detector event is WARN");
+        EXPECT_EQ(events[0].error, ZZT_QRCODE_ERROR_INVALID_ARGUMENT,
+                  "null out_detector event has INVALID_ARGUMENT error");
+    }
+
+    const unsigned char pixels[4] = {0, 0, 0, 0};
+    const unsigned char data[4] = {1, 2, 3, 4};
+    const char8_t path[] = u8"nonexistent_file_edge_case.png";
+    zzt_qrcode_result_h result = nullptr;
+
+    clear(capture);
+    EXPECT_EQ(zzt_qrcode_detect_and_decode_pixels(nullptr, pixels, ZZT_QRCODE_PIXEL_GRAY, 2, 2, 2, &result),
+              ZZT_QRCODE_ERROR_INVALID_HANDLE, "pixels rejects null detector before conversion");
+    EXPECT_EQ(zzt_qrcode_detect_and_decode_data(nullptr, data, sizeof(data), &result),
+              ZZT_QRCODE_ERROR_INVALID_HANDLE, "data rejects null detector before imdecode");
+    EXPECT_EQ(zzt_qrcode_detect_and_decode_path_u8(nullptr, path, &result),
+              ZZT_QRCODE_ERROR_INVALID_HANDLE, "path_u8 rejects null detector before imread");
+    {
+        const auto events = snapshot(capture);
+        EXPECT_EQ(events.size(), static_cast<size_t>(3), "null detector decodes emit 3 WARN events");
+        EXPECT_EQ(count_events(events, ZZT_QRCODE_LOG_LEVEL_VERBOSE), static_cast<size_t>(0),
+                  "null detector decodes emit zero VERBOSE timing events");
+        for (const auto &ev : events) {
+            EXPECT_EQ(ev.level, ZZT_QRCODE_LOG_LEVEL_WARN, "null detector event is WARN");
+            EXPECT_EQ(ev.error, ZZT_QRCODE_ERROR_INVALID_HANDLE, "null detector event has INVALID_HANDLE error");
+        }
+    }
+
+    EXPECT_EQ(zzt_qrcode_remove_runtime_log_sink(sink_id), ZZT_QRCODE_OK, "remove edge case runtime sink");
+    return 0;
+}
 }  // namespace
 
 int main() {
@@ -851,6 +895,7 @@ int main() {
     if (int result = test_unicode_paths()) return result;
     if (int result = test_real_qrcode_decode()) return result;
     if (int result = test_remove_updates_snapshot()) return result;
+    if (int result = test_qrcode_logging_edge_cases()) return result;
     std::cout << "All structured logger validation tests passed successfully!\n";
     return 0;
 }

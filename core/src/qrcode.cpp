@@ -59,7 +59,7 @@ struct DecodeOperationLogger {
     std::chrono::steady_clock::time_point start;
     explicit DecodeOperationLogger(const char* value)
         : operation(value),
-          enabled(can_log(ZZT_QRCODE_LOG_LEVEL_DEBUG) || can_log(ZZT_QRCODE_LOG_LEVEL_VERBOSE)) {
+          enabled(can_log(ZZT_QRCODE_LOG_LEVEL_DEBUG)) {
         if (enabled) start = std::chrono::steady_clock::now();
     }
     void complete(size_t result_count) const noexcept {
@@ -78,28 +78,43 @@ struct DecodeOperationLogger {
     }
 };
 
-static bool is_path_decode_function(const char* fn) {
+template <typename BuildMessage>
+static void safe_dispatch_log(const zzt::qrcode::LogContext& ctx, const char* op,
+                              zzt_qrcode_log_level_t level, zzt_qrcode_error_t error,
+                              BuildMessage&& build) noexcept {
+    try {
+        zzt::qrcode::dispatch_log(ctx, op, level, error, build());
+    } catch (...) {
+    }
+}
+
+template <typename BuildMessage>
+static void log_verbose(BuildMessage&& build) noexcept {
+    safe_dispatch_log(g_log_context, g_log_operation, ZZT_QRCODE_LOG_LEVEL_VERBOSE, ZZT_QRCODE_OK,
+                      std::forward<BuildMessage>(build));
+}
+
+static bool is_path_decode_function(const char* fn) noexcept {
     return std::strcmp(fn, "zzt_qrcode_detect_and_decode_path_u8") == 0 ||
            std::strcmp(fn, "zzt_qrcode_detect_and_decode_path_u16") == 0;
 }
-static void log_exception(const char* fn, const std::exception& e) {
+static void log_exception(const char* fn, const std::exception& e) noexcept {
     try { zzt::qrcode::dispatch_log(g_log_context, fn, ZZT_QRCODE_LOG_LEVEL_ERROR,
           dynamic_cast<const std::bad_alloc*>(&e) ? ZZT_QRCODE_ERROR_OUT_OF_MEMORY : ZZT_QRCODE_ERROR_INTERNAL,
           is_path_decode_function(fn) ? std::string("Exception in ") + fn : std::string("Exception in ") + fn + ": " + e.what()); } catch (...) {}
 }
-static void log_unknown(const char* fn) { try { zzt::qrcode::dispatch_log(g_log_context, fn, ZZT_QRCODE_LOG_LEVEL_ERROR, ZZT_QRCODE_ERROR_INTERNAL, std::string("Unknown exception in ") + fn); } catch (...) {} }
-static void log_warn_int(const char* fn, const char* reason, const char* name, int value) { try { zzt::qrcode::dispatch_log(g_log_context, fn, ZZT_QRCODE_LOG_LEVEL_WARN, ZZT_QRCODE_ERROR_INVALID_ARGUMENT, std::string("Warning in ") + fn + ": " + reason + " (" + name + "=" + std::to_string(value) + ")"); } catch (...) {} }
-static void log_warn_pixels(const char* fn, const char* reason, zzt_qrcode_pixel_format_t format, int width, int height, int stride) {
-    try { zzt::qrcode::dispatch_log(g_log_context, fn, ZZT_QRCODE_LOG_LEVEL_WARN, ZZT_QRCODE_ERROR_INVALID_ARGUMENT,
+static void log_unknown(const char* fn) noexcept { try { zzt::qrcode::dispatch_log(g_log_context, fn, ZZT_QRCODE_LOG_LEVEL_ERROR, ZZT_QRCODE_ERROR_INTERNAL, std::string("Unknown exception in ") + fn); } catch (...) {} }
+static void log_warn_int(const char* fn, const char* reason, const char* name, int value) noexcept { try { zzt::qrcode::dispatch_log(g_log_context, fn, ZZT_QRCODE_LOG_LEVEL_WARN, ZZT_QRCODE_ERROR_INVALID_ARGUMENT, std::string("Warning in ") + fn + ": " + reason + " (" + name + "=" + std::to_string(value) + ")"); } catch (...) {} }
+static void log_warn_pixels(const char* fn, zzt_qrcode_error_t error, const char* reason,
+                            zzt_qrcode_pixel_format_t format, int width, int height, int stride) noexcept {
+    try { zzt::qrcode::dispatch_log(g_log_context, fn, ZZT_QRCODE_LOG_LEVEL_WARN, error,
         std::string("Warning in ") + fn + ": " + reason + " (format=" + std::to_string(static_cast<int>(format)) +
         ", width=" + std::to_string(width) + ", height=" + std::to_string(height) + ", stride=" + std::to_string(stride) + ")"); } catch (...) {}
 }
-static void log_warn(const char* fn, const char* reason) {
-    zzt_qrcode_error_t error = std::strstr(reason, "handle") ? ZZT_QRCODE_ERROR_INVALID_HANDLE :
-        (std::strstr(reason, "decode failed") ? ZZT_QRCODE_ERROR_DECODE_FAILED : ZZT_QRCODE_ERROR_INVALID_ARGUMENT);
+static void log_warn(const char* fn, zzt_qrcode_error_t error, const char* reason) noexcept {
     try { zzt::qrcode::dispatch_log(g_log_context, fn, ZZT_QRCODE_LOG_LEVEL_WARN, error, std::string("Warning in ") + fn + ": " + reason); } catch (...) {}
 }
-static void log_warn_index(const char* fn, int index, size_t count) { try { zzt::qrcode::dispatch_log(g_log_context, fn, ZZT_QRCODE_LOG_LEVEL_WARN, ZZT_QRCODE_ERROR_INVALID_INDEX, std::string("Warning in ") + fn + ": invalid result index (index=" + std::to_string(index) + ", count=" + std::to_string(count) + ")"); } catch (...) {} }
+static void log_warn_index(const char* fn, int index, size_t count) noexcept { try { zzt::qrcode::dispatch_log(g_log_context, fn, ZZT_QRCODE_LOG_LEVEL_WARN, ZZT_QRCODE_ERROR_INVALID_INDEX, std::string("Warning in ") + fn + ": invalid result index (index=" + std::to_string(index) + ", count=" + std::to_string(count) + ")"); } catch (...) {} }
 
 static int bytes_per_pixel(zzt_qrcode_pixel_format_t format) {
     switch (format) {
@@ -236,9 +251,11 @@ struct QrcodeResultList : std::vector<std::shared_ptr<zzt::qrcode::QrcodeResult>
         : std::vector<std::shared_ptr<zzt::qrcode::QrcodeResult>>(values), route(std::move(value)),
           detector_id(detector), result_id(zzt::qrcode::generate_object_id()) {}
 };
-zzt::qrcode::LogContext detector_context(zzt_qrcode_detector_h detector) {
-    auto value = WeChatQRCode::get(detector);
+zzt::qrcode::LogContext context_from_detector(const std::shared_ptr<WeChatQRCode>& value) {
     return value ? zzt::qrcode::LogContext{value->route, value->detector_id, 0} : zzt::qrcode::LogContext{};
+}
+zzt::qrcode::LogContext detector_context(zzt_qrcode_detector_h detector) {
+    return context_from_detector(WeChatQRCode::get(detector));
 }
 zzt::qrcode::LogContext result_context(zzt_qrcode_result_h result) {
     auto value = QrcodeResultList::get(result);
@@ -247,21 +264,28 @@ zzt::qrcode::LogContext result_context(zzt_qrcode_result_h result) {
 
 static zzt_qrcode_error_t create_detector(
         const zzt_qrcode_detector_options_t* options, zzt_qrcode_detector_h* out_detector, const char* op) {
-    if (!out_detector) return ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
+    if (!out_detector) {
+        safe_dispatch_log({}, op, ZZT_QRCODE_LOG_LEVEL_WARN, ZZT_QRCODE_ERROR_INVALID_ARGUMENT,
+                          [&] { return std::string("Warning in ") + op + ": null out_detector pointer"; });
+        return ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
+    }
     *out_detector = nullptr;
     zzt::qrcode::LogRoute route;
     if (options) {
         if (options->struct_size < sizeof(*options)) {
-            zzt::qrcode::dispatch_log({}, op, ZZT_QRCODE_LOG_LEVEL_WARN, ZZT_QRCODE_ERROR_INVALID_ARGUMENT, std::string("Warning in ") + op + ": invalid options struct size");
+            safe_dispatch_log({}, op, ZZT_QRCODE_LOG_LEVEL_WARN, ZZT_QRCODE_ERROR_INVALID_ARGUMENT,
+                              [&] { return std::string("Warning in ") + op + ": invalid options struct size"; });
             return ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
         }
         route.custom_logger = zzt::qrcode::lookup_logger(options->logger);
         if (options->logger && !route.custom_logger) {
-            zzt::qrcode::dispatch_log({}, op, ZZT_QRCODE_LOG_LEVEL_WARN, ZZT_QRCODE_ERROR_INVALID_HANDLE, std::string("Warning in ") + op + ": invalid logger handle");
+            safe_dispatch_log({}, op, ZZT_QRCODE_LOG_LEVEL_WARN, ZZT_QRCODE_ERROR_INVALID_HANDLE,
+                              [&] { return std::string("Warning in ") + op + ": invalid logger handle"; });
             return ZZT_QRCODE_ERROR_INVALID_HANDLE;
         }
         if ((options->log_flags & ~ZZT_QRCODE_DETECTOR_LOG_PROPAGATE_TO_RUNTIME) != 0) {
-            zzt::qrcode::dispatch_log({route, 0, 0}, op, ZZT_QRCODE_LOG_LEVEL_WARN, ZZT_QRCODE_ERROR_INVALID_ARGUMENT, std::string("Warning in ") + op + ": invalid log flags");
+            safe_dispatch_log({route, 0, 0}, op, ZZT_QRCODE_LOG_LEVEL_WARN, ZZT_QRCODE_ERROR_INVALID_ARGUMENT,
+                              [&] { return std::string("Warning in ") + op + ": invalid log flags"; });
             return ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
         }
         route.propagate_to_runtime = (options->log_flags & ZZT_QRCODE_DETECTOR_LOG_PROPAGATE_TO_RUNTIME) != 0;
@@ -269,21 +293,20 @@ static zzt_qrcode_error_t create_detector(
     try {
         *out_detector = WeChatQRCode::create_handle(route);
         const auto context = detector_context(*out_detector);
-        try {
-            zzt::qrcode::dispatch_log(
-                    context, op, ZZT_QRCODE_LOG_LEVEL_INFO, ZZT_QRCODE_OK,
-                    std::string(op) + ": detector created");
-        } catch (...) {
-        }
+        safe_dispatch_log(context, op, ZZT_QRCODE_LOG_LEVEL_INFO, ZZT_QRCODE_OK,
+                          [&] { return std::string(op) + ": detector created"; });
         return ZZT_QRCODE_OK;
     } catch (const std::bad_alloc&) {
-        zzt::qrcode::dispatch_log({route, 0, 0}, op, ZZT_QRCODE_LOG_LEVEL_ERROR, ZZT_QRCODE_ERROR_OUT_OF_MEMORY, std::string("Exception in ") + op + ": out of memory");
+        safe_dispatch_log({route, 0, 0}, op, ZZT_QRCODE_LOG_LEVEL_ERROR, ZZT_QRCODE_ERROR_OUT_OF_MEMORY,
+                          [&] { return std::string("Exception in ") + op + ": out of memory"; });
         return ZZT_QRCODE_ERROR_OUT_OF_MEMORY;
     } catch (const std::exception& e) {
-        zzt::qrcode::dispatch_log({route, 0, 0}, op, ZZT_QRCODE_LOG_LEVEL_ERROR, ZZT_QRCODE_ERROR_INTERNAL, std::string("Exception in ") + op + ": " + e.what());
+        safe_dispatch_log({route, 0, 0}, op, ZZT_QRCODE_LOG_LEVEL_ERROR, ZZT_QRCODE_ERROR_INTERNAL,
+                          [&] { return std::string("Exception in ") + op + ": " + e.what(); });
         return ZZT_QRCODE_ERROR_INTERNAL;
     } catch (...) {
-        zzt::qrcode::dispatch_log({route, 0, 0}, op, ZZT_QRCODE_LOG_LEVEL_ERROR, ZZT_QRCODE_ERROR_INTERNAL, std::string("Unknown exception in ") + op);
+        safe_dispatch_log({route, 0, 0}, op, ZZT_QRCODE_LOG_LEVEL_ERROR, ZZT_QRCODE_ERROR_INTERNAL,
+                          [&] { return std::string("Unknown exception in ") + op; });
         return ZZT_QRCODE_ERROR_INTERNAL;
     }
 }
@@ -303,39 +326,35 @@ zzt_qrcode_error_t zzt_qrcode_release_detector(zzt_qrcode_detector_h detector) {
     LogContextScope log_scope(context, "zzt_qrcode_release_detector");
     return catch_exceptions("zzt_qrcode_release_detector", [&] {
         if (detector == nullptr) {
-            log_warn("zzt_qrcode_release_detector", "invalid detector handle");
+            log_warn("zzt_qrcode_release_detector", ZZT_QRCODE_ERROR_INVALID_HANDLE, "invalid detector handle");
             return ZZT_QRCODE_ERROR_INVALID_HANDLE;
         }
         if (!WeChatQRCode::release_handle(detector)) {
-            log_warn("zzt_qrcode_release_detector", "invalid detector handle");
+            log_warn("zzt_qrcode_release_detector", ZZT_QRCODE_ERROR_INVALID_HANDLE, "invalid detector handle");
             return ZZT_QRCODE_ERROR_INVALID_HANDLE;
         }
-        try {
-            zzt::qrcode::dispatch_log(
-                    context, "zzt_qrcode_release_detector", ZZT_QRCODE_LOG_LEVEL_INFO, ZZT_QRCODE_OK,
-                    "zzt_qrcode_release_detector: detector released");
-        } catch (...) {
-        }
+        safe_dispatch_log(context, "zzt_qrcode_release_detector", ZZT_QRCODE_LOG_LEVEL_INFO, ZZT_QRCODE_OK,
+                          [] { return std::string("zzt_qrcode_release_detector: detector released"); });
         return ZZT_QRCODE_OK;
     });
 }
 
-static zzt_qrcode_error_t qrcode_detect_and_decode_internal(const char* fn, zzt_qrcode_detector_h detector, cv::Mat &img,
-                                                           zzt_qrcode_result_h *out_result, size_t* out_result_count) {
+static zzt_qrcode_error_t qrcode_detect_and_decode_internal(
+        const char* fn, const std::shared_ptr<WeChatQRCode>& detector_ptr, cv::Mat &img,
+        zzt_qrcode_result_h *out_result, size_t* out_result_count) {
     if (out_result == nullptr) {
-        log_warn(fn, "null out_result pointer");
+        log_warn(fn, ZZT_QRCODE_ERROR_INVALID_ARGUMENT, "null out_result pointer");
         return ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
     }
     *out_result = nullptr;
 
-    auto detector_ptr = WeChatQRCode::get(detector);
     if (detector_ptr == nullptr) {
-        log_warn(fn, "invalid detector handle");
+        log_warn(fn, ZZT_QRCODE_ERROR_INVALID_HANDLE, "invalid detector handle");
         return ZZT_QRCODE_ERROR_INVALID_HANDLE;
     }
 
     if (img.empty()) {
-        log_warn(fn, "image decode failed");
+        log_warn(fn, ZZT_QRCODE_ERROR_DECODE_FAILED, "image decode failed");
         return ZZT_QRCODE_ERROR_DECODE_FAILED;
     }
 
@@ -345,9 +364,10 @@ static zzt_qrcode_error_t qrcode_detect_and_decode_internal(const char* fn, zzt_
         TimingGate detect_timing(ZZT_QRCODE_LOG_LEVEL_VERBOSE);
         results = detector_ptr->detectAndDecode(img, points);
         if (detect_timing.enabled) {
-            dispatch_log(ZZT_QRCODE_LOG_LEVEL_VERBOSE,
-                         std::string(fn) + ": internal detectAndDecode duration: " +
-                         std::to_string(detect_timing.elapsed_ms()) + " ms");
+            log_verbose([&] {
+                return std::string(fn) + ": internal detectAndDecode duration: " +
+                       std::to_string(detect_timing.elapsed_ms()) + " ms";
+            });
         }
     }
 
@@ -367,22 +387,27 @@ static zzt_qrcode_error_t qrcode_detect_and_decode_internal(const char* fn, zzt_
 zzt_qrcode_error_t
 zzt_qrcode_detect_and_decode_data(zzt_qrcode_detector_h detector, const unsigned char *data, int data_len,
                                   zzt_qrcode_result_h *out_result) {
-    LogContextScope log_scope(detector_context(detector), "zzt_qrcode_detect_and_decode_data");
+    auto detector_ptr = WeChatQRCode::get(detector);
+    LogContextScope log_scope(context_from_detector(detector_ptr), "zzt_qrcode_detect_and_decode_data");
     DecodeOperationLogger operation_logger("zzt_qrcode_detect_and_decode_data");
     return catch_exceptions("zzt_qrcode_detect_and_decode_data", [&] {
         if (out_result == nullptr) {
-            log_warn("zzt_qrcode_detect_and_decode_data", "null out_result pointer");
+            log_warn("zzt_qrcode_detect_and_decode_data", ZZT_QRCODE_ERROR_INVALID_ARGUMENT, "null out_result pointer");
             return ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
         }
         *out_result = nullptr;
 
         if (data == nullptr) {
-            log_warn("zzt_qrcode_detect_and_decode_data", "null data pointer");
+            log_warn("zzt_qrcode_detect_and_decode_data", ZZT_QRCODE_ERROR_INVALID_ARGUMENT, "null data pointer");
             return ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
         }
         if (data_len <= 0) {
             log_warn_int("zzt_qrcode_detect_and_decode_data", "invalid data length", "data_len", data_len);
             return ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
+        }
+        if (detector_ptr == nullptr) {
+            log_warn("zzt_qrcode_detect_and_decode_data", ZZT_QRCODE_ERROR_INVALID_HANDLE, "invalid detector handle");
+            return ZZT_QRCODE_ERROR_INVALID_HANDLE;
         }
 
         cv::Mat img;
@@ -391,20 +416,21 @@ zzt_qrcode_detect_and_decode_data(zzt_qrcode_detector_h detector, const unsigned
             std::vector bytes_vector(data, data + data_len);
             img = cv::imdecode(bytes_vector, cv::IMREAD_GRAYSCALE);
             if (decode_timing.enabled) {
-                dispatch_log(ZZT_QRCODE_LOG_LEVEL_VERBOSE,
-                             "zzt_qrcode_detect_and_decode_data: image decode/preparation duration: " +
-                             std::to_string(decode_timing.elapsed_ms()) + " ms");
+                log_verbose([&] {
+                    return "zzt_qrcode_detect_and_decode_data: image decode/preparation duration: " +
+                           std::to_string(decode_timing.elapsed_ms()) + " ms";
+                });
             }
         }
 
         if (img.empty()) {
-            log_warn("zzt_qrcode_detect_and_decode_data", "encoded image decode failed");
+            log_warn("zzt_qrcode_detect_and_decode_data", ZZT_QRCODE_ERROR_DECODE_FAILED, "encoded image decode failed");
             return ZZT_QRCODE_ERROR_DECODE_FAILED;
         }
 
         size_t result_count = 0;
         const auto error = qrcode_detect_and_decode_internal(
-                "zzt_qrcode_detect_and_decode_data", detector, img, out_result, &result_count);
+                "zzt_qrcode_detect_and_decode_data", detector_ptr, img, out_result, &result_count);
         if (error == ZZT_QRCODE_OK) operation_logger.complete(result_count);
         return error;
     });
@@ -413,18 +439,23 @@ zzt_qrcode_detect_and_decode_data(zzt_qrcode_detector_h detector, const unsigned
 zzt_qrcode_error_t
 zzt_qrcode_detect_and_decode_path_u8(zzt_qrcode_detector_h detector, const char8_t *path,
                                      zzt_qrcode_result_h *out_result) {
-    LogContextScope log_scope(detector_context(detector), "zzt_qrcode_detect_and_decode_path_u8");
+    auto detector_ptr = WeChatQRCode::get(detector);
+    LogContextScope log_scope(context_from_detector(detector_ptr), "zzt_qrcode_detect_and_decode_path_u8");
     DecodeOperationLogger operation_logger("zzt_qrcode_detect_and_decode_path_u8");
     return catch_exceptions("zzt_qrcode_detect_and_decode_path_u8", [&] {
         if (out_result == nullptr) {
-            log_warn("zzt_qrcode_detect_and_decode_path_u8", "null out_result pointer");
+            log_warn("zzt_qrcode_detect_and_decode_path_u8", ZZT_QRCODE_ERROR_INVALID_ARGUMENT, "null out_result pointer");
             return ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
         }
         *out_result = nullptr;
 
         if (path == nullptr) {
-            log_warn("zzt_qrcode_detect_and_decode_path_u8", "null path pointer");
+            log_warn("zzt_qrcode_detect_and_decode_path_u8", ZZT_QRCODE_ERROR_INVALID_ARGUMENT, "null path pointer");
             return ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
+        }
+        if (detector_ptr == nullptr) {
+            log_warn("zzt_qrcode_detect_and_decode_path_u8", ZZT_QRCODE_ERROR_INVALID_HANDLE, "invalid detector handle");
+            return ZZT_QRCODE_ERROR_INVALID_HANDLE;
         }
 
         const std::string utf8_path(reinterpret_cast<const char*>(path));
@@ -433,20 +464,21 @@ zzt_qrcode_detect_and_decode_path_u8(zzt_qrcode_detector_h detector, const char8
             TimingGate load_timing(ZZT_QRCODE_LOG_LEVEL_VERBOSE);
             img = cv::imread(utf8_path, cv::IMREAD_GRAYSCALE);
             if (load_timing.enabled) {
-                dispatch_log(ZZT_QRCODE_LOG_LEVEL_VERBOSE,
-                             "zzt_qrcode_detect_and_decode_path_u8: image load/decode duration: " +
-                             std::to_string(load_timing.elapsed_ms()) + " ms");
+                log_verbose([&] {
+                    return "zzt_qrcode_detect_and_decode_path_u8: image load/decode duration: " +
+                           std::to_string(load_timing.elapsed_ms()) + " ms";
+                });
             }
         }
 
         if (img.empty()) {
-            log_warn("zzt_qrcode_detect_and_decode_path_u8", "path image load/decode failed");
+            log_warn("zzt_qrcode_detect_and_decode_path_u8", ZZT_QRCODE_ERROR_DECODE_FAILED, "path image load/decode failed");
             return ZZT_QRCODE_ERROR_DECODE_FAILED;
         }
 
         size_t result_count = 0;
         const auto error = qrcode_detect_and_decode_internal(
-                "zzt_qrcode_detect_and_decode_path_u8", detector, img, out_result, &result_count);
+                "zzt_qrcode_detect_and_decode_path_u8", detector_ptr, img, out_result, &result_count);
         if (error == ZZT_QRCODE_OK) operation_logger.complete(result_count);
         return error;
     });
@@ -455,44 +487,50 @@ zzt_qrcode_detect_and_decode_path_u8(zzt_qrcode_detector_h detector, const char8
 zzt_qrcode_error_t
 zzt_qrcode_detect_and_decode_path_u16(zzt_qrcode_detector_h detector, const char16_t *path,
                                       zzt_qrcode_result_h *out_result) {
-    LogContextScope log_scope(detector_context(detector), "zzt_qrcode_detect_and_decode_path_u16");
+    auto detector_ptr = WeChatQRCode::get(detector);
+    LogContextScope log_scope(context_from_detector(detector_ptr), "zzt_qrcode_detect_and_decode_path_u16");
     DecodeOperationLogger operation_logger("zzt_qrcode_detect_and_decode_path_u16");
     return catch_exceptions("zzt_qrcode_detect_and_decode_path_u16", [&] {
         if (out_result == nullptr) {
-            log_warn("zzt_qrcode_detect_and_decode_path_u16", "null out_result pointer");
+            log_warn("zzt_qrcode_detect_and_decode_path_u16", ZZT_QRCODE_ERROR_INVALID_ARGUMENT, "null out_result pointer");
             return ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
         }
         *out_result = nullptr;
 
         if (path == nullptr) {
-            log_warn("zzt_qrcode_detect_and_decode_path_u16", "null path pointer");
+            log_warn("zzt_qrcode_detect_and_decode_path_u16", ZZT_QRCODE_ERROR_INVALID_ARGUMENT, "null path pointer");
             return ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
         }
 
         std::string utf8_path;
         if (!utf16_to_utf8(path, utf8_path)) {
-            log_warn("zzt_qrcode_detect_and_decode_path_u16", "invalid utf-16 path");
+            log_warn("zzt_qrcode_detect_and_decode_path_u16", ZZT_QRCODE_ERROR_INVALID_ARGUMENT, "invalid utf-16 path");
             return ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
+        }
+        if (detector_ptr == nullptr) {
+            log_warn("zzt_qrcode_detect_and_decode_path_u16", ZZT_QRCODE_ERROR_INVALID_HANDLE, "invalid detector handle");
+            return ZZT_QRCODE_ERROR_INVALID_HANDLE;
         }
         cv::Mat img;
         {
             TimingGate load_timing(ZZT_QRCODE_LOG_LEVEL_VERBOSE);
             img = cv::imread(utf8_path, cv::IMREAD_GRAYSCALE);
             if (load_timing.enabled) {
-                dispatch_log(ZZT_QRCODE_LOG_LEVEL_VERBOSE,
-                             "zzt_qrcode_detect_and_decode_path_u16: image load/decode duration: " +
-                             std::to_string(load_timing.elapsed_ms()) + " ms");
+                log_verbose([&] {
+                    return "zzt_qrcode_detect_and_decode_path_u16: image load/decode duration: " +
+                           std::to_string(load_timing.elapsed_ms()) + " ms";
+                });
             }
         }
 
         if (img.empty()) {
-            log_warn("zzt_qrcode_detect_and_decode_path_u16", "path image load/decode failed");
+            log_warn("zzt_qrcode_detect_and_decode_path_u16", ZZT_QRCODE_ERROR_DECODE_FAILED, "path image load/decode failed");
             return ZZT_QRCODE_ERROR_DECODE_FAILED;
         }
 
         size_t result_count = 0;
         const auto error = qrcode_detect_and_decode_internal(
-                "zzt_qrcode_detect_and_decode_path_u16", detector, img, out_result, &result_count);
+                "zzt_qrcode_detect_and_decode_path_u16", detector_ptr, img, out_result, &result_count);
         if (error == ZZT_QRCODE_OK) operation_logger.complete(result_count);
         return error;
     });
@@ -502,32 +540,37 @@ zzt_qrcode_error_t
 zzt_qrcode_detect_and_decode_pixels(zzt_qrcode_detector_h detector, const unsigned char *pixels,
                                     zzt_qrcode_pixel_format_t format, int width, int height, int stride,
                                     zzt_qrcode_result_h *out_result) {
-    LogContextScope log_scope(detector_context(detector), "zzt_qrcode_detect_and_decode_pixels");
+    auto detector_ptr = WeChatQRCode::get(detector);
+    LogContextScope log_scope(context_from_detector(detector_ptr), "zzt_qrcode_detect_and_decode_pixels");
     DecodeOperationLogger operation_logger("zzt_qrcode_detect_and_decode_pixels");
     return catch_exceptions("zzt_qrcode_detect_and_decode_pixels", [&] {
         if (out_result == nullptr) {
-            log_warn("zzt_qrcode_detect_and_decode_pixels", "null out_result pointer");
+            log_warn("zzt_qrcode_detect_and_decode_pixels", ZZT_QRCODE_ERROR_INVALID_ARGUMENT, "null out_result pointer");
             return ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
         }
         *out_result = nullptr;
 
         if (pixels == nullptr) {
-            log_warn_pixels("zzt_qrcode_detect_and_decode_pixels", "null pixels pointer", format, width, height, stride);
+            log_warn_pixels("zzt_qrcode_detect_and_decode_pixels", ZZT_QRCODE_ERROR_INVALID_ARGUMENT, "null pixels pointer", format, width, height, stride);
             return ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
         }
         if (width <= 0 || height <= 0) {
-            log_warn_pixels("zzt_qrcode_detect_and_decode_pixels", "invalid dimensions", format, width, height, stride);
+            log_warn_pixels("zzt_qrcode_detect_and_decode_pixels", ZZT_QRCODE_ERROR_INVALID_ARGUMENT, "invalid dimensions", format, width, height, stride);
             return ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
         }
 
         int pixel_stride = bytes_per_pixel(format);
         if (pixel_stride == 0) {
-            log_warn_pixels("zzt_qrcode_detect_and_decode_pixels", "unsupported pixel format", format, width, height, stride);
+            log_warn_pixels("zzt_qrcode_detect_and_decode_pixels", ZZT_QRCODE_ERROR_INVALID_ARGUMENT, "unsupported pixel format", format, width, height, stride);
             return ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
         }
         if (stride < 0 || (stride > 0 && static_cast<long long>(stride) < static_cast<long long>(width) * pixel_stride)) {
-            log_warn_pixels("zzt_qrcode_detect_and_decode_pixels", "invalid stride", format, width, height, stride);
+            log_warn_pixels("zzt_qrcode_detect_and_decode_pixels", ZZT_QRCODE_ERROR_INVALID_ARGUMENT, "invalid stride", format, width, height, stride);
             return ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
+        }
+        if (detector_ptr == nullptr) {
+            log_warn("zzt_qrcode_detect_and_decode_pixels", ZZT_QRCODE_ERROR_INVALID_HANDLE, "invalid detector handle");
+            return ZZT_QRCODE_ERROR_INVALID_HANDLE;
         }
 
         cv::Mat img;
@@ -562,29 +605,30 @@ zzt_qrcode_detect_and_decode_pixels(zzt_qrcode_detector_h detector, const unsign
                         break;
                     default:
                         // This is unreachable since pixel_stride checks format range, but keep for safety.
-                        log_warn_pixels("zzt_qrcode_detect_and_decode_pixels", "unsupported pixel format", format, width, height,
+                        log_warn_pixels("zzt_qrcode_detect_and_decode_pixels", ZZT_QRCODE_ERROR_INVALID_ARGUMENT, "unsupported pixel format", format, width, height,
                                         stride);
                         return ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
                 }
             }
 
             if (prep_timing.enabled) {
-                dispatch_log(ZZT_QRCODE_LOG_LEVEL_VERBOSE,
-                             "zzt_qrcode_detect_and_decode_pixels: pixel conversion/prep duration: " +
-                             std::to_string(prep_timing.elapsed_ms()) + " ms (format=" +
-                             std::to_string(static_cast<int>(format)) + ", width=" + std::to_string(width) +
-                             ", height=" + std::to_string(height) + ", stride=" + std::to_string(stride) + ")");
+                log_verbose([&] {
+                    return "zzt_qrcode_detect_and_decode_pixels: pixel conversion/prep duration: " +
+                           std::to_string(prep_timing.elapsed_ms()) + " ms (format=" +
+                           std::to_string(static_cast<int>(format)) + ", width=" + std::to_string(width) +
+                           ", height=" + std::to_string(height) + ", stride=" + std::to_string(stride) + ")";
+                });
             }
         }
 
         if (img.empty()) {
-            log_warn_pixels("zzt_qrcode_detect_and_decode_pixels", "raw pixel conversion/input failure", format, width, height, stride);
+            log_warn_pixels("zzt_qrcode_detect_and_decode_pixels", ZZT_QRCODE_ERROR_DECODE_FAILED, "raw pixel conversion/input failure", format, width, height, stride);
             return ZZT_QRCODE_ERROR_DECODE_FAILED;
         }
 
         size_t result_count = 0;
         const auto error = qrcode_detect_and_decode_internal(
-                "zzt_qrcode_detect_and_decode_pixels", detector, img, out_result, &result_count);
+                "zzt_qrcode_detect_and_decode_pixels", detector_ptr, img, out_result, &result_count);
         if (error == ZZT_QRCODE_OK) operation_logger.complete(result_count);
         return error;
     });
@@ -594,11 +638,11 @@ zzt_qrcode_error_t zzt_qrcode_release_result(zzt_qrcode_result_h result) {
     LogContextScope log_scope(result_context(result), "zzt_qrcode_release_result");
     return catch_exceptions("zzt_qrcode_release_result", [&] {
         if (result == nullptr) {
-            log_warn("zzt_qrcode_release_result", "invalid result handle");
+            log_warn("zzt_qrcode_release_result", ZZT_QRCODE_ERROR_INVALID_HANDLE, "invalid result handle");
             return ZZT_QRCODE_ERROR_INVALID_HANDLE;
         }
         if (!QrcodeResultList::release_handle(result)) {
-            log_warn("zzt_qrcode_release_result", "invalid result handle");
+            log_warn("zzt_qrcode_release_result", ZZT_QRCODE_ERROR_INVALID_HANDLE, "invalid result handle");
             return ZZT_QRCODE_ERROR_INVALID_HANDLE;
         }
         return ZZT_QRCODE_OK;
@@ -614,7 +658,7 @@ zzt_qrcode_get_result_size(zzt_qrcode_result_h result, int *size) {
             if (size) {
                 *size = 0;
             }
-            log_warn("zzt_qrcode_get_result_size", "invalid result handle");
+            log_warn("zzt_qrcode_get_result_size", ZZT_QRCODE_ERROR_INVALID_HANDLE, "invalid result handle");
             return ZZT_QRCODE_ERROR_INVALID_HANDLE;
         }
         if (size) {
@@ -633,7 +677,7 @@ zzt_qrcode_get_result_text(zzt_qrcode_result_h result, int index, char *output_t
             if (buffer_size) {
                 *buffer_size = 0;
             }
-            log_warn("zzt_qrcode_get_result_text", "invalid result handle");
+            log_warn("zzt_qrcode_get_result_text", ZZT_QRCODE_ERROR_INVALID_HANDLE, "invalid result handle");
             return ZZT_QRCODE_ERROR_INVALID_HANDLE;
         }
         size_t result_count = result_ptr->size();
@@ -673,7 +717,7 @@ zzt_qrcode_get_result_points(zzt_qrcode_result_h result, int index, float *outpu
             if (buffer_size) {
                 *buffer_size = 0;
             }
-            log_warn("zzt_qrcode_get_result_points", "invalid result handle");
+            log_warn("zzt_qrcode_get_result_points", ZZT_QRCODE_ERROR_INVALID_HANDLE, "invalid result handle");
             return ZZT_QRCODE_ERROR_INVALID_HANDLE;
         }
         size_t result_count = result_ptr->size();
