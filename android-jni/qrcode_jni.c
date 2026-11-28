@@ -7,6 +7,28 @@
 
 #include "zzt_qrcode/qrcode.h"
 
+static inline jlong handle_to_jlong(const void *handle) {
+    return (jlong) (uintptr_t) handle;
+}
+
+static inline zzt_qrcode_detector_h jlong_to_detector(jlong handle) {
+#if UINTPTR_MAX < UINT64_MAX
+    if ((uint64_t) handle > (uint64_t) UINTPTR_MAX) {
+        return NULL;
+    }
+#endif
+    return (zzt_qrcode_detector_h) (uintptr_t) handle;
+}
+
+static inline zzt_qrcode_result_h jlong_to_result(jlong handle) {
+#if UINTPTR_MAX < UINT64_MAX
+    if ((uint64_t) handle > (uint64_t) UINTPTR_MAX) {
+        return NULL;
+    }
+#endif
+    return (zzt_qrcode_result_h) (uintptr_t) handle;
+}
+
 static thread_local zzt_qrcode_error_t last_error = ZZT_QRCODE_OK;
 
 /* Runtime log sink bridge state.  The native sink exists only while either
@@ -136,11 +158,11 @@ jint zzt_qrcode_get_last_error_jni(JNIEnv *env, jclass clazz) {
 }
 
 jlong zzt_qrcode_create_detector_jni(JNIEnv *env, jclass clazz) {
-    return (jlong) zzt_qrcode_create_detector();
+    return handle_to_jlong(zzt_qrcode_create_detector());
 }
 
 void zzt_qrcode_release_detector_jni(JNIEnv *env, jclass clazz, jlong native_detector) {
-    last_error = zzt_qrcode_release_detector((zzt_qrcode_detector_h) native_detector);
+    last_error = zzt_qrcode_release_detector(jlong_to_detector(native_detector));
 }
 
 jlong zzt_qrcode_detect_and_decode_path_jni(JNIEnv *env, jclass clazz, jlong native_detector, jstring path) {
@@ -166,11 +188,11 @@ jlong zzt_qrcode_detect_and_decode_path_jni(JNIEnv *env, jclass clazz, jlong nat
 
     zzt_qrcode_result_h result = NULL;
     last_error = zzt_qrcode_detect_and_decode_path_u16(
-            (zzt_qrcode_detector_h) native_detector,
+            jlong_to_detector(native_detector),
             (const char16_t *) buf,
             &result);
     free(buf);
-    return (jlong) result;
+    return handle_to_jlong(result);
 }
 
 jlong zzt_qrcode_detect_and_decode_data_jni(JNIEnv *env, jclass clazz, jlong native_detector, jbyteArray data) {
@@ -189,11 +211,11 @@ jlong zzt_qrcode_detect_and_decode_data_jni(JNIEnv *env, jclass clazz, jlong nat
 
     zzt_qrcode_result_h result = NULL;
     last_error = zzt_qrcode_detect_and_decode_data(
-            (zzt_qrcode_detector_h) native_detector,
+            jlong_to_detector(native_detector),
             (const unsigned char *) bytes,
             (int) bytes_len, &result);
     (*env)->ReleaseByteArrayElements(env, data, bytes, JNI_ABORT);
-    return (jlong) result;
+    return handle_to_jlong(result);
 }
 
 static zzt_qrcode_result_h
@@ -264,14 +286,14 @@ jlong zzt_qrcode_detect_and_decode_pixels_byte_jni(JNIEnv *env, jclass clazz, jl
         return 0;
     }
 
-    zzt_qrcode_result_h result = zzt_qrcode_detect_and_decode_pixels_jni((zzt_qrcode_detector_h) native_detector,
+    zzt_qrcode_result_h result = zzt_qrcode_detect_and_decode_pixels_jni(jlong_to_detector(native_detector),
                                                                          (const unsigned char *) pixels,
                                                                          (uint64_t) data_len,
                                                                          format, width, height, stride);
 
     (*env)->ReleaseByteArrayElements(env, data, pixels, JNI_ABORT);
 
-    return (jlong) result;
+    return handle_to_jlong(result);
 }
 
 jlong zzt_qrcode_detect_and_decode_pixels_int_jni(JNIEnv *env, jclass clazz, jlong native_detector, jintArray data,
@@ -293,23 +315,23 @@ jlong zzt_qrcode_detect_and_decode_pixels_int_jni(JNIEnv *env, jclass clazz, jlo
         return 0;
     }
 
-    zzt_qrcode_result_h result = zzt_qrcode_detect_and_decode_pixels_jni((zzt_qrcode_detector_h) native_detector,
+    zzt_qrcode_result_h result = zzt_qrcode_detect_and_decode_pixels_jni(jlong_to_detector(native_detector),
                                                                          (const unsigned char *) pixels,
                                                                          (uint64_t) data_len * (uint64_t) sizeof(jint),
                                                                          format, width, height, stride);
 
     (*env)->ReleaseIntArrayElements(env, data, pixels, JNI_ABORT);
 
-    return (jlong) result;
+    return handle_to_jlong(result);
 }
 
 void zzt_qrcode_release_result_jni(JNIEnv *env, jclass clazz, jlong native_result) {
-    last_error = zzt_qrcode_release_result((zzt_qrcode_result_h) native_result);
+    last_error = zzt_qrcode_release_result(jlong_to_result(native_result));
 }
 
 int zzt_qrcode_get_result_size_jni(JNIEnv *env, jclass clazz, jlong native_result) {
     int size = 0;
-    last_error = zzt_qrcode_get_result_size((zzt_qrcode_result_h) native_result, &size);
+    last_error = zzt_qrcode_get_result_size(jlong_to_result(native_result), &size);
     return size;
 }
 
@@ -317,7 +339,7 @@ jstring zzt_qrcode_get_result_text_jni(JNIEnv *env, jclass clazz, jlong native_r
     jstring result = NULL;
 
     int len = 0;
-    last_error = zzt_qrcode_get_result_text((zzt_qrcode_result_h) native_result, index, NULL, &len);
+    last_error = zzt_qrcode_get_result_text(jlong_to_result(native_result), index, NULL, &len);
     if (last_error == ZZT_QRCODE_OK && len > 0) {
         char *text = malloc(sizeof(char) * len);
         if (text == NULL) {
@@ -325,7 +347,7 @@ jstring zzt_qrcode_get_result_text_jni(JNIEnv *env, jclass clazz, jlong native_r
             return NULL;
         }
         memset(text, 0, sizeof(char) * len);
-        last_error = zzt_qrcode_get_result_text((zzt_qrcode_result_h) native_result, index, text, &len);
+        last_error = zzt_qrcode_get_result_text(jlong_to_result(native_result), index, text, &len);
         if (last_error == ZZT_QRCODE_OK && len > 0) {
             const char8_t *text_u8 = (const char8_t *) text;
             char16_t *text_u16 = malloc(sizeof(char16_t) * len);
@@ -351,7 +373,7 @@ zzt_qrcode_get_result_points_jni(JNIEnv *env, jclass clazz, jlong native_result,
     jobjectArray points_array = NULL;
 
     int len = 0;
-    last_error = zzt_qrcode_get_result_points((zzt_qrcode_result_h) native_result, index, NULL, &len);
+    last_error = zzt_qrcode_get_result_points(jlong_to_result(native_result), index, NULL, &len);
     if (last_error == ZZT_QRCODE_OK && len > 0) {
         float *points = malloc(sizeof(float) * len);
         if (points == NULL) {
@@ -359,7 +381,7 @@ zzt_qrcode_get_result_points_jni(JNIEnv *env, jclass clazz, jlong native_result,
             return NULL;
         }
         memset(points, 0, sizeof(float) * len);
-        last_error = zzt_qrcode_get_result_points((zzt_qrcode_result_h) native_result, index, points, &len);
+        last_error = zzt_qrcode_get_result_points(jlong_to_result(native_result), index, points, &len);
         if (last_error == ZZT_QRCODE_OK && len > 0) {
             jclass cls = (*env)->FindClass(env, "[F");
             if (cls == NULL) {
