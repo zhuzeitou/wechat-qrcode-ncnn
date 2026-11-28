@@ -250,16 +250,17 @@ struct QrcodeResultList : std::vector<std::shared_ptr<zzt::qrcode::QrcodeResult>
                      zzt::qrcode::LogRoute value, uint64_t detector)
         : std::vector<std::shared_ptr<zzt::qrcode::QrcodeResult>>(values), route(std::move(value)),
           detector_id(detector), result_id(zzt::qrcode::generate_object_id()) {}
+    QrcodeResultList(std::vector<std::shared_ptr<zzt::qrcode::QrcodeResult>>&& values,
+                     zzt::qrcode::LogRoute value, uint64_t detector)
+        : std::vector<std::shared_ptr<zzt::qrcode::QrcodeResult>>(std::move(values)), route(std::move(value)),
+          detector_id(detector), result_id(zzt::qrcode::generate_object_id()) {}
 };
 zzt::qrcode::LogContext context_from_detector(const std::shared_ptr<WeChatQRCode>& value) {
     return value ? zzt::qrcode::LogContext{value->route, value->detector_id, 0} : zzt::qrcode::LogContext{};
 }
-zzt::qrcode::LogContext detector_context(zzt_qrcode_detector_h detector) {
-    return context_from_detector(WeChatQRCode::get(detector));
-}
-zzt::qrcode::LogContext result_context(zzt_qrcode_result_h result) {
-    auto value = QrcodeResultList::get(result);
-    return value ? zzt::qrcode::LogContext{value->route, value->detector_id, value->result_id} : zzt::qrcode::LogContext{};
+zzt::qrcode::LogContext context_from_result(const std::shared_ptr<QrcodeResultList>& value) {
+    return value ? zzt::qrcode::LogContext{value->route, value->detector_id, value->result_id}
+                 : zzt::qrcode::LogContext{};
 }
 
 static zzt_qrcode_error_t create_detector(
@@ -291,8 +292,9 @@ static zzt_qrcode_error_t create_detector(
         route.propagate_to_runtime = (options->log_flags & ZZT_QRCODE_DETECTOR_LOG_PROPAGATE_TO_RUNTIME) != 0;
     }
     try {
-        *out_detector = WeChatQRCode::create_handle(route);
-        const auto context = detector_context(*out_detector);
+        auto [handle, detector_ptr] = WeChatQRCode::create_handle_with_ptr(route);
+        *out_detector = handle;
+        const auto context = context_from_detector(detector_ptr);
         safe_dispatch_log(context, op, ZZT_QRCODE_LOG_LEVEL_INFO, ZZT_QRCODE_OK,
                           [&] { return std::string(op) + ": detector created"; });
         return ZZT_QRCODE_OK;
@@ -322,17 +324,15 @@ zzt_qrcode_detector_h zzt_qrcode_create_detector() {
 }
 
 zzt_qrcode_error_t zzt_qrcode_release_detector(zzt_qrcode_detector_h detector) {
-    const auto context = detector_context(detector);
+    auto released = WeChatQRCode::take_handle(detector);
+    const auto context = context_from_detector(released);
     LogContextScope log_scope(context, "zzt_qrcode_release_detector");
     return catch_exceptions("zzt_qrcode_release_detector", [&] {
-        if (detector == nullptr) {
+        if (!released) {
             log_warn("zzt_qrcode_release_detector", ZZT_QRCODE_ERROR_INVALID_HANDLE, "invalid detector handle");
             return ZZT_QRCODE_ERROR_INVALID_HANDLE;
         }
-        if (!WeChatQRCode::release_handle(detector)) {
-            log_warn("zzt_qrcode_release_detector", ZZT_QRCODE_ERROR_INVALID_HANDLE, "invalid detector handle");
-            return ZZT_QRCODE_ERROR_INVALID_HANDLE;
-        }
+        released.reset();
         safe_dispatch_log(context, "zzt_qrcode_release_detector", ZZT_QRCODE_LOG_LEVEL_INFO, ZZT_QRCODE_OK,
                           [] { return std::string("zzt_qrcode_release_detector: detector released"); });
         return ZZT_QRCODE_OK;
@@ -379,7 +379,7 @@ static zzt_qrcode_error_t qrcode_detect_and_decode_internal(
             result_vector.emplace_back(std::make_shared<zzt::qrcode::QrcodeResult>(results[i], points[i]));
         }
     }
-    *out_result = QrcodeResultList::create_handle(result_vector, detector_ptr->route, detector_ptr->detector_id);
+    *out_result = QrcodeResultList::create_handle(std::move(result_vector), detector_ptr->route, detector_ptr->detector_id);
     *out_result_count = result_len;
     return ZZT_QRCODE_OK;
 }
@@ -635,25 +635,23 @@ zzt_qrcode_detect_and_decode_pixels(zzt_qrcode_detector_h detector, const unsign
 }
 
 zzt_qrcode_error_t zzt_qrcode_release_result(zzt_qrcode_result_h result) {
-    LogContextScope log_scope(result_context(result), "zzt_qrcode_release_result");
+    auto released = QrcodeResultList::take_handle(result);
+    LogContextScope log_scope(context_from_result(released), "zzt_qrcode_release_result");
     return catch_exceptions("zzt_qrcode_release_result", [&] {
-        if (result == nullptr) {
+        if (!released) {
             log_warn("zzt_qrcode_release_result", ZZT_QRCODE_ERROR_INVALID_HANDLE, "invalid result handle");
             return ZZT_QRCODE_ERROR_INVALID_HANDLE;
         }
-        if (!QrcodeResultList::release_handle(result)) {
-            log_warn("zzt_qrcode_release_result", ZZT_QRCODE_ERROR_INVALID_HANDLE, "invalid result handle");
-            return ZZT_QRCODE_ERROR_INVALID_HANDLE;
-        }
+        released.reset();
         return ZZT_QRCODE_OK;
     });
 }
 
 zzt_qrcode_error_t
 zzt_qrcode_get_result_size(zzt_qrcode_result_h result, int *size) {
-    LogContextScope log_scope(result_context(result), "zzt_qrcode_get_result_size");
+    auto result_ptr = QrcodeResultList::get(result);
+    LogContextScope log_scope(context_from_result(result_ptr), "zzt_qrcode_get_result_size");
     return catch_exceptions("zzt_qrcode_get_result_size", [&] {
-        auto result_ptr = QrcodeResultList::get(result);
         if (result_ptr == nullptr) {
             if (size) {
                 *size = 0;
@@ -670,9 +668,9 @@ zzt_qrcode_get_result_size(zzt_qrcode_result_h result, int *size) {
 
 zzt_qrcode_error_t
 zzt_qrcode_get_result_text(zzt_qrcode_result_h result, int index, char *output_text, int *buffer_size) {
-    LogContextScope log_scope(result_context(result), "zzt_qrcode_get_result_text");
+    auto result_ptr = QrcodeResultList::get(result);
+    LogContextScope log_scope(context_from_result(result_ptr), "zzt_qrcode_get_result_text");
     return catch_exceptions("zzt_qrcode_get_result_text", [&] {
-        auto result_ptr = QrcodeResultList::get(result);
         if (result_ptr == nullptr) {
             if (buffer_size) {
                 *buffer_size = 0;
@@ -710,9 +708,9 @@ zzt_qrcode_get_result_text(zzt_qrcode_result_h result, int index, char *output_t
 
 zzt_qrcode_error_t
 zzt_qrcode_get_result_points(zzt_qrcode_result_h result, int index, float *output_point, int *buffer_size) {
-    LogContextScope log_scope(result_context(result), "zzt_qrcode_get_result_points");
+    auto result_ptr = QrcodeResultList::get(result);
+    LogContextScope log_scope(context_from_result(result_ptr), "zzt_qrcode_get_result_points");
     return catch_exceptions("zzt_qrcode_get_result_points", [&] {
-        auto result_ptr = QrcodeResultList::get(result);
         if (result_ptr == nullptr) {
             if (buffer_size) {
                 *buffer_size = 0;
