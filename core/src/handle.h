@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -16,6 +17,10 @@ namespace zzt::qrcode {
 template <typename HandleT, typename = void>
 struct HandleTraits {
     using key_t = std::uintptr_t;
+    static_assert(std::is_pointer_v<HandleT> || std::is_integral_v<HandleT>,
+                  "HandleT must be a pointer or integral type");
+    static_assert(sizeof(HandleT) >= sizeof(key_t),
+                  "HandleT must be at least as wide as std::uintptr_t");
     static key_t to_key(HandleT handle) { return static_cast<key_t>(handle); }
     static HandleT from_key(key_t handle) { return static_cast<HandleT>(handle); }
 };
@@ -23,11 +28,15 @@ struct HandleTraits {
 template <typename HandleT>
 struct HandleTraits<HandleT, std::enable_if_t<std::is_pointer_v<HandleT>>> {
     using key_t = std::uintptr_t;
+    static_assert(std::is_pointer_v<HandleT> || std::is_integral_v<HandleT>,
+                  "HandleT must be a pointer or integral type");
+    static_assert(sizeof(HandleT) >= sizeof(key_t),
+                  "HandleT must be at least as wide as std::uintptr_t");
     static key_t to_key(HandleT handle) { return reinterpret_cast<key_t>(handle); }
     static HandleT from_key(key_t handle) { return reinterpret_cast<HandleT>(handle); }
 };
 
-template <typename T, typename HandleT = intptr_t>
+template <typename T, typename HandleT = std::intptr_t>
 class Handle {
 public:
     using handle_t = HandleT;
@@ -35,37 +44,65 @@ public:
     using key_t = typename traits::key_t;
 
     template <typename... Args>
+    static std::pair<handle_t, std::shared_ptr<T>> create_handle_with_ptr(Args&&... args) {
+        auto ptr = std::make_shared<T>(std::forward<Args>(args)...);
+
+        const key_t index = generate_handle();
+        auto& reg = registry();
+        std::unique_lock g(reg.mutex);
+        auto [it, success] = reg.map.try_emplace(index, ptr);
+        if (!success) {
+            throw std::runtime_error("handle collision");
+        }
+        return {traits::from_key(index), std::move(ptr)};
+    }
+
+    template <typename... Args>
     static handle_t create_handle(Args&&... args) {
         auto ptr = std::make_shared<T>(std::forward<Args>(args)...);
 
         const key_t index = generate_handle();
-        std::unique_lock g(mutex());
-        auto [it, success] = handle_map().try_emplace(index, std::move(ptr));
+        auto& reg = registry();
+        std::unique_lock g(reg.mutex);
+        auto [it, success] = reg.map.try_emplace(index, std::move(ptr));
         if (!success) {
             throw std::runtime_error("handle collision");
         }
         return traits::from_key(index);
     }
 
-    static bool release_handle(handle_t handle) {
+    static std::shared_ptr<T> take_handle(handle_t handle) {
+        const auto key = traits::to_key(handle);
+        if (key == 0) {
+            return nullptr;
+        }
         std::shared_ptr<T> released;
+        auto& reg = registry();
         {
-            std::unique_lock g(mutex());
-            auto it = handle_map().find(traits::to_key(handle));
-            if (it == handle_map().end()) {
-                return false;
+            std::unique_lock g(reg.mutex);
+            auto it = reg.map.find(key);
+            if (it == reg.map.end()) {
+                return nullptr;
             }
             released = std::move(it->second);
-            handle_map().erase(it);
+            reg.map.erase(it);
         }
-        return true;
+        return released;
+    }
+
+    static bool release_handle(handle_t handle) {
+        return take_handle(handle) != nullptr;
     }
 
     static std::shared_ptr<T> get(handle_t handle) {
-        std::shared_lock g(mutex());
         const auto key = traits::to_key(handle);
-        const auto& iter = handle_map().find(key);
-        if (iter == handle_map().end()) {
+        if (key == 0) {
+            return nullptr;
+        }
+        auto& reg = registry();
+        std::shared_lock g(reg.mutex);
+        const auto iter = reg.map.find(key);
+        if (iter == reg.map.end()) {
             return nullptr;
         }
         return iter->second;
@@ -80,17 +117,6 @@ private:
             return static_cast<key_t>(count);
         }();
 
-        constexpr bool is64 = sizeof(key_t) == 8;
-        constexpr key_t M1 = is64
-            ? static_cast<key_t>(0xbf58476d1ce4e5b9ULL)
-            : static_cast<key_t>(0x85ebca6bUL);
-        constexpr key_t M2 = is64
-            ? static_cast<key_t>(0x94d049bb133111ebULL)
-            : static_cast<key_t>(0xc2b2ae35UL);
-        constexpr int S1 = is64 ? 30 : 16;
-        constexpr int S2 = is64 ? 27 : 13;
-        constexpr int S3 = is64 ? 31 : 16;
-
         key_t current = counter.load(std::memory_order_relaxed);
         for (;;) {
             if (current == std::numeric_limits<key_t>::max()) {
@@ -101,22 +127,28 @@ private:
             }
             key_t x = current + 1;
             // SplitMix-style bijective permutation
-            x = (x ^ (x >> S1)) * M1;
-            x = (x ^ (x >> S2)) * M2;
-            x = x ^ (x >> S3);
+            if constexpr (sizeof(key_t) == 8) {
+                x = (x ^ (x >> 30)) * static_cast<key_t>(0xbf58476d1ce4e5b9ULL);
+                x = (x ^ (x >> 27)) * static_cast<key_t>(0x94d049bb133111ebULL);
+                x = x ^ (x >> 31);
+            } else {
+                x = (x ^ (x >> 16)) * static_cast<key_t>(0x85ebca6bUL);
+                x = (x ^ (x >> 13)) * static_cast<key_t>(0xc2b2ae35UL);
+                x = x ^ (x >> 16);
+            }
             key_t handle = x ^ seed;
             if (handle != 0) return handle;
         }
     }
 
-    static std::unordered_map<key_t, std::shared_ptr<T>>& handle_map() {
-        static std::unordered_map<key_t, std::shared_ptr<T>> map;
-        return map;
-    }
+    struct Registry {
+        std::shared_mutex mutex;
+        std::unordered_map<key_t, std::shared_ptr<T>> map;
+    };
 
-    static std::shared_mutex& mutex() {
-        static std::shared_mutex mutex;
-        return mutex;
+    static Registry& registry() {
+        static auto* instance = new Registry();
+        return *instance;
     }
 };
 }  // namespace zzt::qrcode

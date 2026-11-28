@@ -137,7 +137,7 @@ private:
 };
 
 namespace {
-Logger& runtime_logger() noexcept { static Logger value; return value; }
+Logger& runtime_logger() noexcept { static auto* value = new Logger(); return *value; }
 void dispatch_to(const std::shared_ptr<const SinkSnapshot>& snapshot, const LogContext& ctx, const char* operation, zzt_qrcode_log_level_t level, zzt_qrcode_error_t error, const std::string& message) noexcept {
     if (!snapshot || static_cast<int32_t>(level) < snapshot->min_level || message.size() > static_cast<size_t>(INT32_MAX)) return;
     const char* op = operation ? operation : "";
