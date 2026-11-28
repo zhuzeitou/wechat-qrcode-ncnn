@@ -879,6 +879,161 @@ int test_qrcode_logging_edge_cases() {
     EXPECT_EQ(zzt_qrcode_remove_runtime_log_sink(sink_id), ZZT_QRCODE_OK, "remove edge case runtime sink");
     return 0;
 }
+
+zzt_qrcode_logger_h g_exit_logger = nullptr;
+zzt_qrcode_detector_h g_exit_detector = nullptr;
+zzt_qrcode_result_h g_exit_result = nullptr;
+
+void cleanup_handles_at_exit() {
+    if (g_exit_result != nullptr) {
+        if (zzt_qrcode_release_result(g_exit_result) != ZZT_QRCODE_OK) {
+            std::cerr << "FAIL: exit-time release_result failed\n";
+            std::_Exit(1);
+        }
+        g_exit_result = nullptr;
+    }
+    if (g_exit_detector != nullptr) {
+        if (zzt_qrcode_release_detector(g_exit_detector) != ZZT_QRCODE_OK) {
+            std::cerr << "FAIL: exit-time release_detector failed\n";
+            std::_Exit(1);
+        }
+        g_exit_detector = nullptr;
+    }
+    if (g_exit_logger != nullptr) {
+        if (zzt_qrcode_release_logger(g_exit_logger) != ZZT_QRCODE_OK) {
+            std::cerr << "FAIL: exit-time release_logger failed\n";
+            std::_Exit(1);
+        }
+        g_exit_logger = nullptr;
+    }
+}
+
+int test_handle_concurrency_and_null_fast_path() {
+    Capture capture;
+    zzt_qrcode_log_sink_id_t sink_id = 0;
+    auto sink_options = options(&capture, ZZT_QRCODE_LOG_LEVEL_INFO);
+    EXPECT_EQ(zzt_qrcode_add_runtime_log_sink(&sink_options, &sink_id), ZZT_QRCODE_OK, "add handle concurrency sink");
+
+    clear(capture);
+    EXPECT_EQ(zzt_qrcode_release_detector(nullptr), ZZT_QRCODE_ERROR_INVALID_HANDLE, "null detector release rejected");
+    EXPECT_EQ(zzt_qrcode_release_result(nullptr), ZZT_QRCODE_ERROR_INVALID_HANDLE, "null result release rejected");
+    EXPECT_EQ(zzt_qrcode_release_logger(nullptr), ZZT_QRCODE_ERROR_INVALID_HANDLE, "null logger release rejected");
+    int out_size = 42;
+    EXPECT_EQ(zzt_qrcode_get_result_size(nullptr, &out_size), ZZT_QRCODE_ERROR_INVALID_HANDLE, "null result size rejected");
+    EXPECT_EQ(out_size, 0, "null result size clears output");
+    out_size = 42;
+    EXPECT_EQ(zzt_qrcode_get_result_text(nullptr, 0, nullptr, &out_size), ZZT_QRCODE_ERROR_INVALID_HANDLE,
+              "null result text rejected");
+    EXPECT_EQ(out_size, 0, "null result text clears output");
+    out_size = 42;
+    EXPECT_EQ(zzt_qrcode_get_result_points(nullptr, 0, nullptr, &out_size), ZZT_QRCODE_ERROR_INVALID_HANDLE,
+              "null result points rejected");
+    EXPECT_EQ(out_size, 0, "null result points clears output");
+
+    constexpr int kThreads = 8;
+    constexpr int kRounds = 16;
+    const unsigned char pixel[1] = {0};
+
+    for (int round = 0; round < kRounds; ++round) {
+        zzt_qrcode_detector_h detector = zzt_qrcode_create_detector();
+        EXPECT_TRUE(detector != nullptr, "create detector for concurrent release");
+        zzt_qrcode_result_h result = nullptr;
+        EXPECT_EQ(zzt_qrcode_detect_and_decode_pixels(detector, pixel, ZZT_QRCODE_PIXEL_GRAY, 1, 1, 1, &result),
+                  ZZT_QRCODE_OK, "create result for concurrent release");
+        EXPECT_TRUE(result != nullptr, "non-null result for concurrent release");
+
+        clear(capture);
+        {
+            std::atomic<int> ready{0};
+            std::atomic<bool> go{false};
+            std::atomic<int> ok_count{0};
+            std::atomic<int> invalid_count{0};
+            std::vector<std::thread> workers;
+            workers.reserve(kThreads);
+            for (int t = 0; t < kThreads; ++t) {
+                workers.emplace_back([&] {
+                    ready.fetch_add(1, std::memory_order_release);
+                    while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
+                    const zzt_qrcode_error_t err = zzt_qrcode_release_detector(detector);
+                    if (err == ZZT_QRCODE_OK) ok_count.fetch_add(1, std::memory_order_relaxed);
+                    else if (err == ZZT_QRCODE_ERROR_INVALID_HANDLE) invalid_count.fetch_add(1, std::memory_order_relaxed);
+                });
+            }
+            while (ready.load(std::memory_order_acquire) < kThreads) std::this_thread::yield();
+            go.store(true, std::memory_order_release);
+            for (auto &w : workers) w.join();
+
+            EXPECT_EQ(ok_count.load(), 1, "concurrent detector release succeeds once");
+            EXPECT_EQ(invalid_count.load(), kThreads - 1, "concurrent detector release losers get INVALID_HANDLE");
+
+            const auto events = snapshot(capture);
+            EXPECT_EQ(count_events(events, ZZT_QRCODE_LOG_LEVEL_INFO, "zzt_qrcode_release_detector"),
+                      static_cast<size_t>(1), "concurrent detector release emits one INFO event");
+            EXPECT_EQ(count_events(events, ZZT_QRCODE_LOG_LEVEL_WARN, "zzt_qrcode_release_detector"),
+                      static_cast<size_t>(kThreads - 1), "concurrent detector release losers emit WARN events");
+            for (const auto &ev : events) {
+                if (ev.operation == "zzt_qrcode_release_detector" && ev.level == ZZT_QRCODE_LOG_LEVEL_INFO) {
+                    EXPECT_TRUE(ev.detector != 0, "winning detector release keeps detector ID");
+                } else if (ev.operation == "zzt_qrcode_release_detector" && ev.level == ZZT_QRCODE_LOG_LEVEL_WARN) {
+                    EXPECT_EQ(ev.error, ZZT_QRCODE_ERROR_INVALID_HANDLE, "losing detector release has INVALID_HANDLE");
+                    EXPECT_EQ(ev.detector, static_cast<uint64_t>(0), "losing detector release has zero detector ID");
+                }
+            }
+        }
+
+        clear(capture);
+        {
+            std::atomic<int> ready{0};
+            std::atomic<bool> go{false};
+            std::atomic<int> ok_count{0};
+            std::atomic<int> invalid_count{0};
+            std::vector<std::thread> workers;
+            workers.reserve(kThreads);
+            for (int t = 0; t < kThreads; ++t) {
+                workers.emplace_back([&] {
+                    ready.fetch_add(1, std::memory_order_release);
+                    while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
+                    const zzt_qrcode_error_t err = zzt_qrcode_release_result(result);
+                    if (err == ZZT_QRCODE_OK) ok_count.fetch_add(1, std::memory_order_relaxed);
+                    else if (err == ZZT_QRCODE_ERROR_INVALID_HANDLE) invalid_count.fetch_add(1, std::memory_order_relaxed);
+                });
+            }
+            while (ready.load(std::memory_order_acquire) < kThreads) std::this_thread::yield();
+            go.store(true, std::memory_order_release);
+            for (auto &w : workers) w.join();
+
+            EXPECT_EQ(ok_count.load(), 1, "concurrent result release succeeds once");
+            EXPECT_EQ(invalid_count.load(), kThreads - 1, "concurrent result release losers get INVALID_HANDLE");
+
+            const auto events = snapshot(capture);
+            EXPECT_EQ(count_events(events, ZZT_QRCODE_LOG_LEVEL_WARN, "zzt_qrcode_release_result"),
+                      static_cast<size_t>(kThreads - 1), "concurrent result release losers emit WARN events");
+            for (const auto &ev : events) {
+                if (ev.operation == "zzt_qrcode_release_result" && ev.level == ZZT_QRCODE_LOG_LEVEL_WARN) {
+                    EXPECT_EQ(ev.error, ZZT_QRCODE_ERROR_INVALID_HANDLE, "losing result release has INVALID_HANDLE");
+                    EXPECT_EQ(ev.result, static_cast<uint64_t>(0), "losing result release has zero result ID");
+                }
+            }
+        }
+    }
+
+    EXPECT_EQ(zzt_qrcode_remove_runtime_log_sink(sink_id), ZZT_QRCODE_OK, "remove handle concurrency sink");
+    return 0;
+}
+
+int test_handle_exit_teardown() {
+    EXPECT_EQ(zzt_qrcode_create_logger(&g_exit_logger), ZZT_QRCODE_OK, "create exit-teardown logger");
+    zzt_qrcode_detector_options_t det_opts = ZZT_QRCODE_DETECTOR_OPTIONS_INIT;
+    det_opts.logger = g_exit_logger;
+    det_opts.log_flags = ZZT_QRCODE_DETECTOR_LOG_PROPAGATE_TO_RUNTIME;
+    EXPECT_EQ(zzt_qrcode_create_detector_with_options(&det_opts, &g_exit_detector), ZZT_QRCODE_OK,
+              "create exit-teardown detector");
+    const unsigned char pixel[1] = {0};
+    EXPECT_EQ(zzt_qrcode_detect_and_decode_pixels(g_exit_detector, pixel, ZZT_QRCODE_PIXEL_GRAY, 1, 1, 1, &g_exit_result),
+              ZZT_QRCODE_OK, "create exit-teardown result");
+    EXPECT_EQ(std::atexit(cleanup_handles_at_exit), 0, "register atexit handle cleanup");
+    return 0;
+}
 }  // namespace
 
 int main() {
@@ -896,6 +1051,8 @@ int main() {
     if (int result = test_real_qrcode_decode()) return result;
     if (int result = test_remove_updates_snapshot()) return result;
     if (int result = test_qrcode_logging_edge_cases()) return result;
+    if (int result = test_handle_concurrency_and_null_fast_path()) return result;
+    if (int result = test_handle_exit_teardown()) return result;
     std::cout << "All structured logger validation tests passed successfully!\n";
     return 0;
 }
