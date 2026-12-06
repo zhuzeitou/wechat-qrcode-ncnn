@@ -25,6 +25,16 @@ public class NativeLib {
         System.loadLibrary("zzt_qrcode_jni");
     }
 
+    static void logManaged(LogLevel level, String message) {
+        if (level == null || message == null) return;
+        synchronized (logLock) {
+            if (!listenersPresentLocked() || level.nativeValue() < desiredLogLevel) {
+                return;
+            }
+        }
+        dispatchLog(level.nativeValue(), message);
+    }
+
     static void dispatchLog(int level, String message) {
         LogLevel logLevel = LogLevel.fromNativeValue(level);
         if (logLevel == null) return;

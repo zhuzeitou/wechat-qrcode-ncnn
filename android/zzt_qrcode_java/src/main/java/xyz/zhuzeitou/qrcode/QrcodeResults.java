@@ -76,7 +76,7 @@ public class QrcodeResults {
         static {
             Map<Integer, QrcodeErrorCode> map = new HashMap<>();
             for (QrcodeErrorCode code : values()) {
-                if (code != ERROR_UNKNOWN) {  // UNKNOWN 不放入 map
+                if (code != ERROR_UNKNOWN) {
                     map.put(code.value, code);
                 }
             }
@@ -112,32 +112,43 @@ public class QrcodeResults {
     }
 
     static QrcodeResults parseResult(long result, int error) {
+        return parseResult(result, error, NativeBridge.DEFAULT);
+    }
+
+    static QrcodeResults parseResult(long result, int error, NativeBridge bridge) {
         try {
             if (error != QrcodeErrorCode.OK.getValue()) {
                 return fromError(QrcodeErrorCode.fromValue(error));
             }
 
-            int size = NativeLib.getResultSize(result);
-            error = NativeLib.getLastError();
+            int size = bridge.getResultSize(result);
+            error = bridge.getLastError();
             if (error != QrcodeErrorCode.OK.getValue()) {
                 return fromError(QrcodeErrorCode.fromValue(error));
+            }
+            if (size < 0) {
+                bridge.log(LogLevel.ERROR, "parseResult: invalid negative result size (" + size + ")");
+                return fromError(QrcodeErrorCode.ERROR_INTERNAL);
             }
 
             QrcodeResult[] results = new QrcodeResult[size];
             for (int i = 0; i < size; ++i) {
-                String text = NativeLib.getResultText(result, i);
-                error = NativeLib.getLastError();
+                String text = bridge.getResultText(result, i);
+                error = bridge.getLastError();
+                if (error != QrcodeErrorCode.OK.getValue()) {
+                    return fromError(QrcodeErrorCode.fromValue(error));
+                }
+                if (text == null) {
+                    text = "";
+                }
+
+                float[][] points = bridge.getResultPoints(result, i);
+                error = bridge.getLastError();
                 if (error != QrcodeErrorCode.OK.getValue()) {
                     return fromError(QrcodeErrorCode.fromValue(error));
                 }
 
-                float[][] points = NativeLib.getResultPoints(result, i);
-                error = NativeLib.getLastError();
-                if (error != QrcodeErrorCode.OK.getValue()) {
-                    return fromError(QrcodeErrorCode.fromValue(error));
-                }
-
-                ResultPoint[] resultPoints = null;
+                ResultPoint[] resultPoints;
                 if (points != null) {
                     resultPoints = new ResultPoint[points.length];
                     for (int j = 0; j < points.length; ++j) {
@@ -154,13 +165,13 @@ public class QrcodeResults {
                 } else {
                     resultPoints = new ResultPoint[0];
                 }
-                QrcodeResult qrCodeResult = new QrcodeResult(text, resultPoints);
-                results[i] = qrCodeResult;
+                results[i] = new QrcodeResult(text, resultPoints);
             }
 
             return fromResults(results);
-        } catch (Exception ignored) {
-            return fromError(QrcodeErrorCode.ERROR_UNKNOWN);
+        } catch (Exception e) {
+            bridge.log(LogLevel.ERROR, "parseResult failed: " + e.getClass().getSimpleName() + ": " + e.getMessage());
+            return fromError(QrcodeErrorCode.ERROR_INTERNAL);
         }
     }
 

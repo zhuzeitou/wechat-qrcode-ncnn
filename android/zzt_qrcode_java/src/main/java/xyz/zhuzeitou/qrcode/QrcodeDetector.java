@@ -1,10 +1,14 @@
 package xyz.zhuzeitou.qrcode;
 
 import android.graphics.Bitmap;
+import android.os.Build;
 
 import java.nio.ByteBuffer;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * QR Code Detector.
@@ -61,8 +65,23 @@ public class QrcodeDetector implements AutoCloseable {
         void onResult(QrcodeResults results);
     }
 
-    private long nativeDetector;
-    private static final ExecutorService threadPool = Executors.newFixedThreadPool(Math.max(1, Runtime.getRuntime().availableProcessors() - 1));
+    private interface NativeDecodeCall {
+        long execute(long handle);
+    }
+
+    private static final AtomicInteger workerId = new AtomicInteger(1);
+    private static final ExecutorService threadPool = Executors.newFixedThreadPool(
+            Math.max(1, Runtime.getRuntime().availableProcessors() - 1),
+            runnable -> {
+                Thread thread = new Thread(runnable, "zzt-qrcode-worker-" + workerId.getAndIncrement());
+                thread.setDaemon(true);
+                return thread;
+            }
+    );
+
+    private final NativeBridge bridge;
+    private final Executor executor;
+    private final AtomicLong nativeDetector;
 
     /**
      * Creates a new QrcodeDetector instance.
@@ -70,7 +89,17 @@ public class QrcodeDetector implements AutoCloseable {
      * Initializes the native detector.
      */
     public QrcodeDetector() {
-        nativeDetector = NativeLib.createDetector();
+        this(NativeBridge.DEFAULT, threadPool);
+    }
+
+    QrcodeDetector(NativeBridge bridge) {
+        this(bridge, threadPool);
+    }
+
+    QrcodeDetector(NativeBridge bridge, Executor executor) {
+        this.bridge = bridge;
+        this.executor = executor;
+        this.nativeDetector = new AtomicLong(bridge.createDetector());
     }
 
     /**
@@ -80,9 +109,31 @@ public class QrcodeDetector implements AutoCloseable {
      */
     @Override
     public void close() {
-        if (nativeDetector != 0) {
-            NativeLib.releaseDetector(nativeDetector);
-            nativeDetector = 0;
+        long handle = nativeDetector.getAndSet(0L);
+        if (handle != 0L) {
+            bridge.releaseDetector(handle);
+        }
+    }
+
+    private QrcodeResults runNativeDecode(String operation, NativeDecodeCall decodeCall) {
+        long handle = nativeDetector.get();
+        if (handle == 0L) {
+            bridge.log(LogLevel.WARN, operation + ": detector handle is invalid or already closed");
+            return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE);
+        }
+
+        long result = 0L;
+        try {
+            result = decodeCall.execute(handle);
+            int error = bridge.getLastError();
+            return QrcodeResults.parseResult(result, error, bridge);
+        } catch (Exception e) {
+            bridge.log(LogLevel.ERROR, operation + " failed: " + e.getClass().getSimpleName() + ": " + e.getMessage());
+            return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INTERNAL);
+        } finally {
+            if (result != 0L) {
+                bridge.releaseResult(result);
+            }
         }
     }
 
@@ -96,23 +147,7 @@ public class QrcodeDetector implements AutoCloseable {
         if (path == null) {
             return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT);
         }
-
-        long result = 0;
-        int error = Integer.MIN_VALUE;
-
-        try {
-            result = NativeLib.detectAndDecodePath(nativeDetector, path);
-            error = NativeLib.getLastError();
-        } catch (Exception ignored) {
-        }
-
-        try {
-            return QrcodeResults.parseResult(result, error);
-        } finally {
-            if (result != 0L) {
-                NativeLib.releaseResult(result);
-            }
-        }
+        return runNativeDecode("detectQRCodeSync(path)", handle -> bridge.detectAndDecodePath(handle, path));
     }
 
     /**
@@ -122,7 +157,7 @@ public class QrcodeDetector implements AutoCloseable {
      * @param callback The callback to receive the results.
      */
     public void detectQRCode(String path, QrcodeCallback callback) {
-        threadPool.execute(() -> {
+        executor.execute(() -> {
             QrcodeResults results = detectQRCodeSync(path);
             if (callback != null) {
                 callback.onResult(results);
@@ -140,23 +175,7 @@ public class QrcodeDetector implements AutoCloseable {
         if (image == null) {
             return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT);
         }
-
-        long result = 0;
-        int error = Integer.MIN_VALUE;
-
-        try {
-            result = NativeLib.detectAndDecodeData(nativeDetector, image);
-            error = NativeLib.getLastError();
-        } catch (Exception ignored) {
-        }
-
-        try {
-            return QrcodeResults.parseResult(result, error);
-        } finally {
-            if (result != 0L) {
-                NativeLib.releaseResult(result);
-            }
-        }
+        return runNativeDecode("detectQRCodeSync(byte[])", handle -> bridge.detectAndDecodeData(handle, image));
     }
 
     /**
@@ -166,7 +185,7 @@ public class QrcodeDetector implements AutoCloseable {
      * @param callback The callback to receive the results.
      */
     public void detectQRCode(byte[] image, QrcodeCallback callback) {
-        threadPool.execute(() -> {
+        executor.execute(() -> {
             QrcodeResults results = detectQRCodeSync(image);
             if (callback != null) {
                 callback.onResult(results);
@@ -184,37 +203,64 @@ public class QrcodeDetector implements AutoCloseable {
         if (image == null) {
             return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT);
         }
-        long result = 0;
-        int error = Integer.MIN_VALUE;
-
-        try {
-            Bitmap.Config config = image.getConfig();
-            switch (config) {
-                case ALPHA_8:
-                case ARGB_8888: {
-                    byte[] pixels = new byte[image.getByteCount()];
-                    image.copyPixelsToBuffer(ByteBuffer.wrap(pixels));
-                    PixelFormat format = config == Bitmap.Config.ALPHA_8 ? PixelFormat.GRAY : PixelFormat.RGBA;
-                    result = NativeLib.detectAndDecodePixels(nativeDetector, pixels, format.ordinal(), image.getWidth(), image.getHeight(), 0);
-                    error = NativeLib.getLastError();
-                    break;
-                }
-                default: {
-                    int[] pixels = new int[image.getWidth() * image.getHeight()];
-                    image.getPixels(pixels, 0, image.getWidth(), 0, 0, image.getWidth(), image.getHeight());
-                    PixelFormat format = PixelFormat.BGRA;
-                    result = NativeLib.detectAndDecodePixels(nativeDetector, pixels, format.ordinal(), image.getWidth(), image.getHeight(), 0);
-                    error = NativeLib.getLastError();
-                }
-            }
-        } catch (Exception ignored) {
+        if (image.isRecycled()) {
+            bridge.log(LogLevel.WARN, "detectQRCodeSync(Bitmap): bitmap is recycled");
+            return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT);
+        }
+        int width = image.getWidth();
+        int height = image.getHeight();
+        if (width <= 0 || height <= 0) {
+            bridge.log(LogLevel.WARN, "detectQRCodeSync(Bitmap): invalid bitmap dimensions (" + width + "x" + height + ")");
+            return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT);
+        }
+        Bitmap.Config config = image.getConfig();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && config == Bitmap.Config.HARDWARE) {
+            bridge.log(LogLevel.WARN, "detectQRCodeSync(Bitmap): HARDWARE bitmap is not readable on CPU");
+            return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT);
+        }
+        long handle = nativeDetector.get();
+        if (handle == 0L) {
+            bridge.log(LogLevel.WARN, "detectQRCodeSync(Bitmap): detector handle is invalid or already closed");
+            return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE);
         }
 
+        long result = 0L;
         try {
-            return QrcodeResults.parseResult(result, error);
+            if (config == Bitmap.Config.ALPHA_8 || config == Bitmap.Config.ARGB_8888) {
+                int byteCount = image.getByteCount();
+                if (byteCount <= 0) {
+                    bridge.log(LogLevel.WARN, "detectQRCodeSync(Bitmap): invalid bitmap byteCount (" + byteCount + ")");
+                    return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT);
+                }
+                byte[] pixels = new byte[byteCount];
+                image.copyPixelsToBuffer(ByteBuffer.wrap(pixels));
+                PixelFormat format = config == Bitmap.Config.ALPHA_8 ? PixelFormat.GRAY : PixelFormat.RGBA;
+                int stride = Math.max(0, image.getRowBytes());
+                result = bridge.detectAndDecodePixels(handle, pixels, format.ordinal(), width, height, stride);
+            } else {
+                long pixelCount = (long) width * (long) height;
+                if (pixelCount > Integer.MAX_VALUE) {
+                    bridge.log(LogLevel.WARN, "detectQRCodeSync(Bitmap): bitmap pixel count overflow (" + width + "x" + height + ")");
+                    return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT);
+                }
+                int[] pixels = new int[(int) pixelCount];
+                image.getPixels(pixels, 0, width, 0, 0, width, height);
+                result = bridge.detectAndDecodePixels(handle, pixels, PixelFormat.BGRA.ordinal(), width, height, 0);
+            }
+            int error = bridge.getLastError();
+            return QrcodeResults.parseResult(result, error, bridge);
+        } catch (IllegalStateException e) {
+            bridge.log(LogLevel.WARN, "detectQRCodeSync(Bitmap): invalid bitmap state: " + e.getMessage());
+            return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT);
+        } catch (IllegalArgumentException e) {
+            bridge.log(LogLevel.WARN, "detectQRCodeSync(Bitmap): invalid bitmap argument: " + e.getMessage());
+            return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT);
+        } catch (Exception e) {
+            bridge.log(LogLevel.ERROR, "detectQRCodeSync(Bitmap) failed: " + e.getClass().getSimpleName() + ": " + e.getMessage());
+            return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INTERNAL);
         } finally {
             if (result != 0L) {
-                NativeLib.releaseResult(result);
+                bridge.releaseResult(result);
             }
         }
     }
@@ -226,7 +272,7 @@ public class QrcodeDetector implements AutoCloseable {
      * @param callback The callback to receive the results.
      */
     public void detectQRCode(Bitmap image, QrcodeCallback callback) {
-        threadPool.execute(() -> {
+        executor.execute(() -> {
             QrcodeResults results = detectQRCodeSync(image);
             if (callback != null) {
                 callback.onResult(results);
@@ -244,25 +290,11 @@ public class QrcodeDetector implements AutoCloseable {
      * @return The detection results.
      */
     public QrcodeResults detectQRCodeSync(byte[] pixels, PixelFormat format, int width, int height) {
-        if (pixels == null) {
+        if (pixels == null || format == null) {
             return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT);
         }
-        long result = 0;
-        int error = Integer.MIN_VALUE;
-
-        try {
-            result = NativeLib.detectAndDecodePixels(nativeDetector, pixels, format.ordinal(), width, height, 0);
-            error = NativeLib.getLastError();
-        } catch (Exception ignored) {
-        }
-
-        try {
-            return QrcodeResults.parseResult(result, error);
-        } finally {
-            if (result != 0L) {
-                NativeLib.releaseResult(result);
-            }
-        }
+        return runNativeDecode("detectQRCodeSync(pixels)",
+                handle -> bridge.detectAndDecodePixels(handle, pixels, format.ordinal(), width, height, 0));
     }
 
     /**
@@ -275,7 +307,7 @@ public class QrcodeDetector implements AutoCloseable {
      * @param callback The callback to receive the results.
      */
     public void detectQRCode(byte[] pixels, PixelFormat format, int width, int height, QrcodeCallback callback) {
-        threadPool.execute(() -> {
+        executor.execute(() -> {
             QrcodeResults results = detectQRCodeSync(pixels, format, width, height);
             if (callback != null) {
                 callback.onResult(results);

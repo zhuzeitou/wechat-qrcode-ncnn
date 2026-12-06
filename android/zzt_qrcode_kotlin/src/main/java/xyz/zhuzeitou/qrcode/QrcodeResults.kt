@@ -9,7 +9,7 @@ package xyz.zhuzeitou.qrcode
  * @property errorCode Error code of the operation.
  */
 class QrcodeResults private constructor(
-    val qrcodeResults: Array<QrcodeResult>?, val errorCode: QrcodeErrorCode?
+    val qrcodeResults: Array<QrcodeResult>?, val errorCode: QrcodeErrorCode
 ) {
     /**
      * Point coordinates of the QR code position.
@@ -79,46 +79,63 @@ class QrcodeResults private constructor(
     companion object {
         @JvmStatic
         internal fun parseResult(result: Long, error: Int): QrcodeResults {
-            var error = error
+            return parseResult(result, error, DefaultNativeBridge)
+        }
+
+        internal fun parseResult(result: Long, error: Int, bridge: NativeBridge): QrcodeResults {
+            var currentError = error
             try {
-                if (error != QrcodeErrorCode.OK.value) {
-                    return QrcodeResults(null, QrcodeErrorCode.fromValue(error))
+                if (currentError != QrcodeErrorCode.OK.value) {
+                    return fromError(QrcodeErrorCode.fromValue(currentError))
                 }
 
-                val size = NativeLib.getResultSize(result)
-                error = NativeLib.getLastError()
-                if (error != QrcodeErrorCode.OK.value) {
-                    return fromError(QrcodeErrorCode.fromValue(error))
+                val size = bridge.getResultSize(result)
+                currentError = bridge.getLastError()
+                if (currentError != QrcodeErrorCode.OK.value) {
+                    return fromError(QrcodeErrorCode.fromValue(currentError))
                 }
+                if (size < 0) {
+                    bridge.log(LogLevel.ERROR, "parseResult: invalid negative result size ($size)")
+                    return fromError(QrcodeErrorCode.ERROR_INTERNAL)
+                }
+
                 val results = if (size == 0) {
                     emptyArray()
                 } else {
                     Array(size) { i ->
-                        val text = NativeLib.getResultText(result, i) ?: ""
-                        error = NativeLib.getLastError()
-                        if (error != QrcodeErrorCode.OK.value) {
-                            return QrcodeResults(null, QrcodeErrorCode.fromValue(error))
+                        val text = bridge.getResultText(result, i) ?: ""
+                        currentError = bridge.getLastError()
+                        if (currentError != QrcodeErrorCode.OK.value) {
+                            return fromError(QrcodeErrorCode.fromValue(currentError))
                         }
 
-                        val points: Array<FloatArray>? = NativeLib.getResultPoints(result, i)
-                        error = NativeLib.getLastError()
-                        if (error != QrcodeErrorCode.OK.value) {
-                            return QrcodeResults(null, QrcodeErrorCode.fromValue(error))
+                        val points: Array<FloatArray>? = bridge.getResultPoints(result, i)
+                        currentError = bridge.getLastError()
+                        if (currentError != QrcodeErrorCode.OK.value) {
+                            return fromError(QrcodeErrorCode.fromValue(currentError))
                         }
 
                         val resultPoints = if (points != null) {
-                            Array(points.size) { ResultPoint(points[it][0], points[it][1]) }
+                            Array(points.size) { idx ->
+                                val point: FloatArray? = points[idx]
+                                val x = if (point != null && point.isNotEmpty()) point[0] else 0f
+                                val y = if (point != null && point.size > 1) point[1] else 0f
+                                ResultPoint(x, y)
+                            }
                         } else {
                             emptyArray()
                         }
-                        val qrCodeResult = QrcodeResult(text, resultPoints)
-                        qrCodeResult
+                        QrcodeResult(text, resultPoints)
                     }
                 }
 
                 return fromResult(results)
-            } catch (_: Exception) {
-                return fromError(QrcodeErrorCode.ERROR_UNKNOWN)
+            } catch (e: Exception) {
+                bridge.log(
+                    LogLevel.ERROR,
+                    "parseResult failed: ${e.javaClass.simpleName}: ${e.message}"
+                )
+                return fromError(QrcodeErrorCode.ERROR_INTERNAL)
             }
         }
 

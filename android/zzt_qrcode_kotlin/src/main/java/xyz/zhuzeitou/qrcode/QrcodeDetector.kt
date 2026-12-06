@@ -1,11 +1,16 @@
 package xyz.zhuzeitou.qrcode
 
 import android.graphics.Bitmap
-import kotlinx.coroutines.suspendCancellableCoroutine
+import android.os.Build
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.withContext
 import java.nio.ByteBuffer
+import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
-import kotlin.coroutines.resume
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
 
 /**
@@ -16,7 +21,11 @@ import kotlin.math.max
  *
  * Implements [AutoCloseable] to ensure the native detector is released.
  */
-class QrcodeDetector : AutoCloseable {
+class QrcodeDetector internal constructor(
+    private val bridge: NativeBridge,
+    private val executor: Executor = threadPool,
+    private val dispatcher: CoroutineDispatcher = defaultDispatcher
+) : AutoCloseable {
     /**
      * Pixel format definition.
      */
@@ -55,11 +64,12 @@ class QrcodeDetector : AutoCloseable {
         fun onResult(results: QrcodeResults)
     }
 
-    private var nativeDetector: Long
+    private val nativeDetector = AtomicLong(bridge.createDetector())
 
-    init {
-        nativeDetector = NativeLib.createDetector()
-    }
+    /**
+     * Creates a new QrcodeDetector instance and initializes the native detector.
+     */
+    constructor() : this(DefaultNativeBridge)
 
     /**
      * Releases the native detector resources.
@@ -67,9 +77,34 @@ class QrcodeDetector : AutoCloseable {
      * Should be called when the detector is no longer needed to prevent memory leaks.
      */
     override fun close() {
-        if (nativeDetector != 0L) {
-            NativeLib.releaseDetector(nativeDetector)
-            nativeDetector = 0
+        val handle = nativeDetector.getAndSet(0L)
+        if (handle != 0L) {
+            bridge.releaseDetector(handle)
+        }
+    }
+
+    private inline fun runNativeDecode(
+        operation: String,
+        decode: (Long) -> Long
+    ): QrcodeResults {
+        val handle = nativeDetector.get()
+        if (handle == 0L) {
+            bridge.log(LogLevel.WARN, "$operation: detector handle is invalid or already closed")
+            return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE)
+        }
+
+        var result = 0L
+        try {
+            result = decode(handle)
+            val error = bridge.getLastError()
+            return QrcodeResults.parseResult(result, error, bridge)
+        } catch (e: Exception) {
+            bridge.log(LogLevel.ERROR, "$operation failed: ${e.javaClass.simpleName}: ${e.message}")
+            return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INTERNAL)
+        } finally {
+            if (result != 0L) {
+                bridge.releaseResult(result)
+            }
         }
     }
 
@@ -83,23 +118,8 @@ class QrcodeDetector : AutoCloseable {
         if (path == null) {
             return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT)
         }
-
-        var result: Long = 0
-        var error = Int.MIN_VALUE
-
-        try {
-            result = NativeLib.detectAndDecodePath(nativeDetector, path)
-            error = NativeLib.getLastError()
-        } catch (_: Exception) {
-            // Silently ignored — result/error remain at defaults.
-        }
-
-        return try {
-            QrcodeResults.parseResult(result, error)
-        } finally {
-            if (result != 0L) {
-                NativeLib.releaseResult(result)
-            }
+        return runNativeDecode("detectQRCodeSync(path)") { handle ->
+            bridge.detectAndDecodePath(handle, path)
         }
     }
 
@@ -110,10 +130,10 @@ class QrcodeDetector : AutoCloseable {
      * @param callback The callback to receive the results.
      */
     fun detectQRCode(path: String?, callback: QrcodeCallback?) {
-        threadPool.execute(Runnable {
+        executor.execute {
             val results = detectQRCodeSync(path)
             callback?.onResult(results)
-        })
+        }
     }
 
     /**
@@ -125,12 +145,8 @@ class QrcodeDetector : AutoCloseable {
      * @param path The path to the image file.
      * @return The detection results.
      */
-    suspend fun detectQRCode(path: String?): QrcodeResults = suspendCancellableCoroutine { cont ->
-        val future = threadPool.submit {
-            val results = detectQRCodeSync(path)
-            if (cont.isActive) cont.resume(results)
-        }
-        cont.invokeOnCancellation { future.cancel(false) }
+    suspend fun detectQRCode(path: String?): QrcodeResults = withContext(dispatcher) {
+        detectQRCodeSync(path)
     }
 
     /**
@@ -143,23 +159,8 @@ class QrcodeDetector : AutoCloseable {
         if (image == null) {
             return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT)
         }
-
-        var result: Long = 0
-        var error = Int.MIN_VALUE
-
-        try {
-            result = NativeLib.detectAndDecodeData(nativeDetector, image)
-            error = NativeLib.getLastError()
-        } catch (_: Exception) {
-            // Silently ignored — result/error remain at defaults.
-        }
-
-        return try {
-            QrcodeResults.parseResult(result, error)
-        } finally {
-            if (result != 0L) {
-                NativeLib.releaseResult(result)
-            }
+        return runNativeDecode("detectQRCodeSync(ByteArray)") { handle ->
+            bridge.detectAndDecodeData(handle, image)
         }
     }
 
@@ -170,10 +171,10 @@ class QrcodeDetector : AutoCloseable {
      * @param callback The callback to receive the results.
      */
     fun detectQRCode(image: ByteArray?, callback: QrcodeCallback?) {
-        threadPool.execute(Runnable {
+        executor.execute {
             val results = detectQRCodeSync(image)
             callback?.onResult(results)
-        })
+        }
     }
 
     /**
@@ -185,14 +186,9 @@ class QrcodeDetector : AutoCloseable {
      * @param image The image file data (e.g., JPEG or PNG bytes).
      * @return The detection results.
      */
-    suspend fun detectQRCode(image: ByteArray?): QrcodeResults =
-        suspendCancellableCoroutine { cont ->
-            val future = threadPool.submit {
-                val results = detectQRCodeSync(image)
-                if (cont.isActive) cont.resume(results)
-            }
-            cont.invokeOnCancellation { future.cancel(false) }
-        }
+    suspend fun detectQRCode(image: ByteArray?): QrcodeResults = withContext(dispatcher) {
+        detectQRCodeSync(image)
+    }
 
     /**
      * Detects and decodes a QR code from an Android Bitmap synchronously.
@@ -204,54 +200,105 @@ class QrcodeDetector : AutoCloseable {
         if (image == null) {
             return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT)
         }
-        var result: Long = 0
-        var error = Int.MIN_VALUE
+        if (image.isRecycled) {
+            bridge.log(LogLevel.WARN, "detectQRCodeSync(Bitmap): bitmap is recycled")
+            return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT)
+        }
+        val width = image.width
+        val height = image.height
+        if (width <= 0 || height <= 0) {
+            bridge.log(
+                LogLevel.WARN,
+                "detectQRCodeSync(Bitmap): invalid bitmap dimensions (${width}x${height})"
+            )
+            return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT)
+        }
+        val config = image.config
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && config == Bitmap.Config.HARDWARE) {
+            bridge.log(
+                LogLevel.WARN,
+                "detectQRCodeSync(Bitmap): HARDWARE bitmap is not readable on CPU"
+            )
+            return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT)
+        }
+        val handle = nativeDetector.get()
+        if (handle == 0L) {
+            bridge.log(
+                LogLevel.WARN,
+                "detectQRCodeSync(Bitmap): detector handle is invalid or already closed"
+            )
+            return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE)
+        }
 
+        var result = 0L
         try {
-            when (val config = image.getConfig()) {
+            when (config) {
                 Bitmap.Config.ALPHA_8, Bitmap.Config.ARGB_8888 -> {
-                    val pixels = ByteArray(image.getByteCount())
+                    val byteCount = image.byteCount
+                    if (byteCount <= 0) {
+                        bridge.log(
+                            LogLevel.WARN,
+                            "detectQRCodeSync(Bitmap): invalid bitmap byteCount ($byteCount)"
+                        )
+                        return QrcodeResults.fromError(
+                            QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT
+                        )
+                    }
+                    val pixels = ByteArray(byteCount)
                     image.copyPixelsToBuffer(ByteBuffer.wrap(pixels))
                     val format =
                         if (config == Bitmap.Config.ALPHA_8) PixelFormat.GRAY else PixelFormat.RGBA
-                    result = NativeLib.detectAndDecodePixels(
-                        nativeDetector,
+                    val stride = image.rowBytes.coerceAtLeast(0)
+                    result = bridge.detectAndDecodePixels(
+                        handle,
                         pixels,
                         format.ordinal,
-                        image.getWidth(),
-                        image.getHeight(),
-                        0
+                        width,
+                        height,
+                        stride
                     )
-                    error = NativeLib.getLastError()
                 }
 
                 else -> {
-                    val pixels = IntArray(image.getWidth() * image.getHeight())
-                    image.getPixels(
-                        pixels, 0, image.getWidth(), 0, 0, image.getWidth(), image.getHeight()
-                    )
-                    val format = PixelFormat.BGRA
-                    result = NativeLib.detectAndDecodePixels(
-                        nativeDetector,
+                    val pixelCount = width.toLong() * height.toLong()
+                    if (pixelCount > Int.MAX_VALUE) {
+                        bridge.log(
+                            LogLevel.WARN,
+                            "detectQRCodeSync(Bitmap): bitmap pixel count overflow (${width}x${height})"
+                        )
+                        return QrcodeResults.fromError(
+                            QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT
+                        )
+                    }
+                    val pixels = IntArray(pixelCount.toInt())
+                    image.getPixels(pixels, 0, width, 0, 0, width, height)
+                    result = bridge.detectAndDecodePixels(
+                        handle,
                         pixels,
-                        format.ordinal,
-                        image.getWidth(),
-                        image.getHeight(),
+                        PixelFormat.BGRA.ordinal,
+                        width,
+                        height,
                         0
                     )
-                    error = NativeLib.getLastError()
                 }
-
             }
-        } catch (_: Exception) {
-            // Silently ignored — result/error remain at defaults.
-        }
-
-        return try {
-            QrcodeResults.parseResult(result, error)
+            val error = bridge.getLastError()
+            return QrcodeResults.parseResult(result, error, bridge)
+        } catch (e: IllegalStateException) {
+            bridge.log(LogLevel.WARN, "detectQRCodeSync(Bitmap): invalid bitmap state: ${e.message}")
+            return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT)
+        } catch (e: IllegalArgumentException) {
+            bridge.log(LogLevel.WARN, "detectQRCodeSync(Bitmap): invalid bitmap argument: ${e.message}")
+            return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT)
+        } catch (e: Exception) {
+            bridge.log(
+                LogLevel.ERROR,
+                "detectQRCodeSync(Bitmap) failed: ${e.javaClass.simpleName}: ${e.message}"
+            )
+            return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INTERNAL)
         } finally {
             if (result != 0L) {
-                NativeLib.releaseResult(result)
+                bridge.releaseResult(result)
             }
         }
     }
@@ -263,10 +310,10 @@ class QrcodeDetector : AutoCloseable {
      * @param callback The callback to receive the results.
      */
     fun detectQRCode(image: Bitmap?, callback: QrcodeCallback?) {
-        threadPool.execute(Runnable {
+        executor.execute {
             val results = detectQRCodeSync(image)
             callback?.onResult(results)
-        })
+        }
     }
 
     /**
@@ -278,12 +325,8 @@ class QrcodeDetector : AutoCloseable {
      * @param image The Android Bitmap image.
      * @return The detection results.
      */
-    suspend fun detectQRCode(image: Bitmap?): QrcodeResults = suspendCancellableCoroutine { cont ->
-        val future = threadPool.submit {
-            val results = detectQRCodeSync(image)
-            if (cont.isActive) cont.resume(results)
-        }
-        cont.invokeOnCancellation { future.cancel(false) }
+    suspend fun detectQRCode(image: Bitmap?): QrcodeResults = withContext(dispatcher) {
+        detectQRCodeSync(image)
     }
 
     /**
@@ -301,24 +344,8 @@ class QrcodeDetector : AutoCloseable {
         if (pixels == null) {
             return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT)
         }
-        var result: Long = 0
-        var error = Int.Companion.MIN_VALUE
-
-        try {
-            result = NativeLib.detectAndDecodePixels(
-                nativeDetector, pixels, format.ordinal, width, height, 0
-            )
-            error = NativeLib.getLastError()
-        } catch (_: Exception) {
-            // Silently ignored — result/error remain at defaults.
-        }
-
-        return try {
-            QrcodeResults.parseResult(result, error)
-        } finally {
-            if (result != 0L) {
-                NativeLib.releaseResult(result)
-            }
+        return runNativeDecode("detectQRCodeSync(pixels)") { handle ->
+            bridge.detectAndDecodePixels(handle, pixels, format.ordinal, width, height, 0)
         }
     }
 
@@ -334,10 +361,10 @@ class QrcodeDetector : AutoCloseable {
     fun detectQRCode(
         pixels: ByteArray?, format: PixelFormat, width: Int, height: Int, callback: QrcodeCallback?
     ) {
-        threadPool.execute(Runnable {
+        executor.execute {
             val results = detectQRCodeSync(pixels, format, width, height)
             callback?.onResult(results)
-        })
+        }
     }
 
     /**
@@ -354,16 +381,19 @@ class QrcodeDetector : AutoCloseable {
      */
     suspend fun detectQRCode(
         pixels: ByteArray?, format: PixelFormat, width: Int, height: Int
-    ): QrcodeResults = suspendCancellableCoroutine { cont ->
-        val future = threadPool.submit {
-            val results = detectQRCodeSync(pixels, format, width, height)
-            if (cont.isActive) cont.resume(results)
-        }
-        cont.invokeOnCancellation { future.cancel(false) }
+    ): QrcodeResults = withContext(dispatcher) {
+        detectQRCodeSync(pixels, format, width, height)
     }
 
     companion object {
-        private val threadPool: ExecutorService =
-            Executors.newFixedThreadPool(max(1, Runtime.getRuntime().availableProcessors() - 1))
+        private val workerId = AtomicInteger(1)
+        private val threadPool: ExecutorService = Executors.newFixedThreadPool(
+            max(1, Runtime.getRuntime().availableProcessors() - 1)
+        ) { runnable ->
+            Thread(runnable, "zzt-qrcode-worker-${workerId.getAndIncrement()}").apply {
+                isDaemon = true
+            }
+        }
+        private val defaultDispatcher: CoroutineDispatcher = threadPool.asCoroutineDispatcher()
     }
 }

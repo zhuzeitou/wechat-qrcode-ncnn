@@ -33,7 +33,7 @@ object QrcodeLog {
     private val listeners = java.util.concurrent.CopyOnWriteArrayList<QrcodeLogCallback>()
     private val mainThreadListeners = java.util.concurrent.CopyOnWriteArrayList<QrcodeLogCallback>()
     @Suppress("DEPRECATION")
-    private val mainHandler = Handler(Looper.getMainLooper())
+    private val mainHandler: Handler by lazy { Handler(Looper.getMainLooper()) }
     private val dispatching = ThreadLocal<Boolean>()
     private var desiredEnabled = false
     private var actualEnabled = false
@@ -152,6 +152,15 @@ object QrcodeLog {
             }
             if (interrupted) Thread.currentThread().interrupt()
         }
+    }
+
+    internal fun logManaged(level: LogLevel, message: String) {
+        synchronized(lock) {
+            if ((listeners.isEmpty() && mainThreadListeners.isEmpty()) || level.nativeValue < desiredLevel) {
+                return
+            }
+        }
+        dispatch(level.nativeValue, message)
     }
 
     internal fun dispatch(level: Int, message: String) {
