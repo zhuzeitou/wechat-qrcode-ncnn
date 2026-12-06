@@ -855,7 +855,7 @@ int test_qrcode_logging_edge_cases() {
 
     const unsigned char pixels[4] = {0, 0, 0, 0};
     const unsigned char data[4] = {1, 2, 3, 4};
-    const char8_t path[] = u8"nonexistent_file_edge_case.png";
+    const char path[] = "nonexistent_file_edge_case.png";
     zzt_qrcode_result_h result = nullptr;
 
     clear(capture);
@@ -863,7 +863,7 @@ int test_qrcode_logging_edge_cases() {
               ZZT_QRCODE_ERROR_INVALID_HANDLE, "pixels rejects null detector before conversion");
     EXPECT_EQ(zzt_qrcode_detect_and_decode_data(nullptr, data, sizeof(data), &result),
               ZZT_QRCODE_ERROR_INVALID_HANDLE, "data rejects null detector before imdecode");
-    EXPECT_EQ(zzt_qrcode_detect_and_decode_path_u8(nullptr, path, &result),
+    EXPECT_EQ(zzt_qrcode_detect_and_decode_path_u8(nullptr, reinterpret_cast<const char8_t *>(path), &result),
               ZZT_QRCODE_ERROR_INVALID_HANDLE, "path_u8 rejects null detector before imread");
     {
         const auto events = snapshot(capture);

@@ -11,8 +11,12 @@ jobs:
         include:
           - arch: arm64
             platform: MAC_ARM64
+            build_tests: "ON"
+            run_tests: true
           - arch: x86_64
             platform: MAC
+            build_tests: "OFF"
+            run_tests: false
 
     name: macOS ${{ matrix.arch }}
     runs-on: macos-latest
@@ -36,9 +40,14 @@ jobs:
           -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           -DCMAKE_TOOLCHAIN_FILE=core/third_party/ncnn/toolchains/ios.toolchain.cmake
           -DPLATFORM=${{ matrix.platform }}
+          -DZZT_BUILD_TESTS=${{ matrix.build_tests }}
 
       - name: Build
         run: cmake --build build -j$(sysctl -n hw.ncpu)
+
+      - name: Run tests
+        if: matrix.run_tests
+        run: ctest --test-dir build --output-on-failure
 
       - name: Install
         run: cmake --install build --prefix ./install_output
@@ -47,7 +56,10 @@ jobs:
         run: |
           test -f install_output/lib/libzzt_qrcode.dylib
           echo "✅ libzzt_qrcode.dylib found"
-
+          if [ -e install_output/bin/qrcode_validation_test ] || [ -e install_output/bin/qrcodetest ]; then
+            echo "❌ Test executables must not be installed in release artifacts"
+            exit 1
+          fi
       - name: Upload artifacts
         uses: actions/upload-artifact@v6
         with:

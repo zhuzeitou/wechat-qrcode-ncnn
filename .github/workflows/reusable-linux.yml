@@ -13,10 +13,14 @@ jobs:
             runner: ubuntu-latest
             cmake_extra: ""
             install_deps: ""
+            build_tests: "ON"
+            run_tests: true
           - arch: arm64
             runner: ubuntu-24.04-arm
             cmake_extra: ""
             install_deps: ""
+            build_tests: "ON"
+            run_tests: true
           - arch: x86
             runner: ubuntu-latest
             cmake_extra: >-
@@ -24,6 +28,8 @@ jobs:
               -DCMAKE_CXX_FLAGS=-m32
               -DCMAKE_SYSTEM_PROCESSOR=i686
             install_deps: gcc-multilib g++-multilib
+            build_tests: "ON"
+            run_tests: true
 
     name: Linux ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
@@ -50,10 +56,15 @@ jobs:
           -DCMAKE_BUILD_TYPE=Release
           -DCMAKE_C_COMPILER_LAUNCHER=ccache
           -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          -DZZT_BUILD_TESTS=${{ matrix.build_tests }}
           ${{ matrix.cmake_extra }}
 
       - name: Build
         run: cmake --build build -j$(nproc)
+
+      - name: Run tests
+        if: matrix.run_tests
+        run: ctest --test-dir build --output-on-failure
 
       - name: Install
         run: cmake --install build --prefix ./install_output
@@ -62,7 +73,10 @@ jobs:
         run: |
           test -f install_output/lib/libzzt_qrcode.so
           echo "✅ libzzt_qrcode.so found"
-
+          if [ -e install_output/bin/qrcode_validation_test ] || [ -e install_output/bin/qrcodetest ]; then
+            echo "❌ Test executables must not be installed in release artifacts"
+            exit 1
+          fi
       - name: Upload artifacts
         uses: actions/upload-artifact@v6
         with:

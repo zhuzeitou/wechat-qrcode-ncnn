@@ -41,6 +41,12 @@ jobs:
           mkdir -p "$dest"
           cp -r native-libs/. "$dest/"
 
+      - name: Run Unit Tests
+        working-directory: android
+        run: |
+          chmod +x ./gradlew
+          ./gradlew :${{ matrix.module }}:testDebugUnitTest
+
       - name: Build AAR
         working-directory: android
         run: |

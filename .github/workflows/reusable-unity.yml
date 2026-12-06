@@ -198,6 +198,7 @@ jobs:
           
           if [ $MISSING_META -eq 1 ]; then
             echo "Some .meta files are missing in the repository. Please ensure they are committed."
+            exit 1
           else
             echo "✅ All required .meta files found"
           fi

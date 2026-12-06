@@ -16,12 +16,18 @@ jobs:
           - arch: x64
             msvc_arch: x64
             runner: windows-latest
+            build_tests: "ON"
+            run_tests: true
           - arch: x86
             msvc_arch: amd64_x86
             runner: windows-latest
+            build_tests: "ON"
+            run_tests: true
           - arch: arm64
             msvc_arch: amd64_arm64
             runner: windows-2022
+            build_tests: "OFF"
+            run_tests: false
 
     name: Windows ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
@@ -43,10 +49,14 @@ jobs:
           key: ccache-windows-${{ matrix.arch }}
 
       - name: Configure
-        run: cmake -G Ninja -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+        run: cmake -G Ninja -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DZZT_BUILD_TESTS=${{ matrix.build_tests }}
 
       - name: Build
         run: cmake --build build -j $env:NUMBER_OF_PROCESSORS
+
+      - name: Run tests
+        if: matrix.run_tests
+        run: ctest --test-dir build --output-on-failure
 
       - name: Install
         run: cmake --install build --prefix ./install_output
@@ -57,6 +67,10 @@ jobs:
             Write-Host "✅ zzt_qrcode.dll found"
           } else {
             Write-Error "❌ zzt_qrcode.dll not found"
+            exit 1
+          }
+          if ((Test-Path install_output/bin/qrcode_validation_test.exe) -or (Test-Path install_output/bin/qrcodetest.exe)) {
+            Write-Error "❌ Test executables must not be installed in release artifacts"
             exit 1
           }
 

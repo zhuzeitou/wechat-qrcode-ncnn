@@ -1,10 +1,11 @@
 ﻿#include <atomic>
 #include <chrono>
-#include <codecvt>
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <ostream>
+#include <string>
 #include <vector>
 
 #ifdef _WIN32
@@ -68,7 +69,7 @@ int main(int argc, char *argv[]) {
         std::vector<char8_t> path_u8(u8_size + 1, 0);
         WideCharToMultiByte(CP_UTF8, 0, LPWSTR(path_u16.data()), -1, LPSTR(path_u8.data()), u8_size, nullptr, nullptr);
 #else
-        int u8_size = strlen(path);
+        const size_t u8_size = std::strlen(path);
         std::vector<char8_t> path_u8(u8_size + 1, 0);
         std::copy(path, path + u8_size, path_u8.data());
 #endif
