@@ -29,7 +29,7 @@ class QrcodeResults private constructor(
      * Single QR Code result.
      *
      * @property text Decoded text content.
-     * @property resultPoints Corner points of the QR code.
+     * @property resultPoints ZXing localization points of the QR code ([bottomLeft, topLeft, topRight], plus optional [alignmentPattern] for Version >= 2).
      */
     class QrcodeResult internal constructor(
         val text: String, val resultPoints: Array<ResultPoint>

@@ -250,11 +250,11 @@ ZZT_QRCODE_API zzt_qrcode_error_t zzt_qrcode_get_result_text(zzt_qrcode_result_h
                                                            int *buffer_size);
 
 /**
- * Get the QR code vertex coordinates at the specified index.
+ * Get the QR code ZXing localization points at the specified index.
  * @param result Result list handle.
  * @param index Result index (starts from 0).
- * @param output_point Output vertex coordinate array (usually 4 points, 8 float values in total, in order x0, y0, x1, y1, ...). If NULL, only returns the required array size.
- * @param buffer_size Input/Output parameter. Input indicates array capacity (number of float elements), output returns the actual required array size (usually 8).
+ * @param output_point Output coordinate array in order x0, y0, x1, y1, ... representing [bottomLeft, topLeft, topRight] (3 points / 6 floats for Version 1 or when no alignment pattern is used) or [bottomLeft, topLeft, topRight, alignmentPattern] (4 points / 8 floats for Version >= 2 with an alignment pattern). If NULL, only returns the required array size.
+ * @param buffer_size Input/Output parameter. Input indicates array capacity (number of float elements), output returns the actual required array size (6 or 8 floats).
  * @return ZZT_QRCODE_OK Success
  *         ZZT_QRCODE_ERROR_INVALID_HANDLE Invalid result handle
  *         ZZT_QRCODE_ERROR_INVALID_INDEX Index out of bounds

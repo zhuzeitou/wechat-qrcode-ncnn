@@ -32,7 +32,7 @@ public class QrcodeResults {
     public static class QrcodeResult {
         /** Decoded text content */
         public final String text;
-        /** Corner points of the QR code */
+        /** ZXing localization points of the QR code ([bottomLeft, topLeft, topRight], plus optional [alignmentPattern] for Version >= 2). */
         public final ResultPoint[] resultPoints;
 
         QrcodeResult(String text, ResultPoint[] resultPoints) {

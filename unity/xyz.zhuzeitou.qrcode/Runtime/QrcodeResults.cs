@@ -41,7 +41,7 @@ namespace ZZT.QRCode
         {
             /// <summary>Decoded text content.</summary>
             public string Text { get; }
-            /// <summary>Corner points of the QR code.</summary>
+            /// <summary>ZXing localization points of the QR code ([bottomLeft, topLeft, topRight], plus optional [alignmentPattern] for Version >= 2).</summary>
             public ResultPoint[] Points { get; }
 
             internal QrcodeResult(string text, ResultPoint[] points)
