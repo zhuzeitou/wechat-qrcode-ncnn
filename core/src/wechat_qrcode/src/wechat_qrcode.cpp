@@ -141,21 +141,24 @@ vector<string> WeChatQRCode::Impl::decode(const Mat& img,
                     if (use_nn_detector_)
                         points_qr = aligner.warpBack(points_qr);
 
-                    int num_points = static_cast<int>(points_qr.size());
-                    auto point_to_save = Mat(num_points, 2, CV_32FC1);
-                    for (int j = 0; j < num_points; ++j) {
-                        point_to_save.ptr<float>(j)[0] = points_qr[j].x;
-                        point_to_save.ptr<float>(j)[1] = points_qr[j].y;
-                    }
-                    // try to find duplicate qr corners
-                    bool isDuplicate = false;
+                    // Try to find duplicate QR codes by finder patterns [BL, TL, TR]
+                    size_t duplicate_index = check_points.size();
                     const float eps = 10.f;
-                    for (const auto &tmp_points : check_points) {
-                        if (tmp_points.size() != points_qr.size() || tmp_points.empty()) {
+                    for (size_t idx = 0; idx < check_points.size(); ++idx) {
+                        const auto& tmp_points = check_points[idx];
+                        if (tmp_points.empty() || points_qr.empty()) {
+                            continue;
+                        }
+                        size_t compare_count = 0;
+                        if (tmp_points.size() >= 3 && points_qr.size() >= 3) {
+                            compare_count = 3;
+                        } else if (tmp_points.size() == points_qr.size()) {
+                            compare_count = tmp_points.size();
+                        } else {
                             continue;
                         }
                         bool all_close = true;
-                        for (size_t j = 0; j < tmp_points.size(); ++j) {
+                        for (size_t j = 0; j < compare_count; ++j) {
                             if (std::abs(tmp_points[j].x - points_qr[j].x) >= eps ||
                                 std::abs(tmp_points[j].y - points_qr[j].y) >= eps) {
                                 all_close = false;
@@ -163,14 +166,27 @@ vector<string> WeChatQRCode::Impl::decode(const Mat& img,
                             }
                         }
                         if (all_close) {
-                            isDuplicate = true;
+                            duplicate_index = idx;
                             break;
                         }
                     }
-                    if (!isDuplicate) {
+                    auto make_points_mat = [](const vector<Point2f>& pts) {
+                        const int num_points = static_cast<int>(pts.size());
+                        Mat mat(num_points, 2, CV_32FC1);
+                        for (int j = 0; j < num_points; ++j) {
+                            mat.ptr<float>(j)[0] = pts[j].x;
+                            mat.ptr<float>(j)[1] = pts[j].y;
+                        }
+                        return mat;
+                    };
+                    if (duplicate_index == check_points.size()) {
+                        points.push_back(make_points_mat(points_qr));
                         decode_results.push_back(std::move(candidate_results[i]));
-                        points.push_back(point_to_save);
                         check_points.push_back(std::move(points_qr));
+                    } else if (points_qr.size() > check_points[duplicate_index].size()) {
+                        points[duplicate_index] = make_points_mat(points_qr);
+                        decode_results[duplicate_index] = std::move(candidate_results[i]);
+                        check_points[duplicate_index] = std::move(points_qr);
                     }
                 }
                 break;
