@@ -1,4 +1,6 @@
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -654,76 +656,145 @@ int test_unicode_paths() {
     return 0;
 }
 
-int test_real_qrcode_decode() {
-    static const char *kQrV1Hello[21] = {
-        "#######..#.##.#######",
-        "#.....#.#...#.#.....#",
-        "#.###.#..#..#.#.###.#",
-        "#.###.#.......#.###.#",
-        "#.###.#.#..##.#.###.#",
-        "#.....#..#.#..#.....#",
-        "#######.#.#.#.#######",
-        ".....................",
-        "#.#.#.#..##.#...#..#.",
-        "##..##..##.#.#.#....#",
-        "####.#######.###.#...",
-        "####.#.#.#.###.#####.",
-        "..##.#####.#.###..#.#",
-        "........#.#...#...#.#",
-        "#######..##.#...#.#..",
-        "#.....#..##...#...###",
-        "#.###.#.##..#.#.#.#.#",
-        "#.###.#....#.#.#.#.#.",
-        "#.###.#.####.###..#.#",
-        "#.....#...####.###.##",
-        "#######.##.#.###..#.#",
-    };
+static const char *kQrV1Hello[21] = {
+    "#######..#.##.#######",
+    "#.....#.#...#.#.....#",
+    "#.###.#..#..#.#.###.#",
+    "#.###.#.......#.###.#",
+    "#.###.#.#..##.#.###.#",
+    "#.....#..#.#..#.....#",
+    "#######.#.#.#.#######",
+    ".....................",
+    "#.#.#.#..##.#...#..#.",
+    "##..##..##.#.#.#....#",
+    "####.#######.###.#...",
+    "####.#.#.#.###.#####.",
+    "..##.#####.#.###..#.#",
+    "........#.#...#...#.#",
+    "#######..##.#...#.#..",
+    "#.....#..##...#...###",
+    "#.###.#.##..#.#.#.#.#",
+    "#.###.#....#.#.#.#.#.",
+    "#.###.#.####.###..#.#",
+    "#.....#...####.###.##",
+    "#######.##.#.###..#.#",
+};
 
+static const char *kQrV2Test[25] = {
+    "#######.#....#..#.#######",
+    "#.....#.#..###..#.#.....#",
+    "#.###.#.##..#...#.#.###.#",
+    "#.###.#.###.##.#..#.###.#",
+    "#.###.#..##.#.#.#.#.###.#",
+    "#.....#.###..#..#.#.....#",
+    "#######.#.#.#.#.#.#######",
+    "..........##..##.........",
+    "##..###...#.#.#....#.####",
+    "#....#..#....#..#.#.##.##",
+    "..#...#..##....##....##..",
+    ".#####.#.#..#..#...#.####",
+    "#..#.###...#..#.#.###.#..",
+    "#.####.####.##..#...#####",
+    "...####.##.##..#..###.#..",
+    "...#...###.#...#...##.###",
+    "###...#..##.#.########...",
+    "........##...#..#...#..##",
+    "#######..##.....#.#.#.#..",
+    "#.....#.##..#.###...#.###",
+    "#.###.#.#..#.##.######.##",
+    "#.###.#..#..#.#.#####..##",
+    "#.###.#..########..#.#.#.",
+    "#.....#.#.##.#.....##.##.",
+    "#######.###.##.....##..##",
+};
+
+int bytes_per_pixel(zzt_qrcode_pixel_format_t format) {
+    if (format == ZZT_QRCODE_PIXEL_GRAY) return 1;
+    if (format == ZZT_QRCODE_PIXEL_RGB || format == ZZT_QRCODE_PIXEL_BGR) return 3;
+    return 4;
+}
+
+void write_pixel(unsigned char *px, zzt_qrcode_pixel_format_t format, unsigned char v) {
+    if (format == ZZT_QRCODE_PIXEL_GRAY) {
+        px[0] = v;
+    } else if (format == ZZT_QRCODE_PIXEL_RGB || format == ZZT_QRCODE_PIXEL_BGR) {
+        px[0] = v;
+        px[1] = v;
+        px[2] = v;
+    } else if (format == ZZT_QRCODE_PIXEL_ARGB) {
+        px[0] = 0xAA;
+        px[1] = v;
+        px[2] = v;
+        px[3] = v;
+    } else if (format == ZZT_QRCODE_PIXEL_ABGR) {
+        px[0] = 0x55;
+        px[1] = v;
+        px[2] = v;
+        px[3] = v;
+    } else {
+        px[0] = v;
+        px[1] = v;
+        px[2] = v;
+        px[3] = 0xFF;
+    }
+}
+
+void render_qr_onto_canvas(std::vector<unsigned char> &buffer,
+                           int canvas_w,
+                           int canvas_h,
+                           int row_bytes,
+                           zzt_qrcode_pixel_format_t format,
+                           const char *const *matrix,
+                           int dim,
+                           int offset_x,
+                           int offset_y,
+                           int module_size,
+                           int quiet_zone,
+                           bool mirrored = false,
+                           bool gradient = false) {
+    const int bpp = bytes_per_pixel(format);
+    const int box_px = (dim + 2 * quiet_zone) * module_size;
+    for (int ly = 0; ly < box_px; ++ly) {
+        const int y = offset_y + ly;
+        if (y < 0 || y >= canvas_h) continue;
+        const int my = ly / module_size - quiet_zone;
+        unsigned char *row = buffer.data() + static_cast<size_t>(y) * static_cast<size_t>(row_bytes);
+        for (int lx = 0; lx < box_px; ++lx) {
+            const int x = offset_x + lx;
+            if (x < 0 || x >= canvas_w) continue;
+            int mx = lx / module_size - quiet_zone;
+            if (mirrored && mx >= 0 && mx < dim) {
+                mx = dim - 1 - mx;
+            }
+            const bool black = (mx >= 0 && mx < dim && my >= 0 && my < dim && matrix[my][mx] == '#');
+            unsigned char v = black ? 0u : 255u;
+            if (gradient) {
+                const int white_v = 120 + (120 * x) / (std::max)(1, canvas_w - 1);
+                const int black_v = (std::max)(0, white_v - 100);
+                v = static_cast<unsigned char>(black ? black_v : white_v);
+            }
+            write_pixel(row + static_cast<size_t>(x) * static_cast<size_t>(bpp), format, v);
+        }
+    }
+}
+
+bool point_near(float x, float y, float expected_x, float expected_y, float tolerance) {
+    return std::fabs(x - expected_x) <= tolerance && std::fabs(y - expected_y) <= tolerance;
+}
+
+int test_real_qrcode_decode() {
     auto verify_qr_case = [&](zzt_qrcode_detector_h detector, zzt_qrcode_pixel_format_t format,
                               int module_size, int quiet_zone, int extra_stride) -> int {
         const int dim_modules = 21 + 2 * quiet_zone;
         const int width = dim_modules * module_size;
         const int height = dim_modules * module_size;
-        int bpp = 1;
-        if (format == ZZT_QRCODE_PIXEL_RGB || format == ZZT_QRCODE_PIXEL_BGR) bpp = 3;
-        else if (format != ZZT_QRCODE_PIXEL_GRAY) bpp = 4;
+        const int bpp = bytes_per_pixel(format);
 
         const int stride = extra_stride > 0 ? (width * bpp + extra_stride) : 0;
         const int row_bytes = stride > 0 ? stride : (width * bpp);
         std::vector<unsigned char> buffer(static_cast<size_t>(row_bytes) * static_cast<size_t>(height), 0xFF);
-
-        for (int y = 0; y < height; ++y) {
-            const int my = y / module_size - quiet_zone;
-            unsigned char *row = buffer.data() + static_cast<size_t>(y) * static_cast<size_t>(row_bytes);
-            for (int x = 0; x < width; ++x) {
-                const int mx = x / module_size - quiet_zone;
-                const bool black = (mx >= 0 && mx < 21 && my >= 0 && my < 21 && kQrV1Hello[my][mx] == '#');
-                const unsigned char v = black ? 0u : 255u;
-                unsigned char *px = row + static_cast<size_t>(x) * static_cast<size_t>(bpp);
-                if (format == ZZT_QRCODE_PIXEL_GRAY) {
-                    px[0] = v;
-                } else if (format == ZZT_QRCODE_PIXEL_RGB || format == ZZT_QRCODE_PIXEL_BGR) {
-                    px[0] = v;
-                    px[1] = v;
-                    px[2] = v;
-                } else if (format == ZZT_QRCODE_PIXEL_ARGB) {
-                    px[0] = 0xAA;
-                    px[1] = v;
-                    px[2] = v;
-                    px[3] = v;
-                } else if (format == ZZT_QRCODE_PIXEL_ABGR) {
-                    px[0] = 0x55;
-                    px[1] = v;
-                    px[2] = v;
-                    px[3] = v;
-                } else {
-                    px[0] = v;
-                    px[1] = v;
-                    px[2] = v;
-                    px[3] = 0xFF;
-                }
-            }
-        }
+        render_qr_onto_canvas(buffer, width, height, row_bytes, format, kQrV1Hello, 21, 0, 0,
+                              module_size, quiet_zone);
 
         zzt_qrcode_result_h result = nullptr;
         EXPECT_EQ(zzt_qrcode_detect_and_decode_pixels(detector, buffer.data(), format, width, height, stride, &result),
@@ -750,6 +821,12 @@ int test_real_qrcode_decode() {
             EXPECT_TRUE(pts[i * 2] >= 0.0f && pts[i * 2] <= static_cast<float>(width), "QR point x in range");
             EXPECT_TRUE(pts[i * 2 + 1] >= 0.0f && pts[i * 2 + 1] <= static_cast<float>(height), "QR point y in range");
         }
+        const float tol = 1.5f * static_cast<float>(module_size);
+        const float near_c = (static_cast<float>(quiet_zone) + 3.5f) * static_cast<float>(module_size);
+        const float far_c = (static_cast<float>(quiet_zone) + 17.5f) * static_cast<float>(module_size);
+        EXPECT_TRUE(point_near(pts[0], pts[1], near_c, far_c, tol), "V1 point[0] is bottomLeft");
+        EXPECT_TRUE(point_near(pts[2], pts[3], near_c, near_c, tol), "V1 point[1] is topLeft");
+        EXPECT_TRUE(point_near(pts[4], pts[5], far_c, near_c, tol), "V1 point[2] is topRight");
 
         EXPECT_EQ(zzt_qrcode_release_result(result), ZZT_QRCODE_OK, "release QR result");
         return 0;
@@ -765,6 +842,220 @@ int test_real_qrcode_decode() {
     if (int r = verify_qr_case(detector, ZZT_QRCODE_PIXEL_GRAY, 2, 12, 0)) return r;
 
     EXPECT_EQ(zzt_qrcode_release_detector(detector), ZZT_QRCODE_OK, "release real QR decode detector");
+    return 0;
+}
+
+int test_qrcode_variants_and_scaling() {
+    zzt_qrcode_detector_h detector = zzt_qrcode_create_detector();
+    EXPECT_TRUE(detector != nullptr, "create variant QR decode detector");
+
+    // 1. Mirrored Version 1 QR: verifies applyMirroredCorrection swaps BL and TR
+    {
+        const int ms = 6;
+        const int qz = 4;
+        const int dim = 21;
+        const int size = (dim + 2 * qz) * ms;
+        std::vector<unsigned char> buf(static_cast<size_t>(size) * static_cast<size_t>(size), 0xFF);
+        render_qr_onto_canvas(buf, size, size, size, ZZT_QRCODE_PIXEL_GRAY, kQrV1Hello, dim, 0, 0, ms, qz, true);
+
+        zzt_qrcode_result_h result = nullptr;
+        EXPECT_EQ(zzt_qrcode_detect_and_decode_pixels(detector, buf.data(), ZZT_QRCODE_PIXEL_GRAY, size, size, 0, &result),
+                  ZZT_QRCODE_OK, "decode mirrored V1 QR");
+        int count = 0;
+        EXPECT_EQ(zzt_qrcode_get_result_size(result, &count), ZZT_QRCODE_OK, "mirrored V1 result count");
+        EXPECT_EQ(count, 1, "mirrored V1 count == 1");
+        int text_len = 0;
+        EXPECT_EQ(zzt_qrcode_get_result_text(result, 0, nullptr, &text_len), ZZT_QRCODE_OK, "mirrored V1 text len");
+        std::vector<char> text(static_cast<size_t>(text_len), 0);
+        EXPECT_EQ(zzt_qrcode_get_result_text(result, 0, text.data(), &text_len), ZZT_QRCODE_OK, "mirrored V1 text");
+        EXPECT_TRUE(std::strcmp(text.data(), "HELLO") == 0, "mirrored V1 text == HELLO");
+
+        int pts_len = 0;
+        EXPECT_EQ(zzt_qrcode_get_result_points(result, 0, nullptr, &pts_len), ZZT_QRCODE_OK, "mirrored V1 pts len");
+        EXPECT_EQ(pts_len, 6, "mirrored V1 has 3 points (6 floats)");
+        std::vector<float> pts(static_cast<size_t>(pts_len), -1.0f);
+        EXPECT_EQ(zzt_qrcode_get_result_points(result, 0, pts.data(), &pts_len), ZZT_QRCODE_OK, "mirrored V1 pts");
+        const float tol = 1.5f * static_cast<float>(ms);
+        const float near_c = (static_cast<float>(qz) + 3.5f) * static_cast<float>(ms);
+        const float far_c = (static_cast<float>(qz) + 17.5f) * static_cast<float>(ms);
+        EXPECT_TRUE(point_near(pts[0], pts[1], far_c, far_c, tol), "mirrored V1 point[0] is logical BL");
+        EXPECT_TRUE(point_near(pts[2], pts[3], far_c, near_c, tol), "mirrored V1 point[1] is logical TL");
+        EXPECT_TRUE(point_near(pts[4], pts[5], near_c, near_c, tol), "mirrored V1 point[2] is logical TR");
+        EXPECT_EQ(zzt_qrcode_release_result(result), ZZT_QRCODE_OK, "release mirrored V1 result");
+    }
+
+    // 2. Version 2 QR (25x25): verifies 4 localization points [BL, TL, TR, AP]
+    {
+        const int ms = 6;
+        const int qz = 4;
+        const int dim = 25;
+        const int size = (dim + 2 * qz) * ms;
+        std::vector<unsigned char> buf(static_cast<size_t>(size) * static_cast<size_t>(size), 0xFF);
+        render_qr_onto_canvas(buf, size, size, size, ZZT_QRCODE_PIXEL_GRAY, kQrV2Test, dim, 0, 0, ms, qz);
+
+        zzt_qrcode_result_h result = nullptr;
+        EXPECT_EQ(zzt_qrcode_detect_and_decode_pixels(detector, buf.data(), ZZT_QRCODE_PIXEL_GRAY, size, size, 0, &result),
+                  ZZT_QRCODE_OK, "decode V2 QR");
+        int count = 0;
+        EXPECT_EQ(zzt_qrcode_get_result_size(result, &count), ZZT_QRCODE_OK, "V2 result count");
+        EXPECT_EQ(count, 1, "V2 count == 1");
+        int text_len = 0;
+        EXPECT_EQ(zzt_qrcode_get_result_text(result, 0, nullptr, &text_len), ZZT_QRCODE_OK, "V2 text len");
+        std::vector<char> text(static_cast<size_t>(text_len), 0);
+        EXPECT_EQ(zzt_qrcode_get_result_text(result, 0, text.data(), &text_len), ZZT_QRCODE_OK, "V2 text");
+        EXPECT_TRUE(std::strcmp(text.data(), "ZZT-QRCODE-V2-TEST-001") == 0, "V2 decoded text matches");
+
+        int pts_len = 0;
+        EXPECT_EQ(zzt_qrcode_get_result_points(result, 0, nullptr, &pts_len), ZZT_QRCODE_OK, "V2 pts len");
+        EXPECT_EQ(pts_len, 8, "V2 QR has 4 points (8 floats)");
+        std::vector<float> pts(static_cast<size_t>(pts_len), -1.0f);
+        EXPECT_EQ(zzt_qrcode_get_result_points(result, 0, pts.data(), &pts_len), ZZT_QRCODE_OK, "V2 pts");
+        const float tol = 1.5f * static_cast<float>(ms);
+        const float c_3_5 = (static_cast<float>(qz) + 3.5f) * static_cast<float>(ms);
+        const float c_21_5 = (static_cast<float>(qz) + 21.5f) * static_cast<float>(ms);
+        const float c_18_5 = (static_cast<float>(qz) + 18.5f) * static_cast<float>(ms);
+        EXPECT_TRUE(point_near(pts[0], pts[1], c_3_5, c_21_5, tol), "V2 point[0] is bottomLeft");
+        EXPECT_TRUE(point_near(pts[2], pts[3], c_3_5, c_3_5, tol), "V2 point[1] is topLeft");
+        EXPECT_TRUE(point_near(pts[4], pts[5], c_21_5, c_3_5, tol), "V2 point[2] is topRight");
+        EXPECT_TRUE(point_near(pts[6], pts[7], c_18_5, c_18_5, tol), "V2 point[3] is alignmentPattern");
+        EXPECT_EQ(zzt_qrcode_release_result(result), ZZT_QRCODE_OK, "release V2 result");
+    }
+
+    // 3. Multi-QR + high-res bicubic downscale (1200x800 > 400x400 target area)
+    {
+        const int canvas_w = 1200;
+        const int canvas_h = 800;
+        const int ms = 8;
+        const int qz = 4;
+        const int v1_ox = 80, v1_oy = 200;
+        const int v2_ox = 650, v2_oy = 180;
+        std::vector<unsigned char> canvas(static_cast<size_t>(canvas_w) * static_cast<size_t>(canvas_h), 0xFF);
+        render_qr_onto_canvas(canvas, canvas_w, canvas_h, canvas_w, ZZT_QRCODE_PIXEL_GRAY,
+                              kQrV1Hello, 21, v1_ox, v1_oy, ms, qz);
+        render_qr_onto_canvas(canvas, canvas_w, canvas_h, canvas_w, ZZT_QRCODE_PIXEL_GRAY,
+                              kQrV2Test, 25, v2_ox, v2_oy, ms, qz);
+
+        zzt_qrcode_result_h result = nullptr;
+        EXPECT_EQ(zzt_qrcode_detect_and_decode_pixels(detector, canvas.data(), ZZT_QRCODE_PIXEL_GRAY,
+                                                      canvas_w, canvas_h, 0, &result),
+                  ZZT_QRCODE_OK, "decode multi-QR high-res canvas");
+        int count = 0;
+        EXPECT_EQ(zzt_qrcode_get_result_size(result, &count), ZZT_QRCODE_OK, "multi-QR result count");
+        EXPECT_EQ(count, 2, "multi-QR count == 2 without duplicates");
+
+        bool saw_v1 = false;
+        bool saw_v2 = false;
+        const float tol = 2.0f * static_cast<float>(ms);
+        for (int idx = 0; idx < count; ++idx) {
+            int text_len = 0;
+            EXPECT_EQ(zzt_qrcode_get_result_text(result, idx, nullptr, &text_len), ZZT_QRCODE_OK, "multi-QR text len");
+            std::vector<char> text(static_cast<size_t>(text_len), 0);
+            EXPECT_EQ(zzt_qrcode_get_result_text(result, idx, text.data(), &text_len), ZZT_QRCODE_OK, "multi-QR text");
+            int pts_len = 0;
+            EXPECT_EQ(zzt_qrcode_get_result_points(result, idx, nullptr, &pts_len), ZZT_QRCODE_OK, "multi-QR pts len");
+            std::vector<float> pts(static_cast<size_t>(pts_len), -1.0f);
+            EXPECT_EQ(zzt_qrcode_get_result_points(result, idx, pts.data(), &pts_len), ZZT_QRCODE_OK, "multi-QR pts");
+
+            if (std::strcmp(text.data(), "HELLO") == 0) {
+                EXPECT_TRUE(!saw_v1, "V1 QR appears only once");
+                EXPECT_EQ(pts_len, 6, "multi-QR V1 has 6 floats");
+                const float tlx = v1_ox + (qz + 3.5f) * ms;
+                const float tly = v1_oy + (qz + 3.5f) * ms;
+                EXPECT_TRUE(point_near(pts[2], pts[3], tlx, tly, tol), "multi-QR V1 topLeft matches placement");
+                saw_v1 = true;
+            } else if (std::strcmp(text.data(), "ZZT-QRCODE-V2-TEST-001") == 0) {
+                EXPECT_TRUE(!saw_v2, "V2 QR appears only once");
+                EXPECT_EQ(pts_len, 8, "multi-QR V2 has 8 floats");
+                const float tlx = v2_ox + (qz + 3.5f) * ms;
+                const float tly = v2_oy + (qz + 3.5f) * ms;
+                const float apx = v2_ox + (qz + 18.5f) * ms;
+                const float apy = v2_oy + (qz + 18.5f) * ms;
+                EXPECT_TRUE(point_near(pts[2], pts[3], tlx, tly, tol), "multi-QR V2 topLeft matches placement");
+                EXPECT_TRUE(point_near(pts[6], pts[7], apx, apy, tol), "multi-QR V2 alignment matches placement");
+                saw_v2 = true;
+            } else {
+                EXPECT_TRUE(false, "unexpected decoded QR text in multi-QR canvas");
+            }
+        }
+        EXPECT_TRUE(saw_v1 && saw_v2, "both V1 and V2 QR codes decoded");
+        EXPECT_EQ(zzt_qrcode_release_result(result), ZZT_QRCODE_OK, "release multi-QR result");
+    }
+
+    // 4. Large crop (> 640px, exercises scale=0.5 downscale path)
+    {
+        const int ms = 26;
+        const int qz = 4;
+        const int size = (21 + 2 * qz) * ms;  // 754x754
+        std::vector<unsigned char> buf(static_cast<size_t>(size) * static_cast<size_t>(size), 0xFF);
+        render_qr_onto_canvas(buf, size, size, size, ZZT_QRCODE_PIXEL_GRAY, kQrV1Hello, 21, 0, 0, ms, qz);
+
+        zzt_qrcode_result_h result = nullptr;
+        EXPECT_EQ(zzt_qrcode_detect_and_decode_pixels(detector, buf.data(), ZZT_QRCODE_PIXEL_GRAY, size, size, 0, &result),
+                  ZZT_QRCODE_OK, "decode large QR (>640px)");
+        int count = 0;
+        EXPECT_EQ(zzt_qrcode_get_result_size(result, &count), ZZT_QRCODE_OK, "large QR count");
+        EXPECT_EQ(count, 1, "large QR count == 1");
+        int text_len = 0;
+        EXPECT_EQ(zzt_qrcode_get_result_text(result, 0, nullptr, &text_len), ZZT_QRCODE_OK, "large QR text len");
+        std::vector<char> text(static_cast<size_t>(text_len), 0);
+        EXPECT_EQ(zzt_qrcode_get_result_text(result, 0, text.data(), &text_len), ZZT_QRCODE_OK, "large QR text");
+        EXPECT_TRUE(std::strcmp(text.data(), "HELLO") == 0, "large QR text == HELLO");
+        EXPECT_EQ(zzt_qrcode_release_result(result), ZZT_QRCODE_OK, "release large QR result");
+    }
+
+    // 5. Uneven illumination gradient QR, textured non-QR fallback, and extreme aspect ratio
+    {
+        const int ms = 8;
+        const int qz = 4;
+        const int size = (21 + 2 * qz) * ms;
+        std::vector<unsigned char> grad_buf(static_cast<size_t>(size) * static_cast<size_t>(size), 0xFF);
+        render_qr_onto_canvas(grad_buf, size, size, size, ZZT_QRCODE_PIXEL_GRAY,
+                              kQrV1Hello, 21, 0, 0, ms, qz, false, true);
+
+        zzt_qrcode_result_h grad_result = nullptr;
+        EXPECT_EQ(zzt_qrcode_detect_and_decode_pixels(detector, grad_buf.data(), ZZT_QRCODE_PIXEL_GRAY,
+                                                      size, size, 0, &grad_result),
+                  ZZT_QRCODE_OK, "decode gradient QR");
+        int count = 0;
+        EXPECT_EQ(zzt_qrcode_get_result_size(grad_result, &count), ZZT_QRCODE_OK, "gradient QR count");
+        EXPECT_EQ(count, 1, "gradient QR count == 1");
+        int text_len = 0;
+        EXPECT_EQ(zzt_qrcode_get_result_text(grad_result, 0, nullptr, &text_len), ZZT_QRCODE_OK, "gradient QR text len");
+        std::vector<char> text(static_cast<size_t>(text_len), 0);
+        EXPECT_EQ(zzt_qrcode_get_result_text(grad_result, 0, text.data(), &text_len), ZZT_QRCODE_OK, "gradient QR text");
+        EXPECT_TRUE(std::strcmp(text.data(), "HELLO") == 0, "gradient QR text == HELLO");
+        EXPECT_EQ(zzt_qrcode_release_result(grad_result), ZZT_QRCODE_OK, "release gradient QR result");
+
+        // Non-QR textured 320x240 image
+        std::vector<unsigned char> non_qr(320 * 240);
+        for (int y = 0; y < 240; ++y) {
+            for (int x = 0; x < 320; ++x) {
+                non_qr[static_cast<size_t>(y) * 320 + static_cast<size_t>(x)] =
+                    static_cast<unsigned char>((((x / 12) + (y / 12)) % 2) ? 200 : 60);
+            }
+        }
+        zzt_qrcode_result_h non_qr_result = nullptr;
+        EXPECT_EQ(zzt_qrcode_detect_and_decode_pixels(detector, non_qr.data(), ZZT_QRCODE_PIXEL_GRAY,
+                                                      320, 240, 0, &non_qr_result),
+                  ZZT_QRCODE_OK, "decode textured non-QR image");
+        count = -1;
+        EXPECT_EQ(zzt_qrcode_get_result_size(non_qr_result, &count), ZZT_QRCODE_OK, "non-QR result count");
+        EXPECT_EQ(count, 0, "non-QR result count == 0");
+        EXPECT_EQ(zzt_qrcode_release_result(non_qr_result), ZZT_QRCODE_OK, "release non-QR result");
+
+        // Extreme aspect ratio 4096x24
+        std::vector<unsigned char> extreme(4096 * 24, 0xCC);
+        zzt_qrcode_result_h extreme_result = nullptr;
+        EXPECT_EQ(zzt_qrcode_detect_and_decode_pixels(detector, extreme.data(), ZZT_QRCODE_PIXEL_GRAY,
+                                                      4096, 24, 0, &extreme_result),
+                  ZZT_QRCODE_OK, "decode extreme 4096x24 image");
+        count = -1;
+        EXPECT_EQ(zzt_qrcode_get_result_size(extreme_result, &count), ZZT_QRCODE_OK, "extreme aspect count");
+        EXPECT_EQ(count, 0, "extreme aspect count == 0");
+        EXPECT_EQ(zzt_qrcode_release_result(extreme_result), ZZT_QRCODE_OK, "release extreme aspect result");
+    }
+
+    EXPECT_EQ(zzt_qrcode_release_detector(detector), ZZT_QRCODE_OK, "release variant QR decode detector");
     return 0;
 }
 
@@ -1049,6 +1340,7 @@ int main() {
     if (int result = test_pixel_formats()) return result;
     if (int result = test_unicode_paths()) return result;
     if (int result = test_real_qrcode_decode()) return result;
+    if (int result = test_qrcode_variants_and_scaling()) return result;
     if (int result = test_remove_updates_snapshot()) return result;
     if (int result = test_qrcode_logging_edge_cases()) return result;
     if (int result = test_handle_concurrency_and_null_fast_path()) return result;
