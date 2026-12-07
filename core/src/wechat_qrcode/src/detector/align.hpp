@@ -22,12 +22,9 @@ public:
     Mat crop(const Mat &inputImg, const Mat &srcPts, const float paddingW, const float paddingH,
              const int minPadding);
 
-    void setRotate90(bool v) { rotate90_ = v; }
-
 private:
     int crop_x_;
     int crop_y_;
-    bool rotate90_;
 };
 
 }  // namespace wechat_qrcode

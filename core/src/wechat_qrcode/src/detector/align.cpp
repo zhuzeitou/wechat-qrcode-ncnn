@@ -12,30 +12,13 @@ using std::min;
 namespace cv {
 namespace wechat_qrcode {
 
-static Mat transposeMat(const Mat &src) {
-    Mat dst(src.cols, src.rows, src.type());
-    size_t elemSize = src.type(); // Number of bytes per element
-
-    for (int i = 0; i < src.rows; ++i) {
-        const uchar *srcRow = src.ptr<uchar>(i); // Source matrix row pointer
-        for (int j = 0; j < src.cols; ++j) {
-            const uchar *srcElem = srcRow + j * elemSize; // Address of (i,j) in source
-            uchar *dstElem = dst.ptr<uchar>(j) + i * elemSize; // Address of (j,i) in destination
-            std::memcpy(dstElem, srcElem, elemSize); // Copy element data
-        }
-    }
-
-    return dst;
-}
-
-Align::Align() { rotate90_ = false; }
+Align::Align() : crop_x_(0), crop_y_(0) {}
 
 vector<Point2f> Align::warpBack(const vector<Point2f> &dst_pts) {
     vector<Point2f> src_pts;
+    src_pts.reserve(dst_pts.size());
     for (size_t j = 0; j < dst_pts.size(); j++) {
-        auto src_x = (rotate90_ ? dst_pts[j].y : dst_pts[j].x) + crop_x_;
-        auto src_y = (rotate90_ ? dst_pts[j].x : dst_pts[j].y) + crop_y_;
-        src_pts.push_back(Point2f(src_x, src_y));
+        src_pts.emplace_back(dst_pts[j].x + crop_x_, dst_pts[j].y + crop_y_);
     }
     return src_pts;
 }
@@ -74,9 +57,7 @@ Mat Align::crop(const Mat &inputImg, const Mat &srcPts, const float paddingW, co
 
     Rect crop_roi(crop_x_, crop_y_, crop_w, crop_h);
 
-    Mat dst = inputImg(crop_roi).clone();
-    if (rotate90_) dst = transposeMat(dst);  // transpose
-    return dst;
+    return inputImg(crop_roi);
 }
 
 }  // namespace wechat_qrcode

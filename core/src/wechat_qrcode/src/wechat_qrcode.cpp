@@ -69,30 +69,33 @@ WeChatQRCode::WeChatQRCode() {
 }
 
 vector<string> WeChatQRCode::detectAndDecode(cv::Mat &img, std::vector<cv::Mat> &points) {
-    if (img.cols <= 20 || img.rows <= 20) {
+    points.clear();
+    if (img.empty() || img.cols <= 20 || img.rows <= 20) {
         return vector<string>();  // image data is not enough for providing reliable results
     }
     Mat input_img;
     int incn = img.channels();
     if (incn == 3 || incn == 4) {
-        int type = incn == 3 ? ncnn::Mat::PIXEL_BGR2GRAY : ncnn::Mat::PIXEL_BGRA2GRAY;
-        ncnn::Mat ncnn_img = ncnn::Mat::from_pixels(img.data, type, img.cols, img.rows);
         input_img.create(img.rows, img.cols, CV_8UC1);
-        ncnn_img.to_pixels(input_img.data, ncnn::Mat::PIXEL_GRAY);
-    } else {
+        if (input_img.empty()) {
+            return vector<string>();
+        }
+        const size_t total_pixels = static_cast<size_t>(img.rows) * static_cast<size_t>(img.cols);
+        const unsigned char* src = img.data;
+        unsigned char* dst = input_img.data;
+        for (size_t i = 0; i < total_pixels; ++i) {
+            const unsigned char* px = src + i * static_cast<size_t>(incn);
+            dst[i] = static_cast<unsigned char>((static_cast<unsigned int>(px[2]) * 77u +
+                                                 static_cast<unsigned int>(px[1]) * 150u +
+                                                 static_cast<unsigned int>(px[0]) * 29u) >> 8);
+        }
+    } else if (incn == 1) {
         input_img = img;
+    } else {
+        return vector<string>();
     }
     auto candidate_points = p->detect(input_img);
-    auto res_points = vector<Mat>();
-    auto ret = p->decode(input_img, candidate_points, res_points);
-    // opencv type convert
-    vector<Mat> tmp_points;
-    for (size_t i = 0; i < res_points.size(); i++) {
-        Mat tmp_point = res_points[i];
-        tmp_points.push_back(tmp_point);
-    }
-    points = tmp_points;
-    return ret;
+    return p->decode(input_img, candidate_points, points);
 }
 
 void WeChatQRCode::setScaleFactor(float _scaleFactor) {
