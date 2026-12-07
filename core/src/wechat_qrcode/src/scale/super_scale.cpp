@@ -6,6 +6,7 @@
 // Copyright (C) 2020 THL A29 Limited, a Tencent company. All rights reserved.
 #include "../precomp.hpp"
 #include "super_scale.hpp"
+#include "datareader.h"
 #ifdef SR_USE_OPT_MODEL
 #include "sr_opt.id.h"
 #include "sr_opt.mem.h"
@@ -17,15 +18,29 @@
 namespace cv {
 namespace wechat_qrcode {
 int SuperScale::init() {
+    net_loaded_ = false;
     srnet_.opt.num_threads = 1;
-    srnet_.load_param(sr_param_bin);
-    srnet_.load_model(sr_bin);
+    const unsigned char* param_mem = sr_param_bin;
+    ncnn::DataReaderFromMemory param_dr(param_mem, sizeof(sr_param_bin));
+    if (srnet_.load_param_bin(param_dr) != 0) {
+        srnet_.clear();
+        return -1;
+    }
+    const unsigned char* model_mem = sr_bin;
+    ncnn::DataReaderFromMemory model_dr(model_mem, sizeof(sr_bin));
+    if (srnet_.load_model(model_dr) != 0) {
+        srnet_.clear();
+        return -1;
+    }
     net_loaded_ = true;
     return 0;
 }
 
 Mat SuperScale::processImageScale(const Mat &src, float scale, const bool &use_sr,
                                   int sr_max_size) {
+    if (src.empty() || src.cols <= 0 || src.rows <= 0) {
+        return Mat();
+    }
     Mat dst = src;
     if (scale == 1.0) {  // src
         return dst;
@@ -33,24 +48,41 @@ Mat SuperScale::processImageScale(const Mat &src, float scale, const bool &use_s
 
     int width = src.cols;
     int height = src.rows;
-    int target_width = width * scale;
-    int target_height = height * scale;
+    int target_width = static_cast<int>(width * scale);
+    int target_height = static_cast<int>(height * scale);
+    if (target_width <= 0 || target_height <= 0) {
+        return Mat();
+    }
     if (scale == 2.0) {  // upsample
         int SR_TH = sr_max_size;
-        if (use_sr && (int)sqrt(width * height * 1.0) < SR_TH && net_loaded_) {
+        if (use_sr &&
+            static_cast<int>(std::sqrt(static_cast<double>(width) * static_cast<double>(height))) < SR_TH &&
+            net_loaded_) {
             int ret = superResoutionScale(src, dst);
-            if (ret == 0) return dst;
+            if (ret == 0 && !dst.empty()) return dst;
         }
 
         {
             dst.create(target_height, target_width, CV_8UC1);
+            if (dst.empty()) {
+                return Mat();
+            }
             ncnn::Mat ncnn_src = ncnn::Mat::from_pixels(src.data, ncnn::Mat::PIXEL_GRAY, src.cols, src.rows);
+            if (ncnn_src.empty()) {
+                return Mat();
+            }
             ncnn::Mat ncnn_dst;
-            ncnn::resize_bicubic(ncnn_src, ncnn_dst, target_width, target_height);
+            ncnn::resize_bicubic(ncnn_src, ncnn_dst, target_width, target_height, srnet_.opt);
+            if (ncnn_dst.empty()) {
+                return Mat();
+            }
             ncnn_dst.to_pixels(dst.data, ncnn::Mat::PIXEL_GRAY);
         }
     } else if (scale < 1.0) {  // downsample
         dst.create(target_height, target_width, CV_8UC1);
+        if (dst.empty()) {
+            return Mat();
+        }
         ncnn::resize_bilinear_c1(src.data, width, height, dst.data, target_width, target_height);
     }
 
@@ -58,23 +90,39 @@ Mat SuperScale::processImageScale(const Mat &src, float scale, const bool &use_s
 }
 
 int SuperScale::superResoutionScale(const Mat &src, Mat &dst) {
+    if (src.empty() || src.cols <= 0 || src.rows <= 0) {
+        return -1;
+    }
     ncnn::Mat blob = ncnn::Mat::from_pixels(src.data, ncnn::Mat::PIXEL_GRAY, src.cols, src.rows);
+    if (blob.empty()) {
+        return -1;
+    }
     const float norm_vals[] = { 1.f / 255.f };
     blob.substract_mean_normalize(nullptr, norm_vals);
 
     ncnn::Extractor ex = srnet_.create_extractor();
-    ex.input(sr_param_id::BLOB_data, blob);
+    if (ex.input(sr_param_id::BLOB_data, blob) != 0) {
+        return -1;
+    }
 
     ncnn::Mat prob;
-    ex.extract(sr_param_id::BLOB_fc, prob);
+    if (ex.extract(sr_param_id::BLOB_fc, prob) != 0 ||
+        prob.empty() || prob.dims < 2 || prob.h <= 0 || prob.w <= 0) {
+        return -1;
+    }
 
     dst = Mat(prob.h, prob.w, CV_8UC1);
+    if (dst.empty()) {
+        return -1;
+    }
 
-    int cnt = 0;
-    for (int row = 0; row < prob.h; row++) {
-        for (int col = 0; col < prob.w; col++) {
-            float pixel = prob[cnt++] * 255.f;
-            dst.ptr<uint8_t>(row)[col] = static_cast<uint8_t>(std::clamp(pixel, 0.f, 255.f));
+    const ncnn::Mat plane = (prob.dims >= 3) ? prob.channel(0) : prob;
+    for (int row = 0; row < plane.h; row++) {
+        const float* prob_row = plane.row(row);
+        uint8_t* dst_row = dst.ptr<uint8_t>(row);
+        for (int col = 0; col < plane.w; col++) {
+            float pixel = prob_row[col] * 255.f;
+            dst_row[col] = static_cast<uint8_t>(std::clamp(pixel, 0.f, 255.f));
         }
     }
 

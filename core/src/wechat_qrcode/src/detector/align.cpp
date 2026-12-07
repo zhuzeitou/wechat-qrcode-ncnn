@@ -42,10 +42,17 @@ vector<Point2f> Align::warpBack(const vector<Point2f> &dst_pts) {
 
 Mat Align::crop(const Mat &inputImg, const Mat &srcPts, const float paddingW, const float paddingH,
                 const int minPadding) {
+    if (inputImg.empty() || inputImg.cols <= 0 || inputImg.rows <= 0 ||
+        srcPts.empty() || srcPts.rows < 3 || srcPts.cols < 2) {
+        return Mat();
+    }
     int x0 = srcPts.ptr<float>(0)[0];
     int y0 = srcPts.ptr<float>(0)[1];
     int x2 = srcPts.ptr<float>(2)[0];
     int y2 = srcPts.ptr<float>(2)[1];
+    if (x2 < x0 || y2 < y0) {
+        return Mat();
+    }
 
     int width = x2 - x0 + 1;
     int height = y2 - y0 + 1;
@@ -58,7 +65,14 @@ Mat Align::crop(const Mat &inputImg, const Mat &srcPts, const float paddingW, co
     int end_x = min(x2 + padx, inputImg.cols - 1);
     int end_y = min(y2 + pady, inputImg.rows - 1);
 
-    Rect crop_roi(crop_x_, crop_y_, (end_x - crop_x_ + 1) & -2, (end_y - crop_y_ + 1) & -2);
+    const int crop_w = (end_x - crop_x_ + 1) & -2;
+    const int crop_h = (end_y - crop_y_ + 1) & -2;
+    if (crop_w <= 0 || crop_h <= 0 ||
+        crop_x_ + crop_w > inputImg.cols || crop_y_ + crop_h > inputImg.rows) {
+        return Mat();
+    }
+
+    Rect crop_roi(crop_x_, crop_y_, crop_w, crop_h);
 
     Mat dst = inputImg(crop_roi).clone();
     if (rotate90_) dst = transposeMat(dst);  // transpose

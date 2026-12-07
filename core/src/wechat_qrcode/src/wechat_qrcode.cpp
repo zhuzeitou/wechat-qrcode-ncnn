@@ -48,11 +48,15 @@ public:
 WeChatQRCode::WeChatQRCode() {
     p = make_shared<WeChatQRCode::Impl>();
 
-    // initialize detector model (caffe)
+    // initialize detector model
     {
-        p->use_nn_detector_ = true;
         p->detector_ = make_shared<SSDDetector>();
-        auto ret = p->detector_->init();
+        if (p->detector_->init() == 0) {
+            p->use_nn_detector_ = true;
+        } else {
+            p->use_nn_detector_ = false;
+            p->detector_.reset();
+        }
     }
 
     // initialize super_resolution_model
@@ -60,9 +64,7 @@ WeChatQRCode::WeChatQRCode() {
     // so, we initialize it first.
     {
         p->super_resolution_model_ = make_shared<SuperScale>();
-        p->use_nn_sr_ = true;
-        // initialize dnn model (caffe format)
-        auto ret = p->super_resolution_model_->init();
+        p->use_nn_sr_ = (p->super_resolution_model_->init() == 0);
     }
 }
 
@@ -120,11 +122,17 @@ vector<string> WeChatQRCode::Impl::decode(const Mat& img,
         } else {
             cropped_img = img;
         }
+        if (cropped_img.empty()) {
+            continue;
+        }
         // scale_list contains different scale ratios
         auto scale_list = getScaleList(cropped_img.cols, cropped_img.rows);
         for (auto cur_scale : scale_list) {
             Mat scaled_img =
                 super_resolution_model_->processImageScale(cropped_img, cur_scale, use_nn_sr_);
+            if (scaled_img.empty()) {
+                continue;
+            }
             DecoderMgr decodemgr;
             vector<string> candidate_results;
             vector<vector<Point2f>> zxing_points;
@@ -223,12 +231,17 @@ vector<Mat> WeChatQRCode::Impl::detect(const Mat& img) {
 int WeChatQRCode::Impl::applyDetector(const Mat& img, vector<Mat>& points) {
     int img_w = img.cols;
     int img_h = img.rows;
+    if (img_w <= 0 || img_h <= 0) {
+        return -1;
+    }
 
-    const float targetArea = 400.f * 400.f;
+    const double targetArea = 400.0 * 400.0;
+    const double imgArea = static_cast<double>(img_w) * static_cast<double>(img_h);
     // hard code input size
-    const float tmpScaleFactor = scaleFactor == -1.f ? min(1.f, sqrt(targetArea / (img_w * img_h))) : scaleFactor;
-    int detect_width = img_w * tmpScaleFactor;
-    int detect_height = img_h * tmpScaleFactor;
+    const float tmpScaleFactor =
+        scaleFactor == -1.f ? static_cast<float>(std::min(1.0, std::sqrt(targetArea / imgArea))) : scaleFactor;
+    int detect_width = std::max(1, static_cast<int>(img_w * tmpScaleFactor));
+    int detect_height = std::max(1, static_cast<int>(img_h * tmpScaleFactor));
 
     points = detector_->forward(img, detect_width, detect_height);
 
