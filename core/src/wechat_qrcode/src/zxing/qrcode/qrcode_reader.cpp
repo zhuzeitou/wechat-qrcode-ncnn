@@ -19,6 +19,29 @@ using zxing::ErrorHandler;
 namespace zxing {
 namespace qrcode {
 
+namespace {
+ArrayRef<Ref<ResultPoint>> buildResultPoints(
+    const Ref<FinderPattern>& bottomLeft,
+    const Ref<FinderPattern>& topLeft,
+    const Ref<FinderPattern>& topRight,
+    const Ref<AlignmentPattern>& alignmentPattern,
+    const Ref<DecoderResult>& decoderResult) {
+    const bool hasAlignment =
+        decoderResult->getQRCodeVersion() >= 2 && alignmentPattern && alignmentPattern->getX() != 0.0f;
+    const int pointCount = hasAlignment ? 4 : 3;
+    ArrayRef<Ref<ResultPoint>> result_points(new Array<Ref<ResultPoint>>(pointCount));
+    result_points[0].reset(bottomLeft);
+    result_points[1].reset(topLeft);
+    result_points[2].reset(topRight);
+    if (hasAlignment) {
+        result_points[3].reset(alignmentPattern);
+    }
+    if (decoderResult->getOtherClassName() == "QRCodeDecoderMetaData") {
+        decoderResult->getOther()->applyMirroredCorrection(result_points);
+    }
+    return result_points;
+}
+}  // namespace
 QRCodeReader::QRCodeReader() : decoder_() {
     readerState_ = QRCodeReader::READER_START;
     detectedDimension_ = -1;
@@ -145,19 +168,8 @@ vector<Ref<Result>> QRCodeReader::decodeMore(Ref<BinaryBitmap> image, Ref<BitMat
                 setDecoderFix(decoder_.getPossibleFix(), points);
                 setReaderState(decoder_.getState());
 
-                bool hasAlignment = decoderResult->getQRCodeVersion() >= 2;
-                int pointCount = hasAlignment ? 4 : 3;
-                ArrayRef<Ref<ResultPoint> > result_points(new Array<Ref<ResultPoint> >(pointCount));
-                result_points[0].reset(bottomLeft);
-                result_points[1].reset(topLeft);
-                result_points[2].reset(topRight);
-                if (hasAlignment) {
-                    result_points[3].reset(alignmentPattern);
-                }
-
-                if (decoderResult->getOtherClassName() == "QRCodeDecoderMetaData") {
-                    decoderResult->getOther()->applyMirroredCorrection(result_points);
-                }
+                ArrayRef<Ref<ResultPoint>> result_points =
+                    buildResultPoints(bottomLeft, topLeft, topRight, alignmentPattern, decoderResult);
                 Ref<Result> result(
                     new Result(decoderResult->getText(), decoderResult->getRawBytes(), result_points,
                                decoderResult->getCharset(), decoderResult->getQRCodeVersion(),
@@ -207,19 +219,8 @@ vector<Ref<Result>> QRCodeReader::decodeMore(Ref<BinaryBitmap> image, Ref<BitMat
                         setDecoderFix(decoder_.getPossibleFix(), points);
                         setReaderState(decoder_.getState());
 
-                        bool hasAlignment = decoderResult->getQRCodeVersion() >= 2;
-                        int pointCount = hasAlignment ? 4 : 3;
-                        ArrayRef<Ref<ResultPoint> > result_points(new Array<Ref<ResultPoint> >(pointCount));
-                        result_points[0].reset(bottomLeft);
-                        result_points[1].reset(topLeft);
-                        result_points[2].reset(topRight);
-                        if (hasAlignment) {
-                            result_points[3].reset(alignmentPattern);
-                        }
-
-                        if (decoderResult->getOtherClassName() == "QRCodeDecoderMetaData") {
-                            decoderResult->getOther()->applyMirroredCorrection(result_points);
-                        }
+                        ArrayRef<Ref<ResultPoint>> result_points =
+                            buildResultPoints(bottomLeft, topLeft, topRight, alignmentPattern, decoderResult);
                         detectedDimension_ = possibleDimensions[k];
                         Ref<Result> result(new Result(
                             decoderResult->getText(), decoderResult->getRawBytes(), result_points,

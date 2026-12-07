@@ -139,6 +139,10 @@ Ref<DetectorResult> Detector::getResultViaAlignment(int patternIdx, int alignmen
 
 bool Detector::hasSameResult(vector<Ref<AlignmentPattern> > possibleAlignmentPatterns,
                              Ref<AlignmentPattern> alignmentPattern) {
+    if (!alignmentPattern) {
+        return false;
+    }
+
     float moduleSize = alignmentPattern->getModuleSize() / 5.0;
 
     if (moduleSize < 1.0) {
@@ -146,7 +150,8 @@ bool Detector::hasSameResult(vector<Ref<AlignmentPattern> > possibleAlignmentPat
     }
 
     for (size_t i = 0; i < possibleAlignmentPatterns.size(); i++) {
-        if (possibleAlignmentPatterns[i]->aboutEquals(moduleSize, alignmentPattern->getY(),
+        if (possibleAlignmentPatterns[i] &&
+            possibleAlignmentPatterns[i]->aboutEquals(moduleSize, alignmentPattern->getY(),
                                                       alignmentPattern->getX())) {
             return true;
         }
@@ -326,9 +331,7 @@ Ref<PatternResult> Detector::processFinderPatternInfo(Ref<FinderPatternInfo> inf
             result->possibleAlignmentPatterns.push_back(estimateCenter);
         }
     }
-    Ref<AlignmentPattern> NoneEstimateCenter =
-        Ref<AlignmentPattern>(new AlignmentPattern(0, 0, moduleSize));
-    result->possibleAlignmentPatterns.push_back(NoneEstimateCenter);
+    result->possibleAlignmentPatterns.push_back(Ref<AlignmentPattern>());
 
     if (result->possibleAlignmentPatterns.size() > 0) {
         result->confirmedAlignmentPattern = result->possibleAlignmentPatterns[0];
