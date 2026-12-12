@@ -47,6 +47,10 @@ jobs:
           chmod +x ./gradlew
           ./gradlew :${{ matrix.module }}:testDebugUnitTest
 
+      - name: Compile Instrumented Tests
+        working-directory: android
+        run: ./gradlew :${{ matrix.module }}:compileDebugAndroidTestSources
+
       - name: Build AAR
         working-directory: android
         run: |

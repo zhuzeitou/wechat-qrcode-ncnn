@@ -39,6 +39,12 @@ jobs:
     with:
       native-artifact-name: android-core-libs
 
+  android-jni-host-tests:
+    needs: [linux-build]
+    uses: ./.github/workflows/reusable-android-jni-tests.yml
+    with:
+      linux-x86_64-artifact-name: linux-x86_64
+
   unity-managed-tests:
     needs: [windows-build, linux-build]
     uses: ./.github/workflows/reusable-unity-managed-tests.yml

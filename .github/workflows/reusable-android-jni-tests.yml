@@ -1,0 +1,38 @@
+name: Reusable Android JNI Host Tests
+
+on:
+  workflow_call:
+    inputs:
+      linux-x86_64-artifact-name:
+        required: true
+        type: string
+
+jobs:
+  test:
+    name: Android JNI (Linux x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/download-artifact@v8.0.1
+        with:
+          name: ${{ inputs.linux-x86_64-artifact-name }}
+          path: native
+      - name: Build production JNI against the Linux SDK
+        run: |
+          cmake -S tests/android-jni-host -B build -DCMAKE_BUILD_TYPE=Release \
+            -DZZT_CORE_LIB="$PWD/native/lib/libzzt_qrcode.so" \
+            -DZZT_CORE_INCLUDE_DIR="$PWD/native/include"
+          cmake --build build -j4
+          cp native/lib/libzzt_qrcode.so build/
+      - name: Exercise logging through the Java wrapper
+        timeout-minutes: 2
+        run: |
+          javac -encoding UTF-8 -d build/classes \
+            tests/android-jni-host/stubs/android/*/*.java \
+            android/zzt_qrcode_java/src/main/java/xyz/zhuzeitou/qrcode/*.java \
+            tests/android-jni-host/src/AndroidJniIntegrationTest.java
+          java -Xcheck:jni -Djava.library.path=build -cp build/classes AndroidJniIntegrationTest
