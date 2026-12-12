@@ -64,7 +64,7 @@ static const jchar empty_jchar[] = {0};
  * Convert standard UTF-8 to UTF-16 (BMP + Surrogate Pairs)
  * Insert 0xFFFD character when handling invalid sequences, and resync as much as possible.
  * @param src UTF-8 input byte stream
- * @param src_len Input length (bytes)
+ * @param src_len Exact byte count including embedded NULs, excluding any C terminator.
  * @param dst UTF-16 output buffer
  * @param dst_max Maximum code units in output buffer
  * @return Number of uint16_t written to dst
@@ -79,9 +79,7 @@ static int utf8_to_utf16(const char8_t *src, int src_len, char16_t *dst, int dst
         int len = 0;
         unsigned char b = src[i];
 
-        if (b == 0) {
-            break;
-        } else if (b < 0x80) {
+        if (b < 0x80) {
             cp = b;
             len = 1;
         } else if ((b & 0xE0) == 0xC0) {
@@ -100,7 +98,7 @@ static int utf8_to_utf16(const char8_t *src, int src_len, char16_t *dst, int dst
             continue;
         }
 
-        if (i + len > src_len) {
+        if (len > src_len - i) {
             // Incomplete sequence
             dst[out++] = 0xFFFD;
             break;
@@ -138,7 +136,7 @@ static int utf8_to_utf16(const char8_t *src, int src_len, char16_t *dst, int dst
             dst[out++] = (uint16_t) cp;
         } else {
             // Surrogate pair needed
-            if (out + 1 < dst_max) {
+            if (dst_max - out >= 2) {
                 cp -= 0x10000;
                 dst[out++] = (uint16_t) (0xD800 | (cp >> 10));
                 dst[out++] = (uint16_t) (0xDC00 | (cp & 0x3FF));
@@ -341,26 +339,32 @@ jstring zzt_qrcode_get_result_text_jni(JNIEnv *env, jclass clazz, jlong native_r
     int len = 0;
     last_error = zzt_qrcode_get_result_text(jlong_to_result(native_result), index, NULL, &len);
     if (last_error == ZZT_QRCODE_OK && len > 0) {
-        char *text = malloc(sizeof(char) * len);
+        char *text = malloc(sizeof(char) * (size_t) len);
         if (text == NULL) {
             last_error = ZZT_QRCODE_ERROR_OUT_OF_MEMORY;
             return NULL;
         }
-        memset(text, 0, sizeof(char) * len);
+        memset(text, 0, sizeof(char) * (size_t) len);
         last_error = zzt_qrcode_get_result_text(jlong_to_result(native_result), index, text, &len);
         if (last_error == ZZT_QRCODE_OK && len > 0) {
-            const char8_t *text_u8 = (const char8_t *) text;
-            char16_t *text_u16 = malloc(sizeof(char16_t) * len);
-            if (text_u16 == NULL) {
-                last_error = ZZT_QRCODE_ERROR_OUT_OF_MEMORY;
+            // Only the final byte is the C API terminator.
+            const int text_len = len - 1;
+            if (text_len == 0) {
+                result = (*env)->NewString(env, empty_jchar, 0);
             } else {
-                int text_u16_len = utf8_to_utf16(text_u8, len, text_u16, len);
-                result = (*env)->NewString(env, text_u16, text_u16_len);
-                if (result == NULL) {
-                    last_error = ZZT_QRCODE_ERROR_INTERNAL;
+                char16_t *text_u16 = malloc(sizeof(char16_t) * (size_t) text_len);
+                if (text_u16 == NULL) {
+                    free(text);
+                    last_error = ZZT_QRCODE_ERROR_OUT_OF_MEMORY;
+                    return NULL;
                 }
+                int text_u16_len = utf8_to_utf16((const char8_t *) text, text_len, text_u16, text_len);
+                result = (*env)->NewString(env, (const jchar *) text_u16, text_u16_len);
+                free(text_u16);
             }
-            free(text_u16);
+            if (result == NULL) {
+                last_error = ZZT_QRCODE_ERROR_INTERNAL;
+            }
         }
         free(text);
     }
@@ -458,9 +462,9 @@ static void ZZT_QRCODE_CALLBACK native_log_callback(
     jstring message = NULL;
     if (message_len == 0) {
         message = (*env)->NewString(env, empty_jchar, 0);
-    } else if ((message_u16 = malloc(sizeof(char16_t) * (size_t) (message_len + 1))) != NULL) {
+    } else if ((message_u16 = malloc(sizeof(char16_t) * (size_t) message_len)) != NULL) {
         int u16_len = utf8_to_utf16((const char8_t *) event->message, message_len,
-                                    message_u16, message_len + 1);
+                                    message_u16, message_len);
         message = (*env)->NewString(env, (const jchar *) message_u16, u16_len);
     }
     if (message != NULL) {
