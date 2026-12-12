@@ -26,7 +26,7 @@ jobs:
           submodules: recursive
 
       - name: ccache
-        uses: hendrikmuhs/ccache-action@v1.2.23
+        uses: hendrikmuhs/ccache-action@v1.2.28
         with:
           key: ccache-ios-${{ matrix.platform }}
 
