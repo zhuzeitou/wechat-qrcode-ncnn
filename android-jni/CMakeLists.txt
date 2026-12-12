@@ -4,9 +4,13 @@ add_library(zzt_qrcode_jni SHARED qrcode_jni.c)
 
 target_link_libraries(zzt_qrcode_jni PRIVATE zzt_qrcode)
 
-set_target_properties(zzt_qrcode_jni PROPERTIES
-        LIBRARY_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:zzt_qrcode>
-)
+# Only co-locate standalone source builds. Imported libraries are read-only inputs.
+get_target_property(_zzt_qrcode_is_imported zzt_qrcode IMPORTED)
+if (NOT CMAKE_LIBRARY_OUTPUT_DIRECTORY AND NOT _zzt_qrcode_is_imported)
+    set_target_properties(zzt_qrcode_jni PROPERTIES
+            LIBRARY_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:zzt_qrcode>
+    )
+endif ()
 
 if (CMAKE_BUILD_TYPE STREQUAL "Release")
     set_target_properties(zzt_qrcode_jni PROPERTIES
