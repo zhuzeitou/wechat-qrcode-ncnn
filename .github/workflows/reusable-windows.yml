@@ -44,7 +44,7 @@ jobs:
           arch: ${{ matrix.msvc_arch }}
 
       - name: ccache
-        uses: hendrikmuhs/ccache-action@v1.2.23
+        uses: hendrikmuhs/ccache-action@v1.2.28
         with:
           key: ccache-windows-${{ matrix.arch }}
 
