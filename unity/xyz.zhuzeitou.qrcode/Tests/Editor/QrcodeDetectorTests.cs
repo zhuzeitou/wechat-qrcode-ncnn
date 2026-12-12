@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using NUnit.Framework;
@@ -201,36 +202,219 @@ namespace ZZT.QRCode.Tests
         [Test]
         public void RuntimeSinkCanUnsubscribeDuringDelivery()
         {
-            var messages = new List<string>();
-            void Record(QrcodeLog.LogLevel level, string message)
+            var events = new List<QrcodeLogEvent>();
+            var gate = new object();
+            QrcodeLog.LogEventHandler record = logEvent =>
             {
-                if (level == QrcodeLog.LogLevel.Info) messages.Add(message);
-            }
-            void Once(QrcodeLog.LogLevel level, string message)
+                if (logEvent.Level == QrcodeLog.LogLevel.Info)
+                {
+                    lock (gate) events.Add(logEvent);
+                }
+            };
+            QrcodeLog.LogEventHandler once = null;
+            once = logEvent =>
             {
-                Record(level, message);
-                QrcodeLog.OnLogMessage -= Once;
-            }
+                record(logEvent);
+                QrcodeLog.OnLogEvent -= once;
+            };
             Assert.AreEqual(Error.OK, QrcodeLog.SetMinimumLogLevel(QrcodeLog.LogLevel.Info));
             try
             {
-                QrcodeLog.OnLogMessage += Record;
+                QrcodeLog.OnLogEvent += record;
                 new QrcodeDetector().Dispose();
-                QrcodeLog.OnLogMessage -= Record;
+                QrcodeLog.OnLogEvent -= record;
                 new QrcodeDetector().Dispose();
-                Assert.AreEqual(2, messages.Count);
-                Assert.IsTrue(messages[0].Contains("detector created"));
-                Assert.IsTrue(messages[1].Contains("detector released"));
-                QrcodeLog.OnLogMessage += Once;
+
+                Assert.AreEqual(2, events.Count);
+                Assert.AreEqual(QrcodeLog.LogLevel.Info, events[0].Level);
+                Assert.AreEqual(Error.OK, events[0].ErrorCode);
+                Assert.AreEqual("zzt_qrcode_create_detector_with_options", events[0].Operation);
+                Assert.AreNotEqual(0UL, events[0].DetectorId);
+                Assert.AreEqual(0UL, events[0].ResultId);
+                Assert.IsTrue(events[0].Message.Contains("detector created"));
+
+                Assert.AreEqual(QrcodeLog.LogLevel.Info, events[1].Level);
+                Assert.AreEqual(Error.OK, events[1].ErrorCode);
+                Assert.AreEqual("zzt_qrcode_release_detector", events[1].Operation);
+                Assert.AreEqual(events[0].DetectorId, events[1].DetectorId);
+                Assert.AreEqual(0UL, events[1].ResultId);
+                Assert.IsTrue(events[1].Message.Contains("detector released"));
+
+                QrcodeLog.OnLogEvent += once;
                 var task = Task.Run(() => new QrcodeDetector().Dispose());
                 Assert.IsTrue(task.Wait(TimeSpan.FromSeconds(5)));
-                Assert.AreEqual(3, messages.Count);
+
+                Assert.AreEqual(3, events.Count);
+                Assert.AreEqual(QrcodeLog.LogLevel.Info, events[2].Level);
+                Assert.AreEqual(Error.OK, events[2].ErrorCode);
+                Assert.AreEqual("zzt_qrcode_create_detector_with_options", events[2].Operation);
+                Assert.AreNotEqual(0UL, events[2].DetectorId);
+                Assert.AreNotEqual(events[0].DetectorId, events[2].DetectorId);
+                Assert.AreEqual(0UL, events[2].ResultId);
+                Assert.IsTrue(events[2].Message.Contains("detector created"));
             }
             finally
             {
-                QrcodeLog.OnLogMessage -= Record;
-                QrcodeLog.OnLogMessage -= Once;
+                QrcodeLog.OnLogEvent -= record;
+                QrcodeLog.OnLogEvent -= once;
                 QrcodeLog.SetMinimumLogLevel(QrcodeLog.LogLevel.Warn);
+            }
+        }
+
+        [Test]
+        public void RuntimeSinkDeliversStructuredDecodeCompletionAndFailureEvents()
+        {
+            var events = new List<QrcodeLogEvent>();
+            var gate = new object();
+            QrcodeLog.LogEventHandler record = logEvent =>
+            {
+                lock (gate) events.Add(logEvent);
+            };
+            Assert.AreEqual(Error.OK, QrcodeLog.SetMinimumLogLevel(QrcodeLog.LogLevel.Debug));
+            try
+            {
+                QrcodeLog.OnLogEvent += record;
+                using (var detector = new QrcodeDetector())
+                {
+                    CheckQr(detector.DetectAndDecodeSync(RenderQrPixels(QrV1Hello, Format.Gray), Format.Gray, 232, 232, 0));
+                    Assert.AreEqual(Error.ErrorDecodeFailed, detector.DetectAndDecodeSync(new byte[] { 1, 2, 3 }).Error);
+                }
+                QrcodeLog.OnLogEvent -= record;
+
+                Assert.AreEqual(4, events.Count);
+
+                var created = events[0];
+                Assert.AreEqual(QrcodeLog.LogLevel.Info, created.Level);
+                Assert.AreEqual(Error.OK, created.ErrorCode);
+                Assert.AreEqual("zzt_qrcode_create_detector_with_options", created.Operation);
+                Assert.AreNotEqual(0UL, created.DetectorId);
+                Assert.AreEqual(0UL, created.ResultId);
+                Assert.IsTrue(created.Message.Contains("detector created"));
+
+                var decoded = events[1];
+                Assert.AreEqual(QrcodeLog.LogLevel.Debug, decoded.Level);
+                Assert.AreEqual(Error.OK, decoded.ErrorCode);
+                Assert.AreEqual("zzt_qrcode_detect_and_decode_pixels", decoded.Operation);
+                Assert.AreEqual(created.DetectorId, decoded.DetectorId);
+                Assert.AreEqual(0UL, decoded.ResultId);
+                Assert.IsTrue(decoded.Message.Contains("completed"));
+
+                var failed = events[2];
+                Assert.AreEqual(QrcodeLog.LogLevel.Warn, failed.Level);
+                Assert.AreEqual(Error.ErrorDecodeFailed, failed.ErrorCode);
+                Assert.AreEqual("zzt_qrcode_detect_and_decode_data", failed.Operation);
+                Assert.AreEqual(created.DetectorId, failed.DetectorId);
+                Assert.AreEqual(0UL, failed.ResultId);
+                Assert.IsTrue(failed.Message.Contains("encoded image decode failed"));
+
+                var released = events[3];
+                Assert.AreEqual(QrcodeLog.LogLevel.Info, released.Level);
+                Assert.AreEqual(Error.OK, released.ErrorCode);
+                Assert.AreEqual("zzt_qrcode_release_detector", released.Operation);
+                Assert.AreEqual(created.DetectorId, released.DetectorId);
+                Assert.AreEqual(0UL, released.ResultId);
+                Assert.IsTrue(released.Message.Contains("detector released"));
+            }
+            finally
+            {
+                QrcodeLog.OnLogEvent -= record;
+                QrcodeLog.SetMinimumLogLevel(QrcodeLog.LogLevel.Warn);
+            }
+        }
+
+        [Test]
+        public void TryMarshalLogEventHandlesStructuredFieldsUtf8AndInvalidInputs()
+        {
+            Assert.IsFalse(Bridge.TryMarshalLogEvent(IntPtr.Zero, out _));
+
+            const string expectedOperation = "op:A\0B你好\U0001F389";
+            const string expectedMessage = "msg:A\0B你好\U0001F389";
+            byte[] opBytes = Encoding.UTF8.GetBytes(expectedOperation);
+            byte[] msgBytes = Encoding.UTF8.GetBytes(expectedMessage);
+
+            uint structSize = (uint)Marshal.SizeOf<Bridge.NativeLogEvent>();
+            IntPtr opPtr = Marshal.AllocHGlobal(opBytes.Length + 1);
+            IntPtr msgPtr = Marshal.AllocHGlobal(msgBytes.Length + 1);
+            IntPtr eventPtr = Marshal.AllocHGlobal((int)structSize + 16);
+            try
+            {
+                Marshal.Copy(opBytes, 0, opPtr, opBytes.Length);
+                Marshal.WriteByte(opPtr, opBytes.Length, (byte)'X');
+                Marshal.Copy(msgBytes, 0, msgPtr, msgBytes.Length);
+                Marshal.WriteByte(msgPtr, msgBytes.Length, (byte)'Y');
+
+                var nativeEvent = new Bridge.NativeLogEvent
+                {
+                    struct_size = structSize,
+                    level = (int)QrcodeLog.LogLevel.Warn,
+                    error_code = -999,
+                    detector_id = ulong.MaxValue,
+                    result_id = ulong.MaxValue,
+                    operation = opPtr,
+                    operation_len = (uint)opBytes.Length,
+                    message = msgPtr,
+                    message_len = (uint)msgBytes.Length
+                };
+                Marshal.StructureToPtr(nativeEvent, eventPtr, false);
+
+                Assert.IsTrue(Bridge.TryMarshalLogEvent(eventPtr, out var logEvent));
+                Assert.AreEqual(QrcodeLog.LogLevel.Warn, logEvent.Level);
+                Assert.AreEqual(Error.ErrorUnknown, logEvent.ErrorCode);
+                Assert.AreEqual(ulong.MaxValue, logEvent.DetectorId);
+                Assert.AreEqual(ulong.MaxValue, logEvent.ResultId);
+                Assert.AreEqual(expectedOperation, logEvent.Operation);
+                Assert.AreEqual(expectedMessage, logEvent.Message);
+
+                nativeEvent.struct_size = structSize + 16;
+                nativeEvent.level = (int)QrcodeLog.LogLevel.Verbose;
+                nativeEvent.error_code = (int)Error.OK;
+                nativeEvent.detector_id = 0UL;
+                nativeEvent.result_id = 42UL;
+                nativeEvent.operation = IntPtr.Zero;
+                nativeEvent.operation_len = 12;
+                nativeEvent.message = msgPtr;
+                nativeEvent.message_len = 0;
+                Marshal.StructureToPtr(nativeEvent, eventPtr, false);
+
+                Assert.IsTrue(Bridge.TryMarshalLogEvent(eventPtr, out var emptyFieldsEvent));
+                Assert.AreEqual(QrcodeLog.LogLevel.Verbose, emptyFieldsEvent.Level);
+                Assert.AreEqual(Error.OK, emptyFieldsEvent.ErrorCode);
+                Assert.AreEqual(0UL, emptyFieldsEvent.DetectorId);
+                Assert.AreEqual(42UL, emptyFieldsEvent.ResultId);
+                Assert.AreEqual(string.Empty, emptyFieldsEvent.Operation);
+                Assert.AreEqual(string.Empty, emptyFieldsEvent.Message);
+
+                nativeEvent.operation = opPtr;
+                nativeEvent.operation_len = (uint)int.MaxValue + 1;
+                nativeEvent.message = IntPtr.Zero;
+                nativeEvent.message_len = 0;
+                Marshal.StructureToPtr(nativeEvent, eventPtr, false);
+
+                Assert.IsTrue(Bridge.TryMarshalLogEvent(eventPtr, out var oversizedLenEvent));
+                Assert.AreEqual(string.Empty, oversizedLenEvent.Operation);
+                Assert.AreEqual(string.Empty, oversizedLenEvent.Message);
+
+                foreach (uint badSize in new[] { 0u, structSize - 1 })
+                {
+                    nativeEvent.struct_size = badSize;
+                    nativeEvent.level = (int)QrcodeLog.LogLevel.Error;
+                    Marshal.StructureToPtr(nativeEvent, eventPtr, false);
+                    Assert.IsFalse(Bridge.TryMarshalLogEvent(eventPtr, out _));
+                }
+
+                nativeEvent.struct_size = structSize;
+                foreach (int badLevel in new[] { -1, (int)QrcodeLog.LogLevel.Error + 1 })
+                {
+                    nativeEvent.level = badLevel;
+                    Marshal.StructureToPtr(nativeEvent, eventPtr, false);
+                    Assert.IsFalse(Bridge.TryMarshalLogEvent(eventPtr, out _));
+                }
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(eventPtr);
+                Marshal.FreeHGlobal(msgPtr);
+                Marshal.FreeHGlobal(opPtr);
             }
         }
 

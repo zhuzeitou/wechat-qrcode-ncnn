@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Buffers;
 using System.Runtime.InteropServices;
 using System.Text;
 
@@ -167,7 +168,7 @@ namespace ZZT.QRCode.Native
         private static readonly NativeLogCallback NativeLogCallbackRoot = OnNativeLogCallback;
         private static readonly NativeLogUserDataDestroy NativeLogDestroyRoot = OnNativeLogDestroy;
 
-        internal static event Action<int, string> LogMessageReceived;
+        internal static event Action<QrcodeLogEvent> LogEventReceived;
 
         [DllImport(DLLName, EntryPoint = "zzt_qrcode_add_runtime_log_sink",
             CallingConvention = CallingConvention.Cdecl)]
@@ -203,12 +204,8 @@ namespace ZZT.QRCode.Native
             {
                 QrcodeLog.EnterNativeLogCallback();
                 entered = true;
-                if (eventPtr == IntPtr.Zero) return;
-                uint structSize = (uint)Marshal.ReadInt32(eventPtr);
-                if (structSize < (uint)Marshal.SizeOf<NativeLogEvent>()) return;
-                NativeLogEvent nativeEvent = Marshal.PtrToStructure<NativeLogEvent>(eventPtr);
-                string message = PtrToUTF8(nativeEvent.message, nativeEvent.message_len);
-                LogMessageReceived?.Invoke(nativeEvent.level, message);
+                if (TryMarshalLogEvent(eventPtr, out var logEvent))
+                    LogEventReceived?.Invoke(logEvent);
             }
             catch
             {
@@ -256,14 +253,33 @@ namespace ZZT.QRCode.Native
             }
         }
 
+        internal static bool TryMarshalLogEvent(IntPtr eventPtr, out QrcodeLogEvent logEvent)
+        {
+            logEvent = default;
+            if (eventPtr == IntPtr.Zero || (uint)Marshal.ReadInt32(eventPtr) < Marshal.SizeOf<NativeLogEvent>())
+                return false;
+
+            var data = Marshal.PtrToStructure<NativeLogEvent>(eventPtr);
+            if ((uint)data.level > (uint)QrcodeLog.LogLevel.Error) return false;
+            logEvent = new QrcodeLogEvent((QrcodeLog.LogLevel)data.level,
+                QrcodeResults.MapErrorCode(data.error_code), PtrToUTF8(data.operation, data.operation_len),
+                PtrToUTF8(data.message, data.message_len), data.detector_id, data.result_id);
+            return true;
+        }
+
         private static string PtrToUTF8(IntPtr ptr, uint length)
         {
-            if (ptr == IntPtr.Zero) return null;
-            if (length == 0) return string.Empty;
-            if (length > int.MaxValue) return string.Empty;
-            byte[] buffer = new byte[(int)length];
-            Marshal.Copy(ptr, buffer, 0, buffer.Length);
-            return Encoding.UTF8.GetString(buffer);
+            if (ptr == IntPtr.Zero || length == 0 || length > int.MaxValue) return string.Empty;
+            var buffer = ArrayPool<byte>.Shared.Rent((int)length);
+            try
+            {
+                Marshal.Copy(ptr, buffer, 0, (int)length);
+                return Encoding.UTF8.GetString(buffer, 0, (int)length);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
         }
     }
 }

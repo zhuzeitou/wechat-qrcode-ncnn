@@ -32,10 +32,10 @@ namespace ZZT.QRCode
             {
                 _desiredLevel = numericLevel;
             }
-            return (QrcodeResults.ErrorCode)ReconcileLogSink(false);
+            return QrcodeResults.MapErrorCode(ReconcileLogSink(false));
         }
 
-        public delegate void LogMessageHandler(LogLevel level, string message);
+        public delegate void LogEventHandler(QrcodeLogEvent logEvent);
 
         private enum CompletionOwner
         {
@@ -51,8 +51,8 @@ namespace ZZT.QRCode
         }
 
         private static readonly object LogMessageLock = new();
-        private static LogMessageHandler _directHandlers;
-        private static LogMessageHandler _mainThreadHandlers;
+        private static LogEventHandler _directHandlers;
+        private static LogEventHandler _mainThreadHandlers;
         private static bool _bridgeLogSubscribed;
         private static bool _desiredEnabled;
         private static bool _actualEnabled;
@@ -82,7 +82,7 @@ namespace ZZT.QRCode
         private static void SubscribeBridgeIfNeeded()
         {
             if (_bridgeLogSubscribed) return;
-            Bridge.LogMessageReceived += OnBridgeLogMessage;
+            Bridge.LogEventReceived += OnBridgeLogEvent;
             _bridgeLogSubscribed = true;
         }
 
@@ -91,7 +91,7 @@ namespace ZZT.QRCode
             if (HasHandlersLocked()) return;
             if (_bridgeLogSubscribed)
             {
-                Bridge.LogMessageReceived -= OnBridgeLogMessage;
+                Bridge.LogEventReceived -= OnBridgeLogEvent;
                 _bridgeLogSubscribed = false;
             }
         }
@@ -102,7 +102,7 @@ namespace ZZT.QRCode
             _desiredEnabled = enabled;
         }
 
-        public static event LogMessageHandler OnLogMessage
+        public static event LogEventHandler OnLogEvent
         {
             add
             {
@@ -128,7 +128,7 @@ namespace ZZT.QRCode
             }
         }
 
-        public static event LogMessageHandler OnLogMessageMainThread
+        public static event LogEventHandler OnLogEventMainThread
         {
             add
             {
@@ -393,52 +393,38 @@ namespace ZZT.QRCode
             Monitor.PulseAll(LogMessageLock);
         }
 
-        private static void OnBridgeLogMessage(int level, string message)
+        private static void OnBridgeLogEvent(QrcodeLogEvent logEvent)
         {
-            LogMessageHandler directSnapshot;
-            LogMessageHandler mainSnapshot;
-            int epochAtCapture;
-
+            LogEventHandler direct, main;
+            int epoch;
             lock (LogMessageLock)
             {
-                directSnapshot = _directHandlers;
-                mainSnapshot = _mainThreadHandlers;
-                epochAtCapture = _epoch;
+                direct = _directHandlers;
+                main = _mainThreadHandlers;
+                epoch = _epoch;
             }
 
-            if (directSnapshot != null)
-            {
-                foreach (LogMessageHandler handler in directSnapshot.GetInvocationList())
-                {
-                    try { handler((LogLevel)level, message); }
-                    catch { }
-                }
-            }
-
-            if (mainSnapshot == null) return;
+            if (direct != null) InvokeSnapshot(direct, logEvent);
+            if (main == null) return;
             if (Environment.CurrentManagedThreadId == _mainThreadId)
-            {
-                InvokeMainSnapshot(mainSnapshot, level, message);
-                return;
-            }
-            if (_mainThreadContext == null) return;
+                InvokeSnapshot(main, logEvent);
+            else
+                PostMain(main, logEvent, epoch);
+        }
 
-            var capturedMessage = message;
-            var capturedLevel = level;
-            var capturedEpoch = epochAtCapture;
-            var capturedSnapshot = mainSnapshot;
-            _mainThreadContext.Post(_ =>
+        private static void PostMain(LogEventHandler main, QrcodeLogEvent logEvent, int epoch)
+        {
+            _mainThreadContext?.Post(_ =>
             {
-                if (_epoch != capturedEpoch) return;
-                InvokeMainSnapshot(capturedSnapshot, capturedLevel, capturedMessage);
+                if (_epoch == epoch) InvokeSnapshot(main, logEvent);
             }, null);
         }
 
-        private static void InvokeMainSnapshot(LogMessageHandler snapshot, int level, string message)
+        private static void InvokeSnapshot(LogEventHandler snapshot, QrcodeLogEvent logEvent)
         {
-            foreach (LogMessageHandler handler in snapshot.GetInvocationList())
+            foreach (LogEventHandler handler in snapshot.GetInvocationList())
             {
-                try { handler((LogLevel)level, message); }
+                try { handler(logEvent); }
                 catch { }
             }
         }
