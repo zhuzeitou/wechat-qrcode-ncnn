@@ -39,6 +39,15 @@ namespace ZZT.QRCode
             ABGR = 6
         }
 
+        /// <summary>Controls how asynchronous calls access array inputs.</summary>
+        public enum InputOwnership
+        {
+            /// <summary>Keep the array unchanged until the task finishes.</summary>
+            Borrow = 0,
+            /// <summary>Copy the image before returning the task, excluding unused row padding.</summary>
+            Copy = 1
+        }
+
         private static readonly Dictionary<TextureFormat, PixelFormat> FormatMap = new()
         {
             { TextureFormat.Alpha8, PixelFormat.Gray },
@@ -65,8 +74,8 @@ namespace ZZT.QRCode
         }
 
         private readonly INativeBridge _bridge;
-        private Bridge.NativeDetector _detector;
-        private int _disposed;
+        private readonly SemaphoreSlim _semaphore;
+        private IntPtr _detectorPtr;
 
         private static readonly SemaphoreSlim GlobalSemaphore = new(Math.Max(1, Environment.ProcessorCount - 1));
 
@@ -80,9 +89,10 @@ namespace ZZT.QRCode
         /// <exception cref="QrcodeInitializationException">Native detector creation failed.</exception>
         public QrcodeDetector() : this(DefaultNativeBridge.Instance) { }
 
-        internal QrcodeDetector(INativeBridge bridge)
+        internal QrcodeDetector(INativeBridge bridge, SemaphoreSlim semaphore = null)
         {
             _bridge = bridge;
+            _semaphore = semaphore ?? GlobalSemaphore;
             int error = bridge.CreateDetectorWithOptions(IntPtr.Zero, out var detector);
             if (error != 0 || detector.IsNull)
             {
@@ -91,27 +101,42 @@ namespace ZZT.QRCode
                     ? QrcodeResults.ErrorCode.ErrorInternal
                     : QrcodeResults.MapErrorCode(error));
             }
-            _detector = detector;
+            _detectorPtr = detector.RawHandle;
         }
 
         /// <summary>
-        /// Releases the native detector resources.
-        /// <para>
-        /// Should be called when the detector is no longer needed to prevent memory leaks.
-        /// </para>
+        /// Releases the handle once without waiting for tasks. Queued work returns ErrorInvalidHandle;
+        /// a decode that acquired the native detector can still finish.
         /// </summary>
         public void Dispose()
         {
-            if (Interlocked.Exchange(ref _disposed, 1) != 0)
-            {
-                return;
-            }
+            IntPtr ptr = Interlocked.Exchange(ref _detectorPtr, IntPtr.Zero);
+            if (ptr != IntPtr.Zero) _bridge.ReleaseDetector(new Bridge.NativeDetector(ptr));
+        }
 
-            Bridge.NativeDetector detector = _detector;
-            _detector = Bridge.NativeDetector.Null;
-            if (!detector.IsNull)
+        private bool TryGetLiveDetector(out Bridge.NativeDetector detector)
+        {
+            detector = new Bridge.NativeDetector(Volatile.Read(ref _detectorPtr));
+            return !detector.IsNull;
+        }
+
+        private async Task<QrcodeResults> RunAsync(Func<QrcodeResults> decode, byte[] snapshot = null)
+        {
+            try
             {
-                _bridge.ReleaseDetector(detector);
+                await _semaphore.WaitAsync().ConfigureAwait(false);
+                try
+                {
+                    return await Task.Run(decode).ConfigureAwait(false);
+                }
+                finally
+                {
+                    _semaphore.Release();
+                }
+            }
+            finally
+            {
+                if (snapshot != null) ArrayPool<byte>.Shared.Return(snapshot);
             }
         }
 
@@ -122,8 +147,16 @@ namespace ZZT.QRCode
         /// <returns>The detection results.</returns>
         public QrcodeResults DetectAndDecodeSync(string path)
         {
-            int err = _bridge.DetectAndDecodePath(_detector, path, out Bridge.NativeResult resultPtr);
+            if (path == null) return QrcodeResults.FromErrorCode(QrcodeResults.ErrorCode.ErrorInvalidArgument);
+            if (!TryGetLiveDetector(out var detector))
+                return QrcodeResults.FromErrorCode(QrcodeResults.ErrorCode.ErrorInvalidHandle);
 
+            int err = _bridge.DetectAndDecodePath(detector, path, out var result);
+            return ParseAndRelease(result, err);
+        }
+
+        private QrcodeResults ParseAndRelease(Bridge.NativeResult resultPtr, int err)
+        {
             try
             {
                 return QrcodeResults.Parse(resultPtr, err, _bridge);
@@ -142,62 +175,56 @@ namespace ZZT.QRCode
         /// </summary>
         /// <param name="path">The path to the image file.</param>
         /// <returns>A task that represents the asynchronous operation. The task result contains the detection results.</returns>
-        public async Task<QrcodeResults> DetectAndDecode(string path)
-        {
-            await GlobalSemaphore.WaitAsync();
-            try
-            {
-                return await Task.Run(() => DetectAndDecodeSync(path));
-            }
-            finally
-            {
-                GlobalSemaphore.Release();
-            }
-        }
+        public Task<QrcodeResults> DetectAndDecode(string path) => RunAsync(() => DetectAndDecodeSync(path));
 
         /// <summary>
         /// Detects and decodes a QR code from image file data (byte array) synchronously.
         /// </summary>
         /// <param name="data">The image file data (e.g., JPEG or PNG bytes).</param>
         /// <returns>The detection results.</returns>
-        public QrcodeResults DetectAndDecodeSync(byte[] data)
+        public QrcodeResults DetectAndDecodeSync(byte[] data) => DetectAndDecodeDataInternal(data);
+
+        private QrcodeResults DetectAndDecodeDataInternal(ReadOnlySpan<byte> data)
         {
-            if (data == null || data.Length == 0)
-            {
-                return QrcodeResults.FromErrorCode(QrcodeResults.ErrorCode.ErrorInvalidArgument);
-            }
+            if (data.IsEmpty) return QrcodeResults.FromErrorCode(QrcodeResults.ErrorCode.ErrorInvalidArgument);
+            if (!TryGetLiveDetector(out var detector))
+                return QrcodeResults.FromErrorCode(QrcodeResults.ErrorCode.ErrorInvalidHandle);
 
-            int err = _bridge.DetectAndDecodeData(_detector, data, out Bridge.NativeResult resultPtr);
-
-            try
-            {
-                return QrcodeResults.Parse(resultPtr, err, _bridge);
-            }
-            finally
-            {
-                if (!resultPtr.IsNull)
-                {
-                    _bridge.ReleaseResult(resultPtr);
-                }
-            }
+            int err = _bridge.DetectAndDecodeData(detector, data, out var result);
+            return ParseAndRelease(result, err);
         }
 
-        /// <summary>
-        /// Detects and decodes a QR code from image file data (byte array) asynchronously.
-        /// </summary>
-        /// <param name="data">The image file data (e.g., JPEG or PNG bytes).</param>
-        /// <returns>A task that represents the asynchronous operation. The task result contains the detection results.</returns>
-        public async Task<QrcodeResults> DetectAndDecode(byte[] data)
+        /// <summary>Decodes borrowed image data. Keep it unchanged until the task finishes.</summary>
+        public Task<QrcodeResults> DetectAndDecode(byte[] data) => DetectAndDecode(data, InputOwnership.Borrow);
+
+        /// <summary>Use Copy to reuse the encoded image buffer immediately after submission.</summary>
+        public Task<QrcodeResults> DetectAndDecode(byte[] data, InputOwnership ownership)
         {
-            await GlobalSemaphore.WaitAsync();
-            try
-            {
-                return await Task.Run(() => DetectAndDecodeSync(data));
-            }
-            finally
-            {
-                GlobalSemaphore.Release();
-            }
+            if (ownership == InputOwnership.Borrow) return RunAsync(() => DetectAndDecodeSync(data));
+            if (ownership != InputOwnership.Copy || data == null || data.Length == 0)
+                return Task.FromResult(QrcodeResults.FromErrorCode(QrcodeResults.ErrorCode.ErrorInvalidArgument));
+            if (!TryGetLiveDetector(out _))
+                return Task.FromResult(QrcodeResults.FromErrorCode(QrcodeResults.ErrorCode.ErrorInvalidHandle));
+
+            return DecodeSnapshot(data, data.Length, data.Length, 1, 0, default);
+        }
+
+        // A zero pixel width denotes an encoded image, copied as a single row.
+        private Task<QrcodeResults> DecodeSnapshot(byte[] source, int rowBytes, int step, int height,
+            int width, PixelFormat format)
+        {
+            int length = checked(rowBytes * height);
+            byte[] snapshot = ArrayPool<byte>.Shared.Rent(length);
+            if (step == rowBytes)
+                Buffer.BlockCopy(source, 0, snapshot, 0, length);
+            else
+                for (int y = 0; y < height; y++)
+                    Buffer.BlockCopy(source, y * step, snapshot, y * rowBytes, rowBytes);
+
+            // The pool can return a larger array. Never pass its unused tail to the decoder.
+            return RunAsync(() => width == 0
+                ? DetectAndDecodeDataInternal(snapshot.AsSpan(0, length))
+                : DetectAndDecodeInternal(snapshot.AsSpan(0, length), format, width, height, 0), snapshot);
         }
 
         internal static bool ValidatePixelBuffer(int pixelLength, PixelFormat format, int width, int height,
@@ -230,6 +257,9 @@ namespace ZZT.QRCode
                 return QrcodeResults.FromErrorCode(QrcodeResults.ErrorCode.ErrorInvalidArgument);
             }
 
+            if (!TryGetLiveDetector(out var detector))
+                return QrcodeResults.FromErrorCode(QrcodeResults.ErrorCode.ErrorInvalidHandle);
+
             if (flipVertical)
             {
                 byte[] rowBuffer = ArrayPool<byte>.Shared.Rent(rowBytes);
@@ -256,20 +286,8 @@ namespace ZZT.QRCode
                 }
             }
 
-            int err = _bridge.DetectAndDecodePixels(_detector, pixels,
-                (int)format, width, height, stride, out Bridge.NativeResult resultPtr);
-
-            try
-            {
-                return QrcodeResults.Parse(resultPtr, err, _bridge);
-            }
-            finally
-            {
-                if (!resultPtr.IsNull)
-                {
-                    _bridge.ReleaseResult(resultPtr);
-                }
-            }
+            int err = _bridge.DetectAndDecodePixels(detector, pixels, (int)format, width, height, stride, out var result);
+            return ParseAndRelease(result, err);
         }
 
         /// <summary>
@@ -293,7 +311,7 @@ namespace ZZT.QRCode
         }
 
         /// <summary>
-        /// Detects and decodes a QR code from raw pixel data asynchronously.
+        /// Decodes borrowed pixels asynchronously. Keep them unchanged until the task finishes.
         /// </summary>
         /// <param name="pixels">The raw pixel data.</param>
         /// <param name="format">The pixel format.</param>
@@ -301,21 +319,25 @@ namespace ZZT.QRCode
         /// <param name="height">The image height.</param>
         /// <param name="stride">The image row stride (bytes). If 0, it is automatically calculated based on width and format.</param>
         /// <returns>A task that represents the asynchronous operation. The task result contains the detection results.</returns>
-        public async Task<QrcodeResults> DetectAndDecode(byte[] pixels, PixelFormat format, int width, int height,
-            int stride)
+        public Task<QrcodeResults> DetectAndDecode(byte[] pixels, PixelFormat format, int width, int height,
+            int stride) => DetectAndDecode(pixels, format, width, height, stride, InputOwnership.Borrow);
+
+        /// <summary>Use Copy to snapshot active pixels before queueing, without copying row padding.</summary>
+        public Task<QrcodeResults> DetectAndDecode(byte[] pixels, PixelFormat format, int width, int height,
+            int stride, InputOwnership ownership)
         {
-            await GlobalSemaphore.WaitAsync();
-            try
-            {
-                return await Task.Run(() => DetectAndDecodeSync(pixels, format, width, height, stride));
-            }
-            finally
-            {
-                GlobalSemaphore.Release();
-            }
+            if (ownership == InputOwnership.Borrow)
+                return RunAsync(() => DetectAndDecodeSync(pixels, format, width, height, stride));
+            if (ownership != InputOwnership.Copy || pixels == null ||
+                !ValidatePixelBuffer(pixels.Length, format, width, height, stride, out int rowBytes, out int step))
+                return Task.FromResult(QrcodeResults.FromErrorCode(QrcodeResults.ErrorCode.ErrorInvalidArgument));
+            if (!TryGetLiveDetector(out _))
+                return Task.FromResult(QrcodeResults.FromErrorCode(QrcodeResults.ErrorCode.ErrorInvalidHandle));
+
+            return DecodeSnapshot(pixels, rowBytes, step, height, width, format);
         }
 
-        private bool GetTextureData(Texture2D texture, out byte[] raw, out Color32[] colors,
+        private QrcodeResults.ErrorCode GetTextureData(Texture2D texture, out byte[] raw, out Color32[] colors,
             out int width, out int height, out PixelFormat format)
         {
             width = 0;
@@ -324,29 +346,21 @@ namespace ZZT.QRCode
             colors = null;
             format = default;
 
-            if (!texture)
-            {
-                return false;
-            }
-
-            if (!texture.isReadable)
-            {
-                return false;
-            }
+            if (!texture || !texture.isReadable) return QrcodeResults.ErrorCode.ErrorInvalidArgument;
+            if (!TryGetLiveDetector(out _)) return QrcodeResults.ErrorCode.ErrorInvalidHandle;
 
             width = texture.width;
             height = texture.height;
             if (FormatMap.TryGetValue(texture.format, out format))
             {
                 raw = texture.GetRawTextureData();
-                return true;
             }
             else
             {
                 colors = texture.GetPixels32();
                 format = PixelFormat.RGBA;
-                return true;
             }
+            return QrcodeResults.ErrorCode.OK;
         }
 
         /// <summary>
@@ -362,64 +376,21 @@ namespace ZZT.QRCode
         /// <returns>The detection results.</returns>
         public QrcodeResults DetectAndDecodeSync(Texture2D texture)
         {
-            if (GetTextureData(texture, out var raw, out var colors, out var width, out var height,
-                    out var format))
-            {
-                if (raw != null)
-                {
-                    return DetectAndDecodeInternal(raw, format, width, height, 0, true);
-                }
-
-                if (colors != null)
-                {
-                    return DetectAndDecodeInternal(MemoryMarshal.AsBytes(colors.AsSpan()), format, width, height, 0, true);
-                }
-            }
-
-            return QrcodeResults.FromErrorCode(QrcodeResults.ErrorCode.ErrorInvalidArgument);
+            var error = GetTextureData(texture, out var raw, out var colors, out int width, out int height, out var format);
+            if (error != QrcodeResults.ErrorCode.OK) return QrcodeResults.FromErrorCode(error);
+            return DetectAndDecodeInternal(raw != null ? raw.AsSpan() : MemoryMarshal.AsBytes(colors.AsSpan()),
+                format, width, height, 0, true);
         }
 
         /// <summary>
-        /// Detects and decodes a QR code from a Texture2D asynchronously.
-        /// <para>
-        /// The texture must be readable.
-        /// </para>
-        /// <para>
-        /// <b>Must be called from the main thread.</b>
-        /// </para>
+        /// Call on the main thread. Snapshots the readable texture before scheduling the decode.
         /// </summary>
-        /// <param name="texture">The Unity Texture2D.</param>
-        /// <returns>A task that represents the asynchronous operation. The task result contains the detection results.</returns>
-        public async Task<QrcodeResults> DetectAndDecode(Texture2D texture)
+        public Task<QrcodeResults> DetectAndDecode(Texture2D texture)
         {
-            if (GetTextureData(texture, out var raw, out var colors, out var width, out var height,
-                    out var format))
-            {
-                await GlobalSemaphore.WaitAsync();
-                try
-                {
-                    return await Task.Run(() =>
-                    {
-                        if (raw != null)
-                        {
-                            return DetectAndDecodeInternal(raw, format, width, height, 0, true);
-                        }
-
-                        if (colors != null)
-                        {
-                            return DetectAndDecodeInternal(MemoryMarshal.AsBytes(colors.AsSpan()), format, width, height, 0, true);
-                        }
-
-                        return QrcodeResults.FromErrorCode(QrcodeResults.ErrorCode.ErrorInvalidArgument);
-                    });
-                }
-                finally
-                {
-                    GlobalSemaphore.Release();
-                }
-            }
-
-            return QrcodeResults.FromErrorCode(QrcodeResults.ErrorCode.ErrorInvalidArgument);
+            var error = GetTextureData(texture, out var raw, out var colors, out int width, out int height, out var format);
+            if (error != QrcodeResults.ErrorCode.OK) return Task.FromResult(QrcodeResults.FromErrorCode(error));
+            return RunAsync(() => DetectAndDecodeInternal(raw != null ? raw.AsSpan() : MemoryMarshal.AsBytes(colors.AsSpan()),
+                format, width, height, 0, true));
         }
     }
 }
