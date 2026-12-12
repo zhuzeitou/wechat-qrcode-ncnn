@@ -89,11 +89,45 @@ namespace ZZT.QRCode
         /// <exception cref="QrcodeInitializationException">Native detector creation failed.</exception>
         public QrcodeDetector() : this(DefaultNativeBridge.Instance) { }
 
+        /// <summary>
+        /// Creates a new QrcodeDetector instance with logging options.
+        /// </summary>
+        /// <param name="options">Detector initialization options, or null for defaults.</param>
+        /// <exception cref="QrcodeInitializationException">Native detector creation failed or the configured logger is disposed.</exception>
+        public QrcodeDetector(QrcodeDetectorOptions options) : this(options, DefaultNativeBridge.Instance) { }
+
         internal QrcodeDetector(INativeBridge bridge, SemaphoreSlim semaphore = null)
+            : this(null, bridge, semaphore) { }
+
+        internal QrcodeDetector(QrcodeDetectorOptions options, INativeBridge bridge, SemaphoreSlim semaphore = null)
         {
-            _bridge = bridge;
+            _bridge = bridge ?? throw new ArgumentNullException(nameof(bridge));
             _semaphore = semaphore ?? GlobalSemaphore;
-            int error = bridge.CreateDetectorWithOptions(IntPtr.Zero, out var detector);
+
+            var logger = options?.Logger;
+            var loggerHandle = Bridge.NativeLogger.Null;
+            bool borrowed = false;
+            if (logger != null)
+            {
+                if (!logger.TryBorrowNativeHandle(out loggerHandle))
+                    throw new QrcodeInitializationException(QrcodeResults.ErrorCode.ErrorInvalidHandle);
+                borrowed = true;
+            }
+
+            Bridge.NativeDetector detector;
+            int error;
+            try
+            {
+                uint logFlags = options != null && options.PropagateToRuntime
+                    ? Bridge.DetectorLogFlagPropagateToRuntime
+                    : Bridge.DetectorLogFlagNone;
+                error = bridge.CreateDetectorWithOptions(loggerHandle, logFlags, out detector);
+            }
+            finally
+            {
+                if (borrowed) logger.EndBorrowNativeHandle();
+            }
+
             if (error != 0 || detector.IsNull)
             {
                 if (!detector.IsNull) bridge.ReleaseDetector(detector);

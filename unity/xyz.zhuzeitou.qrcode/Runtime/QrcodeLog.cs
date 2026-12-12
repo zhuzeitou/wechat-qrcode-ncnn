@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Threading;
 using UnityEngine;
 using ZZT.QRCode.Native;
@@ -19,6 +20,8 @@ namespace ZZT.QRCode
         public delegate void LogEventHandler(QrcodeLogEvent logEvent);
 
         private static volatile ManagedLogSink _runtime = new(RuntimeLogSinkAdapter.Instance);
+        private static readonly List<WeakReference<QrcodeLogger>> Loggers = new();
+        private static bool _shuttingDown;
         private static int _epoch;
         internal static int Epoch => Volatile.Read(ref _epoch);
         internal static int MainThreadId { get; private set; }
@@ -39,11 +42,38 @@ namespace ZZT.QRCode
             remove => _runtime.Remove(value, true);
         }
 
+        internal static bool Register(QrcodeLogger logger)
+        {
+            lock (Loggers)
+            {
+                if (_shuttingDown) return false;
+                Loggers.RemoveAll(entry => !entry.TryGetTarget(out _));
+                Loggers.Add(new WeakReference<QrcodeLogger>(logger));
+                return true;
+            }
+        }
+
+        internal static void Unregister(QrcodeLogger logger)
+        {
+            lock (Loggers)
+                Loggers.RemoveAll(entry => !entry.TryGetTarget(out var target) || target == logger);
+        }
+
+#if UNITY_EDITOR
+        [UnityEditor.InitializeOnLoadMethod]
+        private static void InstallReloadHook()
+        {
+            UnityEditor.AssemblyReloadEvents.beforeAssemblyReload -= ClearLogCallbackState;
+            UnityEditor.AssemblyReloadEvents.beforeAssemblyReload += ClearLogCallbackState;
+        }
+#endif
+
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
         private static void OnSubsystemRegistration()
         {
             ClearLogCallbackState();
             _runtime = new ManagedLogSink(RuntimeLogSinkAdapter.Instance);
+            lock (Loggers) _shuttingDown = false;
         }
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterAssembliesLoaded)]
@@ -57,8 +87,18 @@ namespace ZZT.QRCode
 
         private static void ClearLogCallbackState()
         {
+            var live = new List<QrcodeLogger>();
+            lock (Loggers)
+            {
+                _shuttingDown = true;
+                foreach (var entry in Loggers)
+                    if (entry.TryGetTarget(out var logger)) live.Add(logger);
+                Loggers.Clear();
+            }
+            // Never hold the registry lock while waiting for a native callback.
             Interlocked.Increment(ref _epoch);
             _runtime.Close();
+            foreach (var logger in live) logger.DisposeForShutdown();
         }
 
         internal static void SimulateApplicationQuitting() => ClearLogCallbackState();

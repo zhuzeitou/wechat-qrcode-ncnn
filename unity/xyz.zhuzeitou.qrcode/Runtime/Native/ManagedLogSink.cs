@@ -75,6 +75,7 @@ namespace ZZT.QRCode.Native
         }
 
         internal bool IsQuiesced { get { lock (_gate) return !_transitioning && _lifetime == null; } }
+        internal bool IsClosedAndQuiesced { get { lock (_gate) return _closed && !_transitioning && _lifetime == null; } }
 
         internal Error SetMinimumLogLevel(Level level)
         {

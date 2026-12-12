@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Text;
 using System.Threading;
 using ZZT.QRCode.Native;
@@ -229,6 +230,7 @@ namespace ZZT.QRCode.Tests
     {
         internal Bridge.NativeDetector DetectorHandle = new Bridge.NativeDetector(new IntPtr(101));
         internal Bridge.NativeResult ResultHandle = new Bridge.NativeResult(new IntPtr(202));
+        internal Bridge.NativeLogger LoggerHandle = new Bridge.NativeLogger(new IntPtr(303));
 
         internal int Size = 1;
         internal int SizeError;
@@ -240,16 +242,53 @@ namespace ZZT.QRCode.Tests
         internal int ReleasedResults;
         internal int ReleasedDetectors;
         internal int DecodeCalls;
+        internal int CreatedDetectors;
+        internal int CreatedLoggers;
+        internal int ReleasedLoggers;
+        internal int AddLoggerSinkCalls;
+        internal int RemoveLoggerSinkCalls;
+        internal int SetLoggerSinkLevelCalls;
+        internal Bridge.NativeLogger LastCreateDetectorLogger;
+        internal uint LastCreateDetectorLogFlags;
+        internal bool UsedReleasedLogger;
 
         internal Action OnDecode { get; set; }
+        internal Action<Bridge.NativeLogger, uint> OnCreateDetector { get; set; }
+        internal Action<Bridge.NativeLogger> OnReleaseLogger { get; set; }
         internal byte[] LastData;
         internal byte[] LastPixels;
         internal int LastStride;
 
         internal int CreateError;
+        internal int CreateLoggerError;
+        internal int ReleaseLoggerError;
+        internal int AddLoggerSinkError;
+        internal int RemoveLoggerSinkError;
+        internal int SetLoggerSinkLevelError;
 
-        public int CreateDetectorWithOptions(IntPtr options, out Bridge.NativeDetector detector)
+        private readonly object _loggerGate = new();
+        private readonly HashSet<IntPtr> _releasedLoggerHandles = new();
+        private readonly Dictionary<(IntPtr Logger, ulong SinkId), Bridge.NativeLogSinkOptions> _loggerSinks = new();
+        private ulong _nextLoggerSinkId = 1;
+
+        public int CreateDetectorWithOptions(Bridge.NativeLogger logger, uint logFlags, out Bridge.NativeDetector detector)
         {
+            bool IsLoggerReleased()
+            {
+                if (logger.IsNull) return false;
+                lock (_loggerGate) return _releasedLoggerHandles.Contains(logger.RawHandle);
+            }
+
+            if (IsLoggerReleased()) UsedReleasedLogger = true;
+            OnCreateDetector?.Invoke(logger, logFlags);
+            if (IsLoggerReleased()) UsedReleasedLogger = true;
+
+            Interlocked.Increment(ref CreatedDetectors);
+            lock (_loggerGate)
+            {
+                LastCreateDetectorLogger = logger;
+                LastCreateDetectorLogFlags = logFlags;
+            }
             detector = DetectorHandle;
             return CreateError;
         }
@@ -257,6 +296,83 @@ namespace ZZT.QRCode.Tests
         public int ReleaseDetector(Bridge.NativeDetector detector)
         {
             Interlocked.Increment(ref ReleasedDetectors);
+            return 0;
+        }
+
+        public int CreateLogger(out Bridge.NativeLogger outLogger)
+        {
+            Interlocked.Increment(ref CreatedLoggers);
+            lock (_loggerGate)
+            {
+                outLogger = LoggerHandle;
+                if (CreateLoggerError == 0 && !outLogger.IsNull)
+                    _releasedLoggerHandles.Remove(outLogger.RawHandle);
+            }
+            return CreateLoggerError;
+        }
+
+        public int ReleaseLogger(Bridge.NativeLogger logger)
+        {
+            OnReleaseLogger?.Invoke(logger);
+            Interlocked.Increment(ref ReleasedLoggers);
+            if (!logger.IsNull)
+            {
+                lock (_loggerGate) _releasedLoggerHandles.Add(logger.RawHandle);
+            }
+            return ReleaseLoggerError;
+        }
+
+        public int AddLoggerLogSink(Bridge.NativeLogger logger, ref Bridge.NativeLogSinkOptions options, out ulong sinkId)
+        {
+            Interlocked.Increment(ref AddLoggerSinkCalls);
+            if (AddLoggerSinkError != 0)
+            {
+                sinkId = 0;
+                return AddLoggerSinkError;
+            }
+
+            lock (_loggerGate)
+            {
+                if (logger.IsNull || _releasedLoggerHandles.Contains(logger.RawHandle))
+                {
+                    sinkId = 0;
+                    return (int)QrcodeResults.ErrorCode.ErrorInvalidHandle;
+                }
+
+                sinkId = _nextLoggerSinkId++;
+                _loggerSinks[(logger.RawHandle, sinkId)] = options;
+            }
+            return 0;
+        }
+
+        public int RemoveLoggerLogSink(Bridge.NativeLogger logger, ulong sinkId)
+        {
+            Interlocked.Increment(ref RemoveLoggerSinkCalls);
+            if (RemoveLoggerSinkError != 0) return RemoveLoggerSinkError;
+
+            Bridge.NativeLogSinkOptions options;
+            lock (_loggerGate)
+            {
+                if (!_loggerSinks.TryGetValue((logger.RawHandle, sinkId), out options))
+                    return (int)QrcodeResults.ErrorCode.ErrorInvalidHandle;
+                _loggerSinks.Remove((logger.RawHandle, sinkId));
+            }
+            options.destroy_user_data?.Invoke(options.user_data);
+            return 0;
+        }
+
+        public int SetLoggerLogSinkLevel(Bridge.NativeLogger logger, ulong sinkId, int minLevel)
+        {
+            Interlocked.Increment(ref SetLoggerSinkLevelCalls);
+            if (SetLoggerSinkLevelError != 0) return SetLoggerSinkLevelError;
+
+            lock (_loggerGate)
+            {
+                if (!_loggerSinks.TryGetValue((logger.RawHandle, sinkId), out var options))
+                    return (int)QrcodeResults.ErrorCode.ErrorInvalidHandle;
+                options.min_level = minLevel;
+                _loggerSinks[(logger.RawHandle, sinkId)] = options;
+            }
             return 0;
         }
 

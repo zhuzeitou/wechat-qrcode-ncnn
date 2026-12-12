@@ -85,11 +85,56 @@ namespace ZZT.QRCode.Tests
         [Test]
         public void NativeCallsUseTheCAbiOnWin32()
         {
+            var entryPoints = new List<string>();
             foreach (var method in typeof(Bridge).GetMethods(BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public))
             {
                 var import = method.GetCustomAttribute<DllImportAttribute>();
-                if (import != null) Assert.AreEqual(CallingConvention.Cdecl, import.CallingConvention, import.EntryPoint);
+                if (import != null)
+                {
+                    Assert.AreEqual(CallingConvention.Cdecl, import.CallingConvention, import.EntryPoint);
+                    entryPoints.Add(import.EntryPoint);
+                }
             }
+            foreach (var nested in typeof(Bridge).GetNestedTypes(BindingFlags.NonPublic | BindingFlags.Public))
+            {
+                var ptr = nested.GetCustomAttribute<UnmanagedFunctionPointerAttribute>();
+                if (ptr != null) Assert.AreEqual(CallingConvention.Cdecl, ptr.CallingConvention, nested.Name);
+            }
+            foreach (string required in new[] {
+                         "zzt_qrcode_create_logger", "zzt_qrcode_release_logger",
+                         "zzt_qrcode_logger_add_sink", "zzt_qrcode_logger_remove_sink",
+                         "zzt_qrcode_logger_set_sink_level" })
+                Assert.IsTrue(entryPoints.Contains(required), required);
+            Assert.AreEqual(2, entryPoints.Count(e => e == "zzt_qrcode_create_detector_with_options"));
+        }
+
+        [Test]
+        public void NativeStructAbiLayoutMatchesCAbi()
+        {
+            Assert.AreEqual(IntPtr.Size, Marshal.SizeOf<Bridge.NativeLogger>());
+
+            Assert.AreEqual(IntPtr.Size == 8 ? 24 : 12, Marshal.SizeOf<Bridge.NativeDetectorOptions>());
+            Assert.AreEqual(IntPtr.Zero, Marshal.OffsetOf<Bridge.NativeDetectorOptions>(nameof(Bridge.NativeDetectorOptions.struct_size)));
+            Assert.AreEqual((IntPtr)IntPtr.Size, Marshal.OffsetOf<Bridge.NativeDetectorOptions>(nameof(Bridge.NativeDetectorOptions.logger)));
+            Assert.AreEqual((IntPtr)(IntPtr.Size * 2), Marshal.OffsetOf<Bridge.NativeDetectorOptions>(nameof(Bridge.NativeDetectorOptions.log_flags)));
+
+            Assert.AreEqual(IntPtr.Size == 8 ? 40 : 20, Marshal.SizeOf<Bridge.NativeLogSinkOptions>());
+            Assert.AreEqual(IntPtr.Zero, Marshal.OffsetOf<Bridge.NativeLogSinkOptions>(nameof(Bridge.NativeLogSinkOptions.struct_size)));
+            Assert.AreEqual((IntPtr)IntPtr.Size, Marshal.OffsetOf<Bridge.NativeLogSinkOptions>(nameof(Bridge.NativeLogSinkOptions.callback)));
+            Assert.AreEqual((IntPtr)(IntPtr.Size * 2), Marshal.OffsetOf<Bridge.NativeLogSinkOptions>(nameof(Bridge.NativeLogSinkOptions.user_data)));
+            Assert.AreEqual((IntPtr)(IntPtr.Size * 3), Marshal.OffsetOf<Bridge.NativeLogSinkOptions>(nameof(Bridge.NativeLogSinkOptions.destroy_user_data)));
+            Assert.AreEqual((IntPtr)(IntPtr.Size * 4), Marshal.OffsetOf<Bridge.NativeLogSinkOptions>(nameof(Bridge.NativeLogSinkOptions.min_level)));
+
+            Assert.AreEqual(IntPtr.Size == 8 ? 64 : 48, Marshal.SizeOf<Bridge.NativeLogEvent>());
+            Assert.AreEqual(IntPtr.Zero, Marshal.OffsetOf<Bridge.NativeLogEvent>(nameof(Bridge.NativeLogEvent.struct_size)));
+            Assert.AreEqual((IntPtr)4, Marshal.OffsetOf<Bridge.NativeLogEvent>(nameof(Bridge.NativeLogEvent.level)));
+            Assert.AreEqual((IntPtr)8, Marshal.OffsetOf<Bridge.NativeLogEvent>(nameof(Bridge.NativeLogEvent.error_code)));
+            Assert.AreEqual((IntPtr)16, Marshal.OffsetOf<Bridge.NativeLogEvent>(nameof(Bridge.NativeLogEvent.detector_id)));
+            Assert.AreEqual((IntPtr)24, Marshal.OffsetOf<Bridge.NativeLogEvent>(nameof(Bridge.NativeLogEvent.result_id)));
+            Assert.AreEqual((IntPtr)32, Marshal.OffsetOf<Bridge.NativeLogEvent>(nameof(Bridge.NativeLogEvent.operation)));
+            Assert.AreEqual((IntPtr)(32 + IntPtr.Size), Marshal.OffsetOf<Bridge.NativeLogEvent>(nameof(Bridge.NativeLogEvent.operation_len)));
+            Assert.AreEqual((IntPtr)(IntPtr.Size == 8 ? 48 : 40), Marshal.OffsetOf<Bridge.NativeLogEvent>(nameof(Bridge.NativeLogEvent.message)));
+            Assert.AreEqual((IntPtr)(IntPtr.Size == 8 ? 56 : 44), Marshal.OffsetOf<Bridge.NativeLogEvent>(nameof(Bridge.NativeLogEvent.message_len)));
         }
 
         [Test]
@@ -598,6 +643,183 @@ namespace ZZT.QRCode.Tests
                          detector.DetectAndDecode(new byte[16], Format.Gray, 2, 2, 0, (Ownership)99) })
                 Assert.AreEqual(Error.ErrorInvalidArgument, WaitResult(task).Error);
             Assert.AreEqual(0, bridge.DecodeCalls);
+        }
+
+        [Test]
+        public void LoggerCreationReportsErrorsAndSkipsSinkRegistrationWithoutListeners()
+        {
+            var invalidBridge = new FakeNativeBridge();
+            Assert.Throws<ArgumentOutOfRangeException>(() => new QrcodeLogger((QrcodeLog.LogLevel)(-1), invalidBridge));
+            Assert.Throws<ArgumentOutOfRangeException>(() => new QrcodeLogger((QrcodeLog.LogLevel)99, invalidBridge));
+            Assert.AreEqual(0, invalidBridge.CreatedLoggers);
+
+            foreach (var (code, expected) in new[] { (-6, Error.ErrorOutOfMemory), (-7, Error.ErrorInternal),
+                         (-999, Error.ErrorUnknown), (0, Error.ErrorInternal) })
+            {
+                var failBridge = new FakeNativeBridge { LoggerHandle = default, CreateLoggerError = code };
+                var failure = Assert.Throws<QrcodeInitializationException>(() =>
+                    new QrcodeLogger(QrcodeLog.LogLevel.Warn, failBridge));
+                Assert.AreEqual(expected, failure.ErrorCode);
+                Assert.AreEqual(0, failBridge.ReleasedLoggers);
+            }
+
+            var leakedBridge = new FakeNativeBridge { CreateLoggerError = -6 };
+            Assert.AreEqual(Error.ErrorOutOfMemory,
+                Assert.Throws<QrcodeInitializationException>(() =>
+                    new QrcodeLogger(QrcodeLog.LogLevel.Warn, leakedBridge)).ErrorCode);
+            Assert.AreEqual(1, leakedBridge.ReleasedLoggers);
+
+            var lazyBridge = new FakeNativeBridge();
+            var logger = new QrcodeLogger(QrcodeLog.LogLevel.Verbose, lazyBridge);
+            Assert.AreEqual(Error.OK, logger.SetMinimumLogLevel(QrcodeLog.LogLevel.Debug));
+            using (new QrcodeDetector(new QrcodeDetectorOptions(logger), lazyBridge))
+            {
+                Assert.AreEqual(lazyBridge.LoggerHandle.RawHandle, lazyBridge.LastCreateDetectorLogger.RawHandle);
+                Assert.AreEqual(Bridge.DetectorLogFlagNone, lazyBridge.LastCreateDetectorLogFlags);
+            }
+            Assert.AreEqual(1, lazyBridge.CreatedLoggers);
+            Assert.AreEqual(0, lazyBridge.AddLoggerSinkCalls);
+            Assert.AreEqual(0, lazyBridge.RemoveLoggerSinkCalls);
+            Assert.AreEqual(0, lazyBridge.SetLoggerSinkLevelCalls);
+            Assert.AreEqual(1, lazyBridge.ReleasedDetectors);
+            Assert.AreEqual(0, lazyBridge.ReleasedLoggers);
+
+            logger.Dispose();
+            logger.Dispose();
+            Assert.IsTrue(logger.IsDisposed);
+            Assert.AreEqual(1, lazyBridge.ReleasedLoggers);
+            Assert.AreEqual(Error.ErrorInvalidHandle, logger.SetMinimumLogLevel(QrcodeLog.LogLevel.Info));
+        }
+
+        [Test]
+        public void DetectorOptionsForwardFlagsCleanUpFailuresAndRejectDisposedLogger()
+        {
+            var bridge = new FakeNativeBridge();
+            using (new QrcodeDetector((QrcodeDetectorOptions)null, bridge))
+            {
+                Assert.IsTrue(bridge.LastCreateDetectorLogger.IsNull);
+                Assert.AreEqual(Bridge.DetectorLogFlagNone, bridge.LastCreateDetectorLogFlags);
+            }
+
+            using (new QrcodeDetector(new QrcodeDetectorOptions(null, true), bridge))
+            {
+                Assert.IsTrue(bridge.LastCreateDetectorLogger.IsNull);
+                Assert.AreEqual(Bridge.DetectorLogFlagPropagateToRuntime, bridge.LastCreateDetectorLogFlags);
+            }
+
+            using (var logger = new QrcodeLogger(QrcodeLog.LogLevel.Warn, bridge))
+            {
+                bridge.CreateError = -6;
+                var failure = Assert.Throws<QrcodeInitializationException>(() =>
+                    new QrcodeDetector(new QrcodeDetectorOptions(logger, true), bridge));
+                Assert.AreEqual(Error.ErrorOutOfMemory, failure.ErrorCode);
+                Assert.AreEqual(bridge.LoggerHandle.RawHandle, bridge.LastCreateDetectorLogger.RawHandle);
+                Assert.AreEqual(Bridge.DetectorLogFlagPropagateToRuntime, bridge.LastCreateDetectorLogFlags);
+                Assert.AreEqual(3, bridge.ReleasedDetectors);
+            }
+            Assert.AreEqual(1, bridge.ReleasedLoggers);
+
+            var disposedLogger = new QrcodeLogger(QrcodeLog.LogLevel.Warn, bridge);
+            disposedLogger.Dispose();
+            int createdBefore = bridge.CreatedDetectors;
+            Assert.AreEqual(Error.ErrorInvalidHandle,
+                Assert.Throws<QrcodeInitializationException>(() =>
+                    new QrcodeDetector(new QrcodeDetectorOptions(disposedLogger), bridge)).ErrorCode);
+            Assert.AreEqual(createdBefore, bridge.CreatedDetectors);
+        }
+
+        [Test]
+        public void ConcurrentDetectorConstructorVsLoggerDisposeUsesDeterministicBarriers()
+        {
+            using var enteredCreate = new ManualResetEventSlim(false);
+            using var allowCreateExit = new ManualResetEventSlim(false);
+            var bridge = new FakeNativeBridge
+            {
+                OnCreateDetector = (_, _) =>
+                {
+                    enteredCreate.Set();
+                    Assert.IsTrue(allowCreateExit.Wait(TimeSpan.FromSeconds(5)));
+                }
+            };
+            var logger = new QrcodeLogger(QrcodeLog.LogLevel.Warn, bridge);
+            var options = new QrcodeDetectorOptions(logger);
+
+            Task<QrcodeDetector> createTask = null;
+            Task disposeTask = null;
+            try
+            {
+                createTask = Task.Run(() => new QrcodeDetector(options, bridge));
+                Assert.IsTrue(enteredCreate.Wait(TimeSpan.FromSeconds(5)));
+
+                disposeTask = Task.Run(() => logger.Dispose());
+                Assert.IsTrue(SpinWait.SpinUntil(() => logger.IsDisposed, TimeSpan.FromSeconds(5)));
+                Assert.AreEqual(0, bridge.ReleasedLoggers);
+                Assert.AreEqual(Error.ErrorInvalidHandle,
+                    Assert.Throws<QrcodeInitializationException>(() => new QrcodeDetector(options, bridge)).ErrorCode);
+            }
+            finally
+            {
+                allowCreateExit.Set();
+            }
+
+            using (WaitResult(createTask)) { }
+            Assert.IsTrue(disposeTask.Wait(TimeSpan.FromSeconds(5)));
+            Assert.AreEqual(1, bridge.CreatedDetectors);
+            Assert.IsFalse(bridge.UsedReleasedLogger);
+            Assert.AreEqual(1, bridge.ReleasedDetectors);
+            Assert.AreEqual(1, bridge.ReleasedLoggers);
+
+            var raceBridge = new FakeNativeBridge();
+            var raceLogger = new QrcodeLogger(QrcodeLog.LogLevel.Info, raceBridge);
+            var raceOptions = new QrcodeDetectorOptions(raceLogger);
+            const int workerCount = 8;
+            using var ready = new CountdownEvent(workerCount + 1);
+            using var start = new ManualResetEventSlim(false);
+            var threads = new Thread[workerCount + 1];
+            var errors = new List<Exception>();
+            var errorGate = new object();
+            for (int i = 0; i < workerCount; i++)
+            {
+                threads[i] = new Thread(() =>
+                {
+                    ready.Signal();
+                    if (!start.Wait(TimeSpan.FromSeconds(5))) return;
+                    try
+                    {
+                        using var detector = new QrcodeDetector(raceOptions, raceBridge);
+                    }
+                    catch (QrcodeInitializationException ex)
+                    {
+                        if (ex.ErrorCode != Error.ErrorInvalidHandle)
+                            lock (errorGate) errors.Add(ex);
+                    }
+                    catch (Exception ex)
+                    {
+                        lock (errorGate) errors.Add(ex);
+                    }
+                });
+                threads[i].Start();
+            }
+            threads[workerCount] = new Thread(() =>
+            {
+                ready.Signal();
+                if (start.Wait(TimeSpan.FromSeconds(5))) raceLogger.Dispose();
+            });
+            threads[workerCount].Start();
+
+            bool timedOut = false;
+            try { Assert.IsTrue(ready.Wait(TimeSpan.FromSeconds(5))); }
+            finally
+            {
+                start.Set();
+                foreach (var thread in threads) timedOut |= !thread.Join(TimeSpan.FromSeconds(5));
+            }
+            Assert.IsFalse(timedOut);
+            Assert.AreEqual(0, errors.Count);
+            Assert.IsFalse(raceBridge.UsedReleasedLogger);
+            Assert.IsTrue(raceLogger.IsDisposed);
+            Assert.AreEqual(1, raceBridge.ReleasedLoggers);
+            Assert.AreEqual(raceBridge.CreatedDetectors, raceBridge.ReleasedDetectors);
         }
     }
 }

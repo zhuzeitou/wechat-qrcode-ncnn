@@ -7,7 +7,7 @@ namespace ZZT.QRCode.Native
 {
     internal interface INativeBridge
     {
-        int CreateDetectorWithOptions(IntPtr options, out Bridge.NativeDetector detector);
+        int CreateDetectorWithOptions(Bridge.NativeLogger logger, uint logFlags, out Bridge.NativeDetector detector);
         int ReleaseDetector(Bridge.NativeDetector detector);
         int DetectAndDecodeData(Bridge.NativeDetector detector, ReadOnlySpan<byte> data, out Bridge.NativeResult result);
         int DetectAndDecodePath(Bridge.NativeDetector detector, string path, out Bridge.NativeResult result);
@@ -17,14 +17,30 @@ namespace ZZT.QRCode.Native
         int GetResultSize(Bridge.NativeResult result, ref int size);
         int GetResultText(Bridge.NativeResult result, int index, byte[] buf, ref int bufLen);
         int GetResultPoints(Bridge.NativeResult result, int index, float[] pts, ref int ptsLen);
+        int CreateLogger(out Bridge.NativeLogger outLogger);
+        int ReleaseLogger(Bridge.NativeLogger logger);
+        int AddLoggerLogSink(Bridge.NativeLogger logger, ref Bridge.NativeLogSinkOptions options, out ulong sinkId);
+        int RemoveLoggerLogSink(Bridge.NativeLogger logger, ulong sinkId);
+        int SetLoggerLogSinkLevel(Bridge.NativeLogger logger, ulong sinkId, int minLevel);
     }
 
     internal sealed class DefaultNativeBridge : INativeBridge
     {
         internal static readonly DefaultNativeBridge Instance = new();
 
-        public int CreateDetectorWithOptions(IntPtr options, out Bridge.NativeDetector detector)
-            => Bridge.CreateDetectorWithOptions(options, out detector);
+        public int CreateDetectorWithOptions(Bridge.NativeLogger logger, uint logFlags, out Bridge.NativeDetector detector)
+        {
+            if (logger.IsNull && logFlags == Bridge.DetectorLogFlagNone)
+                return Bridge.CreateDetectorWithOptions(IntPtr.Zero, out detector);
+            var options = new Bridge.NativeDetectorOptions
+            {
+                struct_size = (uint)Marshal.SizeOf<Bridge.NativeDetectorOptions>(),
+                logger = logger,
+                log_flags = logFlags
+            };
+            return Bridge.CreateDetectorWithOptions(ref options, out detector);
+        }
+
         public int ReleaseDetector(Bridge.NativeDetector detector) => Bridge.ReleaseDetector(detector);
 
         public int DetectAndDecodeData(Bridge.NativeDetector detector, ReadOnlySpan<byte> data,
@@ -59,6 +75,17 @@ namespace ZZT.QRCode.Native
             => Bridge.GetResultText(result, index, buf, ref bufLen);
         public int GetResultPoints(Bridge.NativeResult result, int index, float[] pts, ref int ptsLen)
             => Bridge.GetResultPoints(result, index, pts, ref ptsLen);
+        public int CreateLogger(out Bridge.NativeLogger outLogger) => Bridge.CreateLogger(out outLogger);
+        public int ReleaseLogger(Bridge.NativeLogger logger) => Bridge.ReleaseLogger(logger);
+
+        public int AddLoggerLogSink(Bridge.NativeLogger logger, ref Bridge.NativeLogSinkOptions options, out ulong sinkId)
+            => Bridge.AddLoggerLogSink(logger, ref options, out sinkId);
+
+        public int RemoveLoggerLogSink(Bridge.NativeLogger logger, ulong sinkId)
+            => Bridge.RemoveLoggerLogSink(logger, sinkId);
+
+        public int SetLoggerLogSinkLevel(Bridge.NativeLogger logger, ulong sinkId, int minLevel)
+            => Bridge.SetLoggerLogSinkLevel(logger, sinkId, minLevel);
     }
 
     internal class Bridge
@@ -97,9 +124,39 @@ namespace ZZT.QRCode.Native
             internal bool IsNull => _nativePtr == IntPtr.Zero;
         }
 
+        internal struct NativeLogger
+        {
+            private IntPtr _nativePtr;
+
+            public NativeLogger(IntPtr nativePtr)
+            {
+                _nativePtr = nativePtr;
+            }
+
+            internal IntPtr RawHandle => _nativePtr;
+            internal bool IsNull => _nativePtr == IntPtr.Zero;
+
+            public static NativeLogger Null => new() { _nativePtr = IntPtr.Zero };
+        }
+
+        internal const uint DetectorLogFlagNone = 0u;
+        internal const uint DetectorLogFlagPropagateToRuntime = 1u << 0;
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct NativeDetectorOptions
+        {
+            internal uint struct_size;
+            internal NativeLogger logger;
+            internal uint log_flags;
+        }
+
         [DllImport(DLLName, EntryPoint = "zzt_qrcode_create_detector_with_options",
             CallingConvention = CallingConvention.Cdecl)]
         internal static extern int CreateDetectorWithOptions(IntPtr options, out NativeDetector detector);
+
+        [DllImport(DLLName, EntryPoint = "zzt_qrcode_create_detector_with_options",
+            CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int CreateDetectorWithOptions(ref NativeDetectorOptions options, out NativeDetector detector);
 
         [DllImport(DLLName, EntryPoint = "zzt_qrcode_release_detector", CallingConvention = CallingConvention.Cdecl)]
         internal static extern int ReleaseDetector(NativeDetector detector);
@@ -180,6 +237,21 @@ namespace ZZT.QRCode.Native
         [DllImport(DLLName, EntryPoint = "zzt_qrcode_set_runtime_log_sink_level",
             CallingConvention = CallingConvention.Cdecl)]
         internal static extern int SetRuntimeLogSinkLevel(ulong sinkId, int minLevel);
+
+        [DllImport(DLLName, EntryPoint = "zzt_qrcode_create_logger", CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int CreateLogger(out NativeLogger outLogger);
+
+        [DllImport(DLLName, EntryPoint = "zzt_qrcode_release_logger", CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int ReleaseLogger(NativeLogger logger);
+
+        [DllImport(DLLName, EntryPoint = "zzt_qrcode_logger_add_sink", CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int AddLoggerLogSink(NativeLogger logger, ref NativeLogSinkOptions options, out ulong sinkId);
+
+        [DllImport(DLLName, EntryPoint = "zzt_qrcode_logger_remove_sink", CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int RemoveLoggerLogSink(NativeLogger logger, ulong sinkId);
+
+        [DllImport(DLLName, EntryPoint = "zzt_qrcode_logger_set_sink_level", CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int SetLoggerLogSinkLevel(NativeLogger logger, ulong sinkId, int minLevel);
 
         internal static NativeLogSinkOptions CreateLogSinkOptions(IntPtr userData, int minLevel)
         {
