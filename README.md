@@ -459,135 +459,144 @@ detectors or results; remove its sinks first when immediate silence is required.
 `zzt_qrcode_create_detector_with_options(NULL, &detector)` uses runtime logging
 only. A null `logger` with the propagation flag is also runtime-only.
 
+### Structured logging in Android and Unity
+
+**Breaking change:** rebuild consumers against the updated wrapper. Android's
+`QrcodeLogCallback` now receives one `QrcodeLogEvent` instead of `(level, message)`.
+In Unity, replace `LogMessageHandler`, `OnLogMessage` and `OnLogMessageMainThread`
+with `LogEventHandler`, `OnLogEvent` and `OnLogEventMainThread`. The C ABI is unchanged.
+
+Events contain `level`, `errorCode`, `operation`, `message`, `detectorId` and
+`resultId` (Java getters, PascalCase properties in C#). Strings are copied before
+the native callback returns. IDs are diagnostic, **not handles**. Zero means no
+associated object; successful decode summaries have a detector ID but no result ID.
+Android `Long`/`long` preserves all 64 bits. Wrapper-only diagnostics use zero IDs.
+Severity and status are independent: model fallback can emit `WARN` with `OK`.
+Unknown status codes map to `ERROR_UNKNOWN` / `ErrorUnknown`.
+
+- `QrcodeDetector()` uses the static `QrcodeLog` runtime destination. Without
+  a custom logger, enabling propagation still delivers to runtime only once.
+- With `QrcodeDetectorOptions(logger)`, only that logger receives events.
+  Set `propagateToRuntime` to `true` to deliver to the custom logger first,
+  then runtime. Each filters independently. Android wrapper diagnostics follow
+  the detector's route as well.
+- Each destination defaults to `WARN` and registers a native sink only while
+  it has listeners. Use `DEBUG` for successful decode summaries, `INFO` for
+  detector creation/release, or `VERBOSE` for phase timings.
+- Direct listeners run synchronously, possibly concurrently on different threads.
+  Keep them short. Removing a listener or closing its logger cancels its pending
+  main-thread deliveries, even if you add the same listener again.
+- The caller owns `QrcodeLogger` and can share it across detectors. Closing a
+  detector does not close its logger. `close()` / `Dispose()` is idempotent.
+  Outside a callback, removal of the native sink can wait for in-flight callbacks.
+  Inside a callback, cleanup is deferred. Do not block a callback waiting for
+  another thread to finish closing its logger.
+- Closing the logger silences that destination without disabling detection or
+  changing the original propagation setting. Existing detectors do not switch
+  to runtime. A new detector using the closed logger throws
+  `QrcodeInitializationException` with `ERROR_INVALID_HANDLE` / `ErrorInvalidHandle`.
+
 ### Android
 
 **Kotlin** (Recommended — with Coroutine support)
 
 ```kotlin
-import xyz.zhuzeitou.qrcode.QrcodeDetector
-import xyz.zhuzeitou.qrcode.QrcodeLog
-import xyz.zhuzeitou.qrcode.LogLevel
-import xyz.zhuzeitou.qrcode.QrcodeLogCallback
-import xyz.zhuzeitou.qrcode.QrcodeResults
-import xyz.zhuzeitou.qrcode.QrcodeResults.QrcodeErrorCode
+import android.util.Log
+import xyz.zhuzeitou.qrcode.*
 
-// This facade registers one independent runtime sink only while it has listeners.
-// Direct listeners run synchronously on the native calling thread.
-val logCallback = QrcodeLogCallback { level: LogLevel, message ->
-    Log.d("QRCode", message)
-}
-QrcodeLog.setMinimumLevel(LogLevel.WARN) // WARN for this Android sink only.
-QrcodeLog.add(logCallback)
-
-// Coroutine-based detection with structured concurrency
 lifecycleScope.launch {
-    QrcodeDetector().use { detector ->
-        // Detect from Bitmap (suspend function)
-        val results = detector.detectQRCode(bitmap)
-
-        // Or detect from file path
-        // val results = detector.detectQRCode("/path/to/image.jpg")
-
-        if (results.errorCode == QrcodeErrorCode.OK) {
-            results.qrcodeResults?.forEach { result ->
-                Log.d("QRCode", "Text: ${result.text}")
-                result.resultPoints.forEach { point ->
-                    Log.d("QRCode", "Point: (${point.x}, ${point.y})")
+    val listener = QrcodeLogCallback { event ->
+        Log.w("QRCode", "${event.operation} (${event.errorCode}): ${event.message}")
+    }
+    QrcodeLog.setMinimumLevel(LogLevel.WARN)
+    QrcodeLog.add(listener)
+    try {
+        QrcodeLogger(LogLevel.DEBUG).use { camera ->
+            camera.add { event ->
+                Log.d("Camera", "[${event.detectorId}] ${event.operation}: ${event.message}")
+            }
+            val options = QrcodeDetectorOptions(camera, propagateToRuntime = true)
+            QrcodeDetector(options).use { detector ->
+                val results = detector.detectQRCode(bitmap)
+                // Alternatively: detector.detectQRCode("/path/to/image.jpg")
+                if (results.errorCode == QrcodeResults.QrcodeErrorCode.OK) {
+                    Log.d("Camera", "Detected ${results.qrcodeResults?.size ?: 0} QR codes")
                 }
             }
         }
+    } finally {
+        QrcodeLog.remove(listener)
     }
 }
-
-// Remove the listener when it is no longer needed; no JNI log dispatch occurs
-// after the facade has no direct or main-thread listeners.
-QrcodeLog.remove(logCallback)
-
-// Synchronous and callback-based APIs are also available.
-// QrcodeLog.addMainThread(...) dispatches through the Android main Handler.
-// detector.detectQRCodeSync(bitmap)
-// detector.detectQRCode(bitmap) { results -> ... }
 ```
+
+For UI listeners, pair `addMainThread` with `removeMainThread` on `QrcodeLog`
+or `QrcodeLogger`. Delivery uses the main `Handler`. Synchronous
+`detectQRCodeSync(bitmap)` and callback-based `detectQRCode(bitmap) { results -> ... }`
+are also available.
 
 **Java**
 
 ```java
-import xyz.zhuzeitou.qrcode.QrcodeDetector;
-import xyz.zhuzeitou.qrcode.LogLevel;
-import xyz.zhuzeitou.qrcode.QrcodeLog;
-import xyz.zhuzeitou.qrcode.QrcodeLogCallback;
-import xyz.zhuzeitou.qrcode.QrcodeResults;
+import android.util.Log;
+import xyz.zhuzeitou.qrcode.*;
 
-// This facade registers one independent runtime sink only while it has listeners.
-// Direct listeners run synchronously on the native calling thread.
-QrcodeLogCallback logCallback = (level, message) -> Log.d("QRCode", message);
-QrcodeLog.setMinimumLevel(LogLevel.WARN); // WARN for this Android sink only.
-QrcodeLog.add(logCallback);
-
-// Initialize detector (using try-with-resources to automatically close/release)
-try (QrcodeDetector detector = new QrcodeDetector()) {
-    
-    // Detect from Bitmap
-    QrcodeResults results = detector.detectQRCodeSync(bitmap);
-    
-    // Or detect from file path
-    // QrcodeResults results = detector.detectQRCodeSync("/path/to/image.jpg");
-
-    if (results.errorCode == QrcodeResults.QrcodeErrorCode.OK) {
-        for (QrcodeResults.QrcodeResult result : results.qrcodeResults) {
-            Log.d("QRCode", "Text: " + result.text);
-            if (result.resultPoints != null) {
-                 for (QrcodeResults.ResultPoint point : result.resultPoints) {
-                     Log.d("QRCode", "Point: (" + point.x + ", " + point.y + ")");
-                 }
-            }
+QrcodeLogCallback listener = event ->
+        Log.w("QRCode", event.getOperation() + ": " + event.getMessage());
+QrcodeLog.setMinimumLevel(LogLevel.WARN);
+QrcodeLog.add(listener);
+try (QrcodeLogger camera = new QrcodeLogger(LogLevel.DEBUG)) {
+    camera.add(event -> Log.d("Camera",
+            "[" + event.getDetectorId() + "] " + event.getMessage()));
+    QrcodeDetectorOptions options = new QrcodeDetectorOptions(camera, true);
+    try (QrcodeDetector detector = new QrcodeDetector(options)) {
+        QrcodeResults results = detector.detectQRCodeSync(bitmap);
+        // Alternatively: detector.detectQRCodeSync("/path/to/image.jpg")
+        if (results.errorCode == QrcodeResults.QrcodeErrorCode.OK) {
+            Log.d("Camera", "Detected " + results.qrcodeResults.length + " QR codes");
         }
     }
-} catch (Exception e) {
-    e.printStackTrace();
+} finally {
+    QrcodeLog.remove(listener);
 }
-
-QrcodeLog.remove(logCallback);
-
-// Async detection is also supported.
-// QrcodeLog.addMainThread(...) dispatches through the Android main Handler.
-// detector.detectQRCode(bitmap, results -> { ... });
 ```
+
+For asynchronous `detector.detectQRCode(bitmap, results -> { ... })`, keep
+the detector and logger open until the callback completes.
 
 ### Unity (C#)
 
 ```csharp
+using UnityEngine;
 using ZZT.QRCode;
 
-// This static facade owns an independent runtime sink while either event has handlers.
-// OnLogMessage is synchronous and may run off the Unity main thread.
-// Debug receives one normal completion per successful decode; use Verbose for phase timings.
-QrcodeLog.SetMinimumLogLevel(QrcodeLog.LogLevel.Debug);
-QrcodeLog.LogMessageHandler logHandler = (level, message) =>
+QrcodeLog.SetMinimumLogLevel(QrcodeLog.LogLevel.Warn);
+QrcodeLog.LogEventHandler listener = e =>
+    Debug.LogWarning($"{e.Operation} ({e.ErrorCode}): {e.Message}");
+QrcodeLog.OnLogEventMainThread += listener;
+try
 {
-    Debug.Log($"[QR {level}] {message}");
-};
-QrcodeLog.OnLogMessage += logHandler;
-
-// Initialize detector
-// QrcodeDetector implements IDisposable, so use 'using' statement to ensure resource release
-using (var detector = new QrcodeDetector())
-{
-    // Async detection
+    using var camera = new QrcodeLogger(QrcodeLog.LogLevel.Debug);
+    camera.OnLogEventMainThread += e =>
+        Debug.Log($"[{e.DetectorId}] {e.Operation}: {e.Message}");
+    var options = new QrcodeDetectorOptions(camera, propagateToRuntime: true);
+    using var detector = new QrcodeDetector(options);
     var results = await detector.DetectAndDecode(texture);
-
     if (results.Error == QrcodeResults.ErrorCode.OK)
     {
         foreach (var result in results.Results)
-        {
-            Debug.Log($"Text: {result.Text}");
-        }
+            Debug.Log($"Decoded QR text length: {result.Text.Length}");
     }
 }
-QrcodeLog.OnLogMessage -= logHandler;
-// QrcodeLog.OnLogMessageMainThread is the main-thread alternative. With no handlers on
-// either event, the Unity facade unregisters its sink and receives no native dispatch.
+finally
+{
+    QrcodeLog.OnLogEventMainThread -= listener;
+}
 ```
+
+Use `OnLogEvent` for synchronous delivery without Unity API calls. Use
+`OnLogEventMainThread` for Unity's main thread and keep the subscription alive
+until the posted events have run.
 
 ### NCNN Dependency Configuration
 
