@@ -4,6 +4,8 @@ import android.graphics.Bitmap
 import android.os.Build
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.nio.ByteBuffer
 import java.util.concurrent.Executor
@@ -19,6 +21,10 @@ import kotlin.math.max
  * This class provides methods to detect and decode QR codes from image files or raw pixel data.
  * It wraps the native C++ implementation.
  *
+ * Async array calls borrow the input unless [InputOwnership.COPY] is requested. Keep borrowed
+ * arrays and bitmaps unchanged (do not recycle) until completion. File contents are read on
+ * the worker. Cancellation can skip queued work but cannot interrupt native inference.
+ *
  * Implements [AutoCloseable] to ensure the native detector is released.
  */
 class QrcodeDetector internal constructor(
@@ -29,27 +35,21 @@ class QrcodeDetector internal constructor(
     /**
      * Pixel format definition.
      */
-    enum class PixelFormat(internal val nativeValue: Int) {
-        /** Single channel Gray */
-        GRAY(0),
+    enum class PixelFormat(internal val nativeValue: Int, internal val bytesPerPixel: Int) {
+        GRAY(0, 1),
+        RGB(1, 3),
+        BGR(2, 3),
+        RGBA(3, 4),
+        BGRA(4, 4),
+        ARGB(5, 4),
+        ABGR(6, 4),
+    }
 
-        /** 3 channels RGB */
-        RGB(1),
-
-        /** 3 channels BGR */
-        BGR(2),
-
-        /** 4 channels RGBA */
-        RGBA(3),
-
-        /** 4 channels BGRA */
-        BGRA(4),
-
-        /** 4 channels ARGB */
-        ARGB(5),
-
-        /** 4 channels ABGR */
-        ABGR(6),
+    enum class InputOwnership {
+        /** Keep the array unchanged until the callback or coroutine completes. */
+        BORROW,
+        /** Snapshot on the calling thread before dispatch, dropping row padding. */
+        COPY
     }
 
     /**
@@ -95,9 +95,8 @@ class QrcodeDetector internal constructor(
     constructor() : this(DefaultNativeBridge)
 
     /**
-     * Releases the native detector resources.
-     *
-     * Should be called when the detector is no longer needed to prevent memory leaks.
+     * Releases the handle once without waiting for work. Queued decodes see an invalid
+     * handle; a decode that acquired the native detector can still complete.
      */
     override fun close() {
         val handle = nativeDetector.getAndSet(0L)
@@ -193,11 +192,47 @@ class QrcodeDetector internal constructor(
      * @param image    The image file data (e.g., JPEG or PNG bytes).
      * @param callback The callback to receive the results.
      */
-    fun detectQRCode(image: ByteArray?, callback: QrcodeCallback?) {
+    fun detectQRCode(image: ByteArray?, callback: QrcodeCallback?) =
+        detectQRCode(image, InputOwnership.BORROW, callback)
+
+    /** With [InputOwnership.COPY], the caller may reuse [image] as soon as this returns. */
+    fun detectQRCode(image: ByteArray?, ownership: InputOwnership, callback: QrcodeCallback?) {
+        val input = if (ownership == InputOwnership.BORROW) image else snapshot(image) {
+            return deliverError(callback, it)
+        }
         executor.execute {
-            val results = detectQRCodeSync(image)
+            val results = detectQRCodeSync(input)
             callback?.onResult(results)
         }
+    }
+
+    private fun deliverError(callback: QrcodeCallback?, result: QrcodeResults) {
+        executor.execute { callback?.onResult(result) }
+    }
+
+    // Encoded data is a single packed row. Validate before allocation, including on 32-bit ABIs.
+    private inline fun snapshot(
+        bytes: ByteArray?, rowBytes: Long = bytes?.size?.toLong() ?: 0L,
+        height: Int = 1, stride: Int = 0, fail: (QrcodeResults) -> Nothing
+    ): ByteArray {
+        if (bytes == null || rowBytes <= 0 || rowBytes > bytes.size || height <= 0 ||
+            stride < 0 || (stride != 0 && stride < rowBytes)
+        ) {
+            fail(QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT))
+        }
+        val row = rowBytes.toInt()
+        val step = if (stride == 0) row else stride
+        if (step.toLong() * (height - 1) + rowBytes > bytes.size) {
+            fail(QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT))
+        }
+        if (nativeDetector.get() == 0L) {
+            bridge.log(LogLevel.WARN, "detectQRCode: detector already closed")
+            fail(QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE))
+        }
+        if (row == step) return bytes.copyOf(row * height)
+        val packed = ByteArray(row * height)
+        for (y in 0 until height) System.arraycopy(bytes, y * step, packed, y * row, row)
+        return packed
     }
 
     /**
@@ -209,8 +244,14 @@ class QrcodeDetector internal constructor(
      * @param image The image file data (e.g., JPEG or PNG bytes).
      * @return The detection results.
      */
-    suspend fun detectQRCode(image: ByteArray?): QrcodeResults = withContext(dispatcher) {
-        detectQRCodeSync(image)
+    suspend fun detectQRCode(image: ByteArray?): QrcodeResults =
+        detectQRCode(image, InputOwnership.BORROW)
+
+    /** [InputOwnership.COPY] snapshots [image] before the first dispatcher switch. */
+    suspend fun detectQRCode(image: ByteArray?, ownership: InputOwnership): QrcodeResults {
+        currentCoroutineContext().ensureActive()
+        val input = if (ownership == InputOwnership.BORROW) image else snapshot(image) { return it }
+        return withContext(dispatcher) { detectQRCodeSync(input) }
     }
 
     /**
@@ -397,9 +438,19 @@ class QrcodeDetector internal constructor(
     fun detectQRCode(
         pixels: ByteArray?, format: PixelFormat, width: Int, height: Int, stride: Int,
         callback: QrcodeCallback?
+    ) = detectQRCode(pixels, format, width, height, stride, InputOwnership.BORROW, callback)
+
+    /** [InputOwnership.COPY] packs the active pixels of each row before queueing. */
+    fun detectQRCode(
+        pixels: ByteArray?, format: PixelFormat, width: Int, height: Int, stride: Int,
+        ownership: InputOwnership, callback: QrcodeCallback?
     ) {
+        val copy = ownership == InputOwnership.COPY
+        val input = if (!copy) pixels else snapshot(pixels, width.toLong() * format.bytesPerPixel, height, stride) {
+            return deliverError(callback, it)
+        }
         executor.execute {
-            val results = detectQRCodeSync(pixels, format, width, height, stride)
+            val results = detectQRCodeSync(input, format, width, height, if (copy) 0 else stride)
             callback?.onResult(results)
         }
     }
@@ -423,8 +474,21 @@ class QrcodeDetector internal constructor(
     /** Decodes on a worker. [stride] is the byte distance between row starts, or 0 for packed rows. */
     suspend fun detectQRCode(
         pixels: ByteArray?, format: PixelFormat, width: Int, height: Int, stride: Int
-    ): QrcodeResults = withContext(dispatcher) {
-        detectQRCodeSync(pixels, format, width, height, stride)
+    ): QrcodeResults = detectQRCode(pixels, format, width, height, stride, InputOwnership.BORROW)
+
+    /** [InputOwnership.COPY] packs [pixels] before the first dispatcher switch. */
+    suspend fun detectQRCode(
+        pixels: ByteArray?, format: PixelFormat, width: Int, height: Int, stride: Int,
+        ownership: InputOwnership
+    ): QrcodeResults {
+        currentCoroutineContext().ensureActive()
+        val copy = ownership == InputOwnership.COPY
+        val input = if (!copy) pixels else snapshot(pixels, width.toLong() * format.bytesPerPixel, height, stride) {
+            return it
+        }
+        return withContext(dispatcher) {
+            detectQRCodeSync(input, format, width, height, if (copy) 0 else stride)
+        }
     }
 
     companion object {

@@ -4,6 +4,7 @@ import android.graphics.Bitmap;
 import android.os.Build;
 
 import java.nio.ByteBuffer;
+import java.util.Arrays;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -16,7 +17,9 @@ import java.util.concurrent.atomic.AtomicLong;
  * This class provides methods to detect and decode QR codes from image files or raw pixel data.
  * It wraps the native C++ implementation.
  * <p>
- * Implements {@link AutoCloseable} to ensure the native detector is released.
+ * Implements {@link AutoCloseable} to ensure the native detector is released. {@link #close()} is
+ * idempotent and non-blocking: it atomically clears the handle and releases the native detector at
+ * most once without waiting for queued or in-flight work.
  */
 public class QrcodeDetector implements AutoCloseable {
     /**
@@ -26,41 +29,64 @@ public class QrcodeDetector implements AutoCloseable {
         /**
          * Single channel Gray
          */
-        GRAY(0),
+        GRAY(0, 1),
         /**
          * 3 channels RGB
          */
-        RGB(1),
+        RGB(1, 3),
         /**
          * 3 channels BGR
          */
-        BGR(2),
+        BGR(2, 3),
         /**
          * 4 channels RGBA
          */
-        RGBA(3),
+        RGBA(3, 4),
         /**
          * 4 channels BGRA
          */
-        BGRA(4),
+        BGRA(4, 4),
         /**
          * 4 channels ARGB
          */
-        ARGB(5),
+        ARGB(5, 4),
         /**
          * 4 channels ABGR
          */
-        ABGR(6);
+        ABGR(6, 4);
 
         private final int nativeValue;
+        private final int bytesPerPixel;
 
-        PixelFormat(int nativeValue) {
+        PixelFormat(int nativeValue, int bytesPerPixel) {
             this.nativeValue = nativeValue;
+            this.bytesPerPixel = bytesPerPixel;
         }
 
         int nativeValue() {
             return nativeValue;
         }
+
+        int bytesPerPixel() {
+            return bytesPerPixel;
+        }
+    }
+
+    /**
+     * Buffer ownership policy for asynchronous byte-array detection methods.
+     */
+    public enum InputOwnership {
+        /**
+         * Borrow the caller-provided buffer without copying. The caller must keep the array
+         * unmodified until the asynchronous callback completes.
+         */
+        BORROW,
+        /**
+         * Snapshot the input buffer synchronously on the calling thread before scheduling
+         * background decoding. Raw pixel buffers with stride padding are compacted to tightly
+         * packed rows. Callers may reuse or mutate the original array immediately after submission.
+         */
+        COPY
     }
 
     /**
@@ -77,6 +103,10 @@ public class QrcodeDetector implements AutoCloseable {
 
     private interface NativeDecodeCall {
         long execute(long handle);
+    }
+
+    private interface AsyncDecodeTask {
+        QrcodeResults run();
     }
 
     private static final AtomicInteger workerId = new AtomicInteger(1);
@@ -129,7 +159,10 @@ public class QrcodeDetector implements AutoCloseable {
     /**
      * Releases the native detector resources.
      * <p>
-     * Should be called when the detector is no longer needed to prevent memory leaks.
+     * Idempotent and non-blocking: atomically clears the handle and releases the underlying native
+     * detector at most once without blocking on queued or in-flight work. Subsequent or queued
+     * decode operations that observe a closed handle return
+     * {@link QrcodeResults.QrcodeErrorCode#ERROR_INVALID_HANDLE}.
      */
     @Override
     public void close() {
@@ -137,6 +170,88 @@ public class QrcodeDetector implements AutoCloseable {
         if (handle != 0L) {
             bridge.releaseDetector(handle);
         }
+    }
+
+    private void executeAsync(QrcodeCallback callback, AsyncDecodeTask task) {
+        executor.execute(() -> {
+            QrcodeResults results = task.run();
+            if (callback != null) {
+                callback.onResult(results);
+            }
+        });
+    }
+
+    private void dispatchError(QrcodeCallback callback, QrcodeResults.QrcodeErrorCode errorCode) {
+        QrcodeResults errorResult = QrcodeResults.fromError(errorCode);
+        executeAsync(callback, () -> errorResult);
+    }
+
+    private static int computePackedPixelBytes(
+            byte[] pixels,
+            PixelFormat format,
+            int width,
+            int height,
+            int stride
+    ) {
+        if (pixels == null || pixels.length == 0 || format == null || width <= 0 || height <= 0 || stride < 0) {
+            return -1;
+        }
+        long minRowBytes = (long) width * format.bytesPerPixel();
+        if (minRowBytes > pixels.length) {
+            return -1;
+        }
+        if (stride > 0 && (long) stride < minRowBytes) {
+            return -1;
+        }
+        long effectiveStride = stride == 0 ? minRowBytes : (long) stride;
+        long requiredBytes = effectiveStride * (long) (height - 1) + minRowBytes;
+        if (pixels.length < requiredBytes) {
+            return -1;
+        }
+        return (int) (minRowBytes * (long) height);
+    }
+
+    private byte[] copyEncodedImageOrDispatchError(byte[] image, QrcodeCallback callback) {
+        if (image == null || image.length == 0) {
+            dispatchError(callback, QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT);
+            return null;
+        }
+        if (nativeDetector.get() == 0L) {
+            bridge.log(LogLevel.WARN, "detectQRCode(byte[], COPY): detector handle is invalid or already closed");
+            dispatchError(callback, QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE);
+            return null;
+        }
+        return Arrays.copyOf(image, image.length);
+    }
+
+    private byte[] copyCompactedPixelsOrDispatchError(
+            byte[] pixels,
+            PixelFormat format,
+            int width,
+            int height,
+            int stride,
+            QrcodeCallback callback
+    ) {
+        int packedBytes = computePackedPixelBytes(pixels, format, width, height, stride);
+        if (packedBytes < 0) {
+            dispatchError(callback, QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT);
+            return null;
+        }
+        if (nativeDetector.get() == 0L) {
+            bridge.log(LogLevel.WARN, "detectQRCode(pixels, COPY): detector handle is invalid or already closed");
+            dispatchError(callback, QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE);
+            return null;
+        }
+        byte[] compacted = new byte[packedBytes];
+        int rowBytes = packedBytes / height;
+        if (stride == 0 || stride == rowBytes) {
+            System.arraycopy(pixels, 0, compacted, 0, packedBytes);
+        } else {
+            for (int row = 0; row < height; row++) {
+                System.arraycopy(pixels, row * stride, compacted, row * rowBytes, rowBytes);
+            }
+        }
+        return compacted;
     }
 
     private QrcodeResults runNativeDecode(String operation, NativeDecodeCall decodeCall) {
@@ -181,12 +296,7 @@ public class QrcodeDetector implements AutoCloseable {
      * @param callback The callback to receive the results.
      */
     public void detectQRCode(String path, QrcodeCallback callback) {
-        executor.execute(() -> {
-            QrcodeResults results = detectQRCodeSync(path);
-            if (callback != null) {
-                callback.onResult(results);
-            }
-        });
+        executeAsync(callback, () -> detectQRCodeSync(path));
     }
 
     /**
@@ -203,18 +313,43 @@ public class QrcodeDetector implements AutoCloseable {
     }
 
     /**
-     * Detects and decodes a QR code from image file data (byte array) asynchronously.
+     * Detects and decodes a QR code from image file data (byte array) asynchronously using
+     * {@link InputOwnership#BORROW}.
+     * <p>
+     * The caller must keep {@code image} unmodified until {@code callback} is invoked.
      *
      * @param image    The image file data (e.g., JPEG or PNG bytes).
      * @param callback The callback to receive the results.
      */
     public void detectQRCode(byte[] image, QrcodeCallback callback) {
-        executor.execute(() -> {
-            QrcodeResults results = detectQRCodeSync(image);
-            if (callback != null) {
-                callback.onResult(results);
-            }
-        });
+        detectQRCode(image, InputOwnership.BORROW, callback);
+    }
+
+    /**
+     * Detects and decodes a QR code from image file data (byte array) asynchronously with the
+     * specified buffer ownership policy.
+     * <p>
+     * When {@code ownership} is {@link InputOwnership#COPY}, the input bytes are validated and
+     * copied synchronously on the calling thread before background execution is scheduled, failing
+     * closed before allocation if the detector has already been closed.
+     *
+     * @param image     The image file data (e.g., JPEG or PNG bytes).
+     * @param ownership Buffer ownership policy ({@link InputOwnership#BORROW} or {@link InputOwnership#COPY}).
+     * @param callback  The callback to receive the results.
+     */
+    public void detectQRCode(byte[] image, InputOwnership ownership, QrcodeCallback callback) {
+        if (ownership == null) {
+            dispatchError(callback, QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT);
+            return;
+        }
+        if (ownership == InputOwnership.BORROW) {
+            executeAsync(callback, () -> detectQRCodeSync(image));
+            return;
+        }
+        byte[] snapshot = copyEncodedImageOrDispatchError(image, callback);
+        if (snapshot != null) {
+            executeAsync(callback, () -> detectQRCodeSync(snapshot));
+        }
     }
 
     /**
@@ -291,17 +426,15 @@ public class QrcodeDetector implements AutoCloseable {
 
     /**
      * Detects and decodes a QR code from an Android Bitmap asynchronously.
+     * <p>
+     * This overload borrows {@code image} until the background worker finishes reading its pixels;
+     * callers must not mutate or recycle {@code image} until {@code callback} is invoked.
      *
      * @param image    The Android Bitmap image.
      * @param callback The callback to receive the results.
      */
     public void detectQRCode(Bitmap image, QrcodeCallback callback) {
-        executor.execute(() -> {
-            QrcodeResults results = detectQRCodeSync(image);
-            if (callback != null) {
-                callback.onResult(results);
-            }
-        });
+        executeAsync(callback, () -> detectQRCodeSync(image));
     }
 
     /**
@@ -319,7 +452,13 @@ public class QrcodeDetector implements AutoCloseable {
 
     /**
      * Decodes raw pixels with an optional gap between rows.
+     *
+     * @param pixels The raw pixel data.
+     * @param format The pixel format.
+     * @param width  The image width.
+     * @param height The image height.
      * @param stride Distance in bytes between row starts, or 0 for tightly packed rows.
+     * @return The detection results.
      */
     public QrcodeResults detectQRCodeSync(byte[] pixels, PixelFormat format, int width, int height, int stride) {
         if (pixels == null || format == null) {
@@ -330,7 +469,10 @@ public class QrcodeDetector implements AutoCloseable {
     }
 
     /**
-     * Detects and decodes a QR code from raw pixel data asynchronously.
+     * Detects and decodes a QR code from raw pixel data asynchronously using
+     * {@link InputOwnership#BORROW}.
+     * <p>
+     * Keep {@code pixels} unchanged until {@code callback} is invoked.
      *
      * @param pixels   The raw pixel data.
      * @param format   The pixel format.
@@ -339,20 +481,57 @@ public class QrcodeDetector implements AutoCloseable {
      * @param callback The callback to receive the results.
      */
     public void detectQRCode(byte[] pixels, PixelFormat format, int width, int height, QrcodeCallback callback) {
-        detectQRCode(pixels, format, width, height, 0, callback);
+        detectQRCode(pixels, format, width, height, 0, InputOwnership.BORROW, callback);
     }
 
     /**
-     * Decodes raw pixels asynchronously. Keep the buffer unchanged until the callback.
-     * @param stride Distance in bytes between row starts, or 0 for tightly packed rows.
+     * Decodes raw pixels asynchronously using {@link InputOwnership#BORROW}.
+     * <p>
+     * Keep {@code pixels} unchanged until {@code callback} is invoked.
+     *
+     * @param pixels   The raw pixel data.
+     * @param format   The pixel format.
+     * @param width    The image width.
+     * @param height   The image height.
+     * @param stride   Distance in bytes between row starts, or 0 for tightly packed rows.
+     * @param callback The callback to receive the results.
      */
     public void detectQRCode(byte[] pixels, PixelFormat format, int width, int height, int stride,
                              QrcodeCallback callback) {
-        executor.execute(() -> {
-            QrcodeResults results = detectQRCodeSync(pixels, format, width, height, stride);
-            if (callback != null) {
-                callback.onResult(results);
-            }
-        });
+        detectQRCode(pixels, format, width, height, stride, InputOwnership.BORROW, callback);
+    }
+
+    /**
+     * Decodes raw pixels asynchronously with the specified buffer ownership policy.
+     * <p>
+     * When {@code ownership} is {@link InputOwnership#COPY}, pixel arguments are validated and
+     * compacted to tightly packed rows synchronously on the calling thread before background
+     * execution is scheduled, failing closed before allocation if the detector has already been
+     * closed. The background decode then receives the compacted buffer with {@code stride == 0}.
+     * When {@code ownership} is {@link InputOwnership#BORROW}, callers must keep {@code pixels}
+     * unchanged until {@code callback} is invoked.
+     *
+     * @param pixels    The raw pixel data.
+     * @param format    The pixel format.
+     * @param width     The image width.
+     * @param height    The image height.
+     * @param stride    Distance in bytes between row starts, or 0 for tightly packed rows.
+     * @param ownership Buffer ownership policy ({@link InputOwnership#BORROW} or {@link InputOwnership#COPY}).
+     * @param callback  The callback to receive the results.
+     */
+    public void detectQRCode(byte[] pixels, PixelFormat format, int width, int height, int stride,
+                             InputOwnership ownership, QrcodeCallback callback) {
+        if (ownership == null) {
+            dispatchError(callback, QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT);
+            return;
+        }
+        if (ownership == InputOwnership.BORROW) {
+            executeAsync(callback, () -> detectQRCodeSync(pixels, format, width, height, stride));
+            return;
+        }
+        byte[] snapshot = copyCompactedPixelsOrDispatchError(pixels, format, width, height, stride, callback);
+        if (snapshot != null) {
+            executeAsync(callback, () -> detectQRCodeSync(snapshot, format, width, height, 0));
+        }
     }
 }

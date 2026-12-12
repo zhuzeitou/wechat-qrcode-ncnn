@@ -3,20 +3,25 @@ package xyz.zhuzeitou.qrcode
 import android.graphics.Bitmap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import xyz.zhuzeitou.qrcode.QrcodeDetector.InputOwnership
 import xyz.zhuzeitou.qrcode.QrcodeDetector.PixelFormat
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -422,5 +427,427 @@ class QrcodeDetectorTest {
 
         assertTrue(latch.await(2, TimeUnit.SECONDS))
         assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INTERNAL, captured.get().errorCode)
+    }
+
+    private fun withBlockedExecutor(
+        block: (ExecutorService, ExecutorCoroutineDispatcher, CountDownLatch) -> Unit
+    ) {
+        val executor = Executors.newSingleThreadExecutor()
+        val dispatcher = executor.asCoroutineDispatcher()
+        val blockerStarted = CountDownLatch(1)
+        val releaseBlocker = CountDownLatch(1)
+        try {
+            executor.execute {
+                blockerStarted.countDown()
+                releaseBlocker.await(5, TimeUnit.SECONDS)
+            }
+            assertTrue(blockerStarted.await(5, TimeUnit.SECONDS))
+            block(executor, dispatcher, releaseBlocker)
+        } finally {
+            releaseBlocker.countDown()
+            dispatcher.close()
+            executor.shutdownNow()
+        }
+    }
+
+    private fun awaitCallback(submit: (QrcodeDetector.QrcodeCallback) -> Unit): QrcodeResults {
+        val latch = CountDownLatch(1)
+        val ref = AtomicReference<QrcodeResults>()
+        submit(QrcodeDetector.QrcodeCallback { res ->
+            ref.set(res)
+            latch.countDown()
+        })
+        assertTrue(latch.await(5, TimeUnit.SECONDS))
+        return ref.get()
+    }
+
+    // RGB 3x3 (row=9, stride=12), last row omits trailing 3-byte padding -> 12*2 + 9 = 33 bytes.
+    private fun makePaddedRgb3x3(): ByteArray = ByteArray(33) { -1 }.apply {
+        for (row in 0 until 3) {
+            for (col in 0 until 9) {
+                this[row * 12 + col] = (row * 9 + col + 1).toByte()
+            }
+        }
+    }
+
+    // RGBA 2x2 (row=8, packed=16) with 8 trailing unused bytes -> 24 bytes.
+    private fun makePackedTrailingRgba2x2(): ByteArray = ByteArray(24) { 99 }.apply {
+        for (i in 0 until 16) this[i] = (i + 1).toByte()
+    }
+
+    @Test
+    fun encodedBytesCopySnapshotsBeforeMutationWhileBorrowSeesMutation() {
+        withBlockedExecutor { executor, dispatcher, releaseBlocker ->
+            val bridge = FakeNativeBridge()
+            val seen = CopyOnWriteArrayList<ByteArray>()
+            bridge.onDetectData = { _, data ->
+                seen.add(data.copyOf())
+                bridge.nextResultHandle.incrementAndGet()
+            }
+            val detector = QrcodeDetector(bridge, executor, dispatcher)
+            val borrowDefault = byteArrayOf(1, 2, 3, 4)
+            val borrowExplicit = byteArrayOf(5, 6, 7, 8)
+            val copyBytes = byteArrayOf(9, 10, 11, 12)
+            val done = CountDownLatch(3)
+            val results = CopyOnWriteArrayList<QrcodeResults>()
+            val cb = QrcodeDetector.QrcodeCallback { res ->
+                results.add(res)
+                done.countDown()
+            }
+
+            detector.detectQRCode(borrowDefault, cb)
+            detector.detectQRCode(borrowExplicit, InputOwnership.BORROW, cb)
+            detector.detectQRCode(copyBytes, InputOwnership.COPY, cb)
+            borrowDefault.fill(99)
+            borrowExplicit.fill(99)
+            copyBytes.fill(99)
+
+            releaseBlocker.countDown()
+            assertTrue(done.await(5, TimeUnit.SECONDS))
+            assertEquals(3, results.size)
+            results.forEach { assertEquals(QrcodeResults.QrcodeErrorCode.OK, it.errorCode) }
+            assertEquals(3, seen.size)
+            assertArrayEquals(byteArrayOf(99, 99, 99, 99), seen[0])
+            assertArrayEquals(byteArrayOf(99, 99, 99, 99), seen[1])
+            assertArrayEquals(byteArrayOf(9, 10, 11, 12), seen[2])
+        }
+
+        withBlockedExecutor { executor, dispatcher, releaseBlocker ->
+            val bridge = FakeNativeBridge()
+            val seen = CopyOnWriteArrayList<ByteArray>()
+            bridge.onDetectData = { _, data ->
+                seen.add(data.copyOf())
+                bridge.nextResultHandle.incrementAndGet()
+            }
+            val detector = QrcodeDetector(bridge, executor, dispatcher)
+            val borrowDefault = byteArrayOf(1, 2, 3, 4)
+            val borrowExplicit = byteArrayOf(5, 6, 7, 8)
+            val copyBytes = byteArrayOf(9, 10, 11, 12)
+
+            runBlocking {
+                withTimeout(5000) {
+                    val d1 = async(start = CoroutineStart.UNDISPATCHED) {
+                        detector.detectQRCode(borrowDefault)
+                    }
+                    val d2 = async(start = CoroutineStart.UNDISPATCHED) {
+                        detector.detectQRCode(borrowExplicit, InputOwnership.BORROW)
+                    }
+                    val d3 = async(start = CoroutineStart.UNDISPATCHED) {
+                        detector.detectQRCode(copyBytes, InputOwnership.COPY)
+                    }
+                    borrowDefault.fill(0x7F)
+                    borrowExplicit.fill(0x7F)
+                    copyBytes.fill(0x7F)
+                    releaseBlocker.countDown()
+
+                    assertEquals(QrcodeResults.QrcodeErrorCode.OK, d1.await().errorCode)
+                    assertEquals(QrcodeResults.QrcodeErrorCode.OK, d2.await().errorCode)
+                    assertEquals(QrcodeResults.QrcodeErrorCode.OK, d3.await().errorCode)
+                }
+            }
+            assertEquals(3, seen.size)
+            assertArrayEquals(byteArrayOf(0x7F, 0x7F, 0x7F, 0x7F), seen[0])
+            assertArrayEquals(byteArrayOf(0x7F, 0x7F, 0x7F, 0x7F), seen[1])
+            assertArrayEquals(byteArrayOf(9, 10, 11, 12), seen[2])
+        }
+    }
+
+    @Test
+    fun rawPixelsCopyPacksPaddedRowsDropsTrailingBytesAndIsolatesMutation() {
+        val expectedPaddedCopy = ByteArray(27) { (it + 1).toByte() }
+        val expectedTrailingCopy = ByteArray(16) { (it + 1).toByte() }
+
+        fun verifySeen(seen: List<Pair<Int, ByteArray>>) {
+            assertEquals(5, seen.size)
+            assertEquals(12, seen[0].first)
+            assertArrayEquals(ByteArray(33), seen[0].second)
+            assertEquals(12, seen[1].first)
+            assertArrayEquals(ByteArray(33), seen[1].second)
+            assertEquals(0, seen[2].first)
+            assertArrayEquals(expectedPaddedCopy, seen[2].second)
+            assertEquals(0, seen[3].first)
+            assertArrayEquals(expectedTrailingCopy, seen[3].second)
+            assertEquals(0, seen[4].first)
+            assertArrayEquals(expectedTrailingCopy, seen[4].second)
+        }
+
+        withBlockedExecutor { executor, dispatcher, releaseBlocker ->
+            val bridge = FakeNativeBridge()
+            val seen = CopyOnWriteArrayList<Pair<Int, ByteArray>>()
+            bridge.onDetectPixelsByte = { _, pixels, _, _, _, stride ->
+                seen.add(stride to pixels.copyOf())
+                bridge.nextResultHandle.incrementAndGet()
+            }
+            val detector = QrcodeDetector(bridge, executor, dispatcher)
+            val borrowDefault = makePaddedRgb3x3()
+            val borrowExplicit = makePaddedRgb3x3()
+            val paddedCopy = makePaddedRgb3x3()
+            val packedZeroCopy = makePackedTrailingRgba2x2()
+            val packedExactCopy = makePackedTrailingRgba2x2()
+            val done = CountDownLatch(5)
+            val results = CopyOnWriteArrayList<QrcodeResults>()
+            val cb = QrcodeDetector.QrcodeCallback { res ->
+                results.add(res)
+                done.countDown()
+            }
+
+            detector.detectQRCode(borrowDefault, PixelFormat.RGB, 3, 3, 12, cb)
+            detector.detectQRCode(borrowExplicit, PixelFormat.RGB, 3, 3, 12, InputOwnership.BORROW, cb)
+            detector.detectQRCode(paddedCopy, PixelFormat.RGB, 3, 3, 12, InputOwnership.COPY, cb)
+            detector.detectQRCode(packedZeroCopy, PixelFormat.RGBA, 2, 2, 0, InputOwnership.COPY, cb)
+            detector.detectQRCode(packedExactCopy, PixelFormat.RGBA, 2, 2, 8, InputOwnership.COPY, cb)
+            borrowDefault.fill(0)
+            borrowExplicit.fill(0)
+            paddedCopy.fill(0)
+            packedZeroCopy.fill(0)
+            packedExactCopy.fill(0)
+
+            releaseBlocker.countDown()
+            assertTrue(done.await(5, TimeUnit.SECONDS))
+            assertEquals(5, results.size)
+            results.forEach { assertEquals(QrcodeResults.QrcodeErrorCode.OK, it.errorCode) }
+            verifySeen(seen)
+        }
+
+        withBlockedExecutor { executor, dispatcher, releaseBlocker ->
+            val bridge = FakeNativeBridge()
+            val seen = CopyOnWriteArrayList<Pair<Int, ByteArray>>()
+            bridge.onDetectPixelsByte = { _, pixels, _, _, _, stride ->
+                seen.add(stride to pixels.copyOf())
+                bridge.nextResultHandle.incrementAndGet()
+            }
+            val detector = QrcodeDetector(bridge, executor, dispatcher)
+            val borrowDefault = makePaddedRgb3x3()
+            val borrowExplicit = makePaddedRgb3x3()
+            val paddedCopy = makePaddedRgb3x3()
+            val packedZeroCopy = makePackedTrailingRgba2x2()
+            val packedExactCopy = makePackedTrailingRgba2x2()
+
+            runBlocking {
+                withTimeout(5000) {
+                    val d1 = async(start = CoroutineStart.UNDISPATCHED) {
+                        detector.detectQRCode(borrowDefault, PixelFormat.RGB, 3, 3, 12)
+                    }
+                    val d2 = async(start = CoroutineStart.UNDISPATCHED) {
+                        detector.detectQRCode(borrowExplicit, PixelFormat.RGB, 3, 3, 12, InputOwnership.BORROW)
+                    }
+                    val d3 = async(start = CoroutineStart.UNDISPATCHED) {
+                        detector.detectQRCode(paddedCopy, PixelFormat.RGB, 3, 3, 12, InputOwnership.COPY)
+                    }
+                    val d4 = async(start = CoroutineStart.UNDISPATCHED) {
+                        detector.detectQRCode(packedZeroCopy, PixelFormat.RGBA, 2, 2, 0, InputOwnership.COPY)
+                    }
+                    val d5 = async(start = CoroutineStart.UNDISPATCHED) {
+                        detector.detectQRCode(packedExactCopy, PixelFormat.RGBA, 2, 2, 8, InputOwnership.COPY)
+                    }
+                    borrowDefault.fill(0)
+                    borrowExplicit.fill(0)
+                    paddedCopy.fill(0)
+                    packedZeroCopy.fill(0)
+                    packedExactCopy.fill(0)
+                    releaseBlocker.countDown()
+
+                    listOf(d1, d2, d3, d4, d5).forEach {
+                        assertEquals(QrcodeResults.QrcodeErrorCode.OK, it.await().errorCode)
+                    }
+                }
+            }
+            verifySeen(seen)
+        }
+    }
+
+    @Test
+    fun copyInvalidArgumentsReturnInvalidArgumentWithoutCallingNative() {
+        val bridge = FakeNativeBridge()
+        val dispatches = AtomicInteger(0)
+        val executor = Executor { task ->
+            dispatches.incrementAndGet()
+            task.run()
+        }
+        val dispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+        try {
+            val detector = QrcodeDetector(bridge, executor, dispatcher)
+            val encodedInvalid = listOf<ByteArray?>(null, ByteArray(0))
+            val rawInvalid = listOf(
+                arrayOf<Any?>(null, PixelFormat.GRAY, 1, 1, 0),
+                arrayOf<Any?>(ByteArray(0), PixelFormat.GRAY, 1, 1, 0),
+                arrayOf<Any?>(ByteArray(16), PixelFormat.RGBA, 0, 1, 0),
+                arrayOf<Any?>(ByteArray(16), PixelFormat.RGBA, -1, 1, 0),
+                arrayOf<Any?>(ByteArray(16), PixelFormat.RGBA, 1, 0, 0),
+                arrayOf<Any?>(ByteArray(16), PixelFormat.RGBA, 1, -1, 0),
+                arrayOf<Any?>(ByteArray(16), PixelFormat.RGBA, 2, 2, -1),
+                arrayOf<Any?>(ByteArray(16), PixelFormat.RGBA, 2, 1, 7),
+                arrayOf<Any?>(ByteArray(32), PixelFormat.RGB, 3, 3, 12),
+                arrayOf<Any?>(ByteArray(16), PixelFormat.RGBA, 30_000, 30_000, 0),
+                arrayOf<Any?>(ByteArray(16), PixelFormat.RGBA, Int.MAX_VALUE, 1, 0),
+                arrayOf<Any?>(ByteArray(16), PixelFormat.RGBA, 1, Int.MAX_VALUE, 0),
+                arrayOf<Any?>(ByteArray(16), PixelFormat.RGBA, Int.MAX_VALUE, Int.MAX_VALUE, 0),
+                arrayOf<Any?>(ByteArray(16), PixelFormat.RGBA, 1, 2, Int.MAX_VALUE)
+            )
+
+            runBlocking {
+                withTimeout(5000) {
+                    for (bytes in encodedInvalid) {
+                        assertEquals(
+                            QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                            awaitCallback { cb ->
+                                detector.detectQRCode(bytes, InputOwnership.COPY, cb)
+                            }.errorCode
+                        )
+                        assertEquals(
+                            QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                            detector.detectQRCode(bytes, InputOwnership.COPY).errorCode
+                        )
+                    }
+                    for (case in rawInvalid) {
+                        val pixels = case[0] as ByteArray?
+                        val format = case[1] as PixelFormat
+                        val width = case[2] as Int
+                        val height = case[3] as Int
+                        val stride = case[4] as Int
+                        assertEquals(
+                            QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                            awaitCallback { cb ->
+                                detector.detectQRCode(pixels, format, width, height, stride, InputOwnership.COPY, cb)
+                            }.errorCode
+                        )
+                        assertEquals(
+                            QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                            detector.detectQRCode(pixels, format, width, height, stride, InputOwnership.COPY).errorCode
+                        )
+                    }
+                }
+            }
+
+            assertEquals(encodedInvalid.size + rawInvalid.size, dispatches.get())
+            assertEquals(0, bridge.decodeCallCount.get())
+        } finally {
+            dispatcher.close()
+        }
+    }
+
+    @Test
+    fun copyAfterCloseAndQueuedCopyBeforeCloseReturnInvalidHandleWithoutCallingNative() {
+        val closedBridge = FakeNativeBridge()
+        val closedDispatches = AtomicInteger(0)
+        val closedExecutor = Executor { task ->
+            closedDispatches.incrementAndGet()
+            task.run()
+        }
+        val closedDispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+        try {
+            val detector = QrcodeDetector(closedBridge, closedExecutor, closedDispatcher)
+            detector.close()
+
+            runBlocking {
+                withTimeout(5000) {
+                    assertEquals(
+                        QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE,
+                        awaitCallback { cb ->
+                            detector.detectQRCode(byteArrayOf(1, 2, 3), InputOwnership.COPY, cb)
+                        }.errorCode
+                    )
+                    assertEquals(
+                        QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE,
+                        detector.detectQRCode(byteArrayOf(1, 2, 3), InputOwnership.COPY).errorCode
+                    )
+                    assertEquals(
+                        QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE,
+                        awaitCallback { cb ->
+                            detector.detectQRCode(ByteArray(16), PixelFormat.RGBA, 2, 2, 0, InputOwnership.COPY, cb)
+                        }.errorCode
+                    )
+                    assertEquals(
+                        QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE,
+                        detector.detectQRCode(ByteArray(16), PixelFormat.RGBA, 2, 2, 0, InputOwnership.COPY).errorCode
+                    )
+                    assertEquals(
+                        QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                        detector.detectQRCode(
+                            ByteArray(16), PixelFormat.RGBA, Int.MAX_VALUE, Int.MAX_VALUE, 0, InputOwnership.COPY
+                        ).errorCode
+                    )
+                }
+            }
+            assertEquals(2, closedDispatches.get())
+            assertEquals(0, closedBridge.decodeCallCount.get())
+        } finally {
+            closedDispatcher.close()
+        }
+
+        withBlockedExecutor { executor, dispatcher, releaseBlocker ->
+            val bridge = FakeNativeBridge()
+            val detector = QrcodeDetector(bridge, executor, dispatcher)
+            val done = CountDownLatch(2)
+            val cbResults = CopyOnWriteArrayList<QrcodeResults>()
+            val cb = QrcodeDetector.QrcodeCallback { res ->
+                cbResults.add(res)
+                done.countDown()
+            }
+
+            runBlocking {
+                withTimeout(5000) {
+                    detector.detectQRCode(byteArrayOf(1, 2, 3), InputOwnership.COPY, cb)
+                    detector.detectQRCode(ByteArray(16), PixelFormat.RGBA, 2, 2, 0, InputOwnership.COPY, cb)
+                    val d1 = async(start = CoroutineStart.UNDISPATCHED) {
+                        detector.detectQRCode(byteArrayOf(1, 2, 3), InputOwnership.COPY)
+                    }
+                    val d2 = async(start = CoroutineStart.UNDISPATCHED) {
+                        detector.detectQRCode(ByteArray(16), PixelFormat.RGBA, 2, 2, 0, InputOwnership.COPY)
+                    }
+
+                    detector.close()
+                    releaseBlocker.countDown()
+
+                    assertTrue(done.await(5, TimeUnit.SECONDS))
+                    assertEquals(2, cbResults.size)
+                    cbResults.forEach { assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE, it.errorCode) }
+                    assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE, d1.await().errorCode)
+                    assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE, d2.await().errorCode)
+                }
+            }
+            assertEquals(0, bridge.decodeCallCount.get())
+        }
+    }
+
+    @Test
+    fun preCancelledSuspendCopyThrowsCancellationExceptionWithoutCallingNative() {
+        withBlockedExecutor { executor, dispatcher, _ ->
+            val bridge = FakeNativeBridge()
+            val detector = QrcodeDetector(bridge, executor, dispatcher)
+
+            runBlocking {
+                withTimeout(5000) {
+                    val openEncoded = async(start = CoroutineStart.UNDISPATCHED) {
+                        coroutineContext.cancel()
+                        detector.detectQRCode(byteArrayOf(1, 2, 3), InputOwnership.COPY)
+                    }
+                    val openRaw = async(start = CoroutineStart.UNDISPATCHED) {
+                        coroutineContext.cancel()
+                        detector.detectQRCode(ByteArray(16), PixelFormat.RGBA, 2, 2, 0, InputOwnership.COPY)
+                    }
+                    detector.close()
+                    val closedEncoded = async(start = CoroutineStart.UNDISPATCHED) {
+                        coroutineContext.cancel()
+                        detector.detectQRCode(byteArrayOf(1, 2, 3), InputOwnership.COPY)
+                    }
+                    val closedRaw = async(start = CoroutineStart.UNDISPATCHED) {
+                        coroutineContext.cancel()
+                        detector.detectQRCode(ByteArray(16), PixelFormat.RGBA, 2, 2, 0, InputOwnership.COPY)
+                    }
+
+                    for (deferred in listOf(openEncoded, openRaw, closedEncoded, closedRaw)) {
+                        try {
+                            deferred.await()
+                            fail("Expected CancellationException")
+                        } catch (_: CancellationException) {
+                            // Expected
+                        }
+                    }
+                }
+            }
+            assertEquals(0, bridge.decodeCallCount.get())
+            assertTrue(bridge.logs.isEmpty())
+        }
     }
 }

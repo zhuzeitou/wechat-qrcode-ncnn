@@ -1,10 +1,12 @@
 package xyz.zhuzeitou.qrcode;
 
 import android.graphics.Bitmap;
+import xyz.zhuzeitou.qrcode.QrcodeDetector.InputOwnership;
 import xyz.zhuzeitou.qrcode.QrcodeDetector.PixelFormat;
 
 import org.junit.Test;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -17,6 +19,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
@@ -45,10 +48,12 @@ public class QrcodeDetectorTest {
         int createError;
         int lastError = QrcodeResults.QrcodeErrorCode.OK.getValue();
         int resultSize = 0;
-        int pixelFormat;
-        int pixelWidth;
-        int pixelHeight;
-        int pixelStride;
+        volatile byte[] capturedData;
+        volatile byte[] capturedPixels;
+        volatile int pixelFormat;
+        volatile int pixelWidth;
+        volatile int pixelHeight;
+        volatile int pixelStride;
         String resultText = "";
         float[][] resultPoints = new float[0][];
         RuntimeException decodeRuntimeException;
@@ -88,6 +93,7 @@ public class QrcodeDetectorTest {
 
         @Override
         public long detectAndDecodeData(long nativeDetector, byte[] data) {
+            capturedData = data == null ? null : Arrays.copyOf(data, data.length);
             decodeCallCount.incrementAndGet();
             if (decodeRuntimeException != null) throw decodeRuntimeException;
             return nextResultHandle.incrementAndGet();
@@ -95,6 +101,7 @@ public class QrcodeDetectorTest {
 
         @Override
         public long detectAndDecodePixels(long nativeDetector, byte[] pixels, int format, int width, int height, int stride) {
+            capturedPixels = pixels == null ? null : Arrays.copyOf(pixels, pixels.length);
             pixelFormat = format;
             pixelWidth = width;
             pixelHeight = height;
@@ -399,5 +406,308 @@ public class QrcodeDetectorTest {
 
         assertTrue(latch.await(2, TimeUnit.SECONDS));
         assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INTERNAL, captured.get().errorCode);
+    }
+
+    private static final class BlockedExecutor implements AutoCloseable {
+        final ExecutorService executor = Executors.newSingleThreadExecutor(r -> {
+            Thread thread = new Thread(r, "test-blocked-executor");
+            thread.setDaemon(true);
+            return thread;
+        });
+        private final CountDownLatch gate = new CountDownLatch(1);
+        private final CountDownLatch blockerStarted = new CountDownLatch(1);
+        volatile Thread workerThread;
+
+        BlockedExecutor() throws InterruptedException {
+            executor.execute(() -> {
+                workerThread = Thread.currentThread();
+                blockerStarted.countDown();
+                try {
+                    gate.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            assertTrue("Blocked executor did not start in time", blockerStarted.await(5, TimeUnit.SECONDS));
+        }
+
+        void release() {
+            gate.countDown();
+        }
+
+        @Override
+        public void close() {
+            gate.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    private static final class CallbackCapture implements QrcodeDetector.QrcodeCallback {
+        final CountDownLatch latch = new CountDownLatch(1);
+        final AtomicReference<QrcodeResults> result = new AtomicReference<>();
+        final AtomicReference<Thread> thread = new AtomicReference<>();
+
+        @Override
+        public void onResult(QrcodeResults results) {
+            thread.set(Thread.currentThread());
+            result.set(results);
+            latch.countDown();
+        }
+
+        QrcodeResults awaitResult(BlockedExecutor blocked) throws InterruptedException {
+            assertEquals("Callback must not run before executor is released", 1, latch.getCount());
+            blocked.release();
+            assertTrue("Timed out waiting for callback", latch.await(5, TimeUnit.SECONDS));
+            assertEquals("Callback must be dispatched via executor", blocked.workerThread, thread.get());
+            return result.get();
+        }
+    }
+
+    @Test
+    public void asyncEncodedBytesOwnershipCopyVsBorrow() throws Exception {
+        FakeNativeBridge copyBridge = new FakeNativeBridge();
+        try (BlockedExecutor blocked = new BlockedExecutor();
+             QrcodeDetector detector = new QrcodeDetector(copyBridge, blocked.executor)) {
+            byte[] copyInput = new byte[]{1, 2, 3, 4};
+            CallbackCapture capture = new CallbackCapture();
+            detector.detectQRCode(copyInput, InputOwnership.COPY, capture);
+            copyInput[0] = 99;
+            copyInput[3] = 88;
+
+            assertEquals(QrcodeResults.QrcodeErrorCode.OK, capture.awaitResult(blocked).errorCode);
+            assertArrayEquals(new byte[]{1, 2, 3, 4}, copyBridge.capturedData);
+        }
+
+        FakeNativeBridge borrowBridge = new FakeNativeBridge();
+        try (BlockedExecutor blocked = new BlockedExecutor();
+             QrcodeDetector detector = new QrcodeDetector(borrowBridge, blocked.executor)) {
+            byte[] borrowInput = new byte[]{10, 20, 30};
+            CallbackCapture capture = new CallbackCapture();
+            detector.detectQRCode(borrowInput, InputOwnership.BORROW, capture);
+            borrowInput[0] = 77;
+
+            assertEquals(QrcodeResults.QrcodeErrorCode.OK, capture.awaitResult(blocked).errorCode);
+            assertArrayEquals(new byte[]{77, 20, 30}, borrowBridge.capturedData);
+        }
+
+        FakeNativeBridge defaultBridge = new FakeNativeBridge();
+        try (BlockedExecutor blocked = new BlockedExecutor();
+             QrcodeDetector detector = new QrcodeDetector(defaultBridge, blocked.executor)) {
+            byte[] defaultInput = new byte[]{5, 6, 7};
+            CallbackCapture capture = new CallbackCapture();
+            detector.detectQRCode(defaultInput, capture);
+            defaultInput[1] = 66;
+
+            assertEquals(QrcodeResults.QrcodeErrorCode.OK, capture.awaitResult(blocked).errorCode);
+            assertArrayEquals(new byte[]{5, 66, 7}, defaultBridge.capturedData);
+        }
+    }
+
+    @Test
+    public void asyncRawPixelsCopyCompactsPaddedRowsAndTrailingBytesWhileBorrowSharesBuffer() throws Exception {
+        FakeNativeBridge paddedBridge = new FakeNativeBridge();
+        try (BlockedExecutor blocked = new BlockedExecutor();
+             QrcodeDetector detector = new QrcodeDetector(paddedBridge, blocked.executor)) {
+            // RGB 2x2: minRowBytes=6, stride=8, last row without trailing padding -> 14 bytes total.
+            byte[] padded = new byte[]{
+                    1, 2, 3, 4, 5, 6, -1, -2,
+                    7, 8, 9, 10, 11, 12
+            };
+            CallbackCapture capture = new CallbackCapture();
+            detector.detectQRCode(padded, PixelFormat.RGB, 2, 2, 8, InputOwnership.COPY, capture);
+            Arrays.fill(padded, (byte) 0x55);
+
+            assertEquals(QrcodeResults.QrcodeErrorCode.OK, capture.awaitResult(blocked).errorCode);
+            assertEquals(PixelFormat.RGB.nativeValue(), paddedBridge.pixelFormat);
+            assertEquals(2, paddedBridge.pixelWidth);
+            assertEquals(2, paddedBridge.pixelHeight);
+            assertEquals(0, paddedBridge.pixelStride);
+            assertArrayEquals(new byte[]{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}, paddedBridge.capturedPixels);
+        }
+
+        FakeNativeBridge packedTrailingZeroStrideBridge = new FakeNativeBridge();
+        try (BlockedExecutor blocked = new BlockedExecutor();
+             QrcodeDetector detector = new QrcodeDetector(packedTrailingZeroStrideBridge, blocked.executor)) {
+            byte[] packedWithTrailing = new byte[]{11, 22, 33, 44, 99, 98, 97};
+            CallbackCapture capture = new CallbackCapture();
+            detector.detectQRCode(packedWithTrailing, PixelFormat.GRAY, 2, 2, 0, InputOwnership.COPY, capture);
+            Arrays.fill(packedWithTrailing, (byte) 0);
+
+            assertEquals(QrcodeResults.QrcodeErrorCode.OK, capture.awaitResult(blocked).errorCode);
+            assertEquals(0, packedTrailingZeroStrideBridge.pixelStride);
+            assertArrayEquals(new byte[]{11, 22, 33, 44}, packedTrailingZeroStrideBridge.capturedPixels);
+        }
+
+        FakeNativeBridge packedTrailingExactStrideBridge = new FakeNativeBridge();
+        try (BlockedExecutor blocked = new BlockedExecutor();
+             QrcodeDetector detector = new QrcodeDetector(packedTrailingExactStrideBridge, blocked.executor)) {
+            byte[] packedWithTrailing = new byte[]{21, 22, 23, 24, 99, 98};
+            CallbackCapture capture = new CallbackCapture();
+            detector.detectQRCode(packedWithTrailing, PixelFormat.GRAY, 2, 2, 2, InputOwnership.COPY, capture);
+            Arrays.fill(packedWithTrailing, (byte) 0);
+
+            assertEquals(QrcodeResults.QrcodeErrorCode.OK, capture.awaitResult(blocked).errorCode);
+            assertEquals(0, packedTrailingExactStrideBridge.pixelStride);
+            assertArrayEquals(new byte[]{21, 22, 23, 24}, packedTrailingExactStrideBridge.capturedPixels);
+        }
+
+        FakeNativeBridge borrowBridge = new FakeNativeBridge();
+        try (BlockedExecutor blocked = new BlockedExecutor();
+             QrcodeDetector detector = new QrcodeDetector(borrowBridge, blocked.executor)) {
+            byte[] borrowed = new byte[]{1, 2, 0, 0, 3, 4};
+            CallbackCapture capture = new CallbackCapture();
+            detector.detectQRCode(borrowed, PixelFormat.GRAY, 2, 2, 4, InputOwnership.BORROW, capture);
+            borrowed[0] = 99;
+
+            assertEquals(QrcodeResults.QrcodeErrorCode.OK, capture.awaitResult(blocked).errorCode);
+            assertEquals(4, borrowBridge.pixelStride);
+            assertArrayEquals(new byte[]{99, 2, 0, 0, 3, 4}, borrowBridge.capturedPixels);
+        }
+    }
+
+    @Test
+    public void asyncRawPixelsCopyValidatesBytesPerPixelForAllFormats() throws Exception {
+        PixelFormat[] formats = {
+                PixelFormat.GRAY, PixelFormat.RGB, PixelFormat.BGR,
+                PixelFormat.RGBA, PixelFormat.BGRA, PixelFormat.ARGB, PixelFormat.ABGR
+        };
+        int[] bpp = {1, 3, 3, 4, 4, 4, 4};
+        for (int i = 0; i < formats.length; i++) {
+            int expectedBytes = 2 * bpp[i];
+            FakeNativeBridge okBridge = new FakeNativeBridge();
+            try (BlockedExecutor blocked = new BlockedExecutor();
+                 QrcodeDetector detector = new QrcodeDetector(okBridge, blocked.executor)) {
+                byte[] exact = new byte[expectedBytes];
+                CallbackCapture capture = new CallbackCapture();
+                detector.detectQRCode(exact, formats[i], 2, 1, 0, InputOwnership.COPY, capture);
+                assertEquals(QrcodeResults.QrcodeErrorCode.OK, capture.awaitResult(blocked).errorCode);
+                assertEquals(expectedBytes, okBridge.capturedPixels.length);
+                assertEquals(1, okBridge.decodeCallCount.get());
+            }
+
+            FakeNativeBridge shortBridge = new FakeNativeBridge();
+            try (BlockedExecutor blocked = new BlockedExecutor();
+                 QrcodeDetector detector = new QrcodeDetector(shortBridge, blocked.executor)) {
+                byte[] tooShort = new byte[expectedBytes - 1];
+                CallbackCapture capture = new CallbackCapture();
+                detector.detectQRCode(tooShort, formats[i], 2, 1, 0, InputOwnership.COPY, capture);
+                assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                        capture.awaitResult(blocked).errorCode);
+                assertEquals(0, shortBridge.decodeCallCount.get());
+            }
+        }
+    }
+
+    @Test
+    public void asyncCopyInvalidArgumentsDispatchViaExecutorWithoutNativeCalls() throws Exception {
+        FakeNativeBridge bridge = new FakeNativeBridge();
+        try (BlockedExecutor blocked = new BlockedExecutor();
+             QrcodeDetector detector = new QrcodeDetector(bridge, blocked.executor)) {
+            List<QrcodeResults> results = new CopyOnWriteArrayList<>();
+            List<Thread> callbackThreads = new CopyOnWriteArrayList<>();
+            int caseCount = 20;
+            CountDownLatch latch = new CountDownLatch(caseCount);
+            QrcodeDetector.QrcodeCallback collector = res -> {
+                callbackThreads.add(Thread.currentThread());
+                results.add(res);
+                latch.countDown();
+            };
+
+            detector.detectQRCode((byte[]) null, InputOwnership.COPY, collector);
+            detector.detectQRCode(new byte[0], InputOwnership.COPY, collector);
+            detector.detectQRCode(new byte[]{1, 2}, (InputOwnership) null, collector);
+            detector.detectQRCode((byte[]) null, PixelFormat.RGBA, 1, 1, 0, InputOwnership.COPY, collector);
+            detector.detectQRCode(new byte[0], PixelFormat.RGBA, 1, 1, 0, InputOwnership.COPY, collector);
+            detector.detectQRCode(new byte[4], null, 1, 1, 0, InputOwnership.COPY, collector);
+            detector.detectQRCode(new byte[4], PixelFormat.RGBA, 1, 1, 0, null, collector);
+            detector.detectQRCode(new byte[4], PixelFormat.GRAY, 0, 1, 0, InputOwnership.COPY, collector);
+            detector.detectQRCode(new byte[4], PixelFormat.GRAY, -1, 1, 0, InputOwnership.COPY, collector);
+            detector.detectQRCode(new byte[4], PixelFormat.GRAY, 1, 0, 0, InputOwnership.COPY, collector);
+            detector.detectQRCode(new byte[4], PixelFormat.GRAY, 1, -1, 0, InputOwnership.COPY, collector);
+            detector.detectQRCode(new byte[4], PixelFormat.GRAY, 1, 1, -1, InputOwnership.COPY, collector);
+            detector.detectQRCode(new byte[16], PixelFormat.RGB, 2, 2, 5, InputOwnership.COPY, collector);
+            detector.detectQRCode(new byte[15], PixelFormat.RGBA, 2, 2, 0, InputOwnership.COPY, collector);
+            detector.detectQRCode(new byte[5], PixelFormat.GRAY, 2, 2, 4, InputOwnership.COPY, collector);
+            detector.detectQRCode(new byte[16], PixelFormat.RGBA, 30000, 30000, 0, InputOwnership.COPY, collector);
+            detector.detectQRCode(new byte[16], PixelFormat.RGBA, Integer.MAX_VALUE, 1, 0, InputOwnership.COPY, collector);
+            detector.detectQRCode(new byte[16], PixelFormat.RGBA, 1, Integer.MAX_VALUE, 0, InputOwnership.COPY, collector);
+            detector.detectQRCode(new byte[16], PixelFormat.RGBA, Integer.MAX_VALUE, Integer.MAX_VALUE, 0,
+                    InputOwnership.COPY, collector);
+            detector.detectQRCode(new byte[16], PixelFormat.RGBA, Integer.MAX_VALUE, Integer.MAX_VALUE,
+                    Integer.MAX_VALUE, InputOwnership.COPY, collector);
+
+            // Null callbacks must also be tolerated safely.
+            detector.detectQRCode((byte[]) null, InputOwnership.COPY, null);
+            detector.detectQRCode(new byte[]{1}, null, null);
+            detector.detectQRCode((byte[]) null, PixelFormat.GRAY, 1, 1, 0, InputOwnership.COPY, null);
+
+            assertTrue("Callbacks must not run before executor is released", results.isEmpty());
+            blocked.release();
+            assertTrue("Timed out waiting for invalid-argument callbacks", latch.await(5, TimeUnit.SECONDS));
+            assertEquals(caseCount, results.size());
+            for (QrcodeResults res : results) {
+                assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT, res.errorCode);
+            }
+            for (Thread t : callbackThreads) {
+                assertEquals("Callback must be dispatched via executor", blocked.workerThread, t);
+            }
+            assertEquals(0, bridge.decodeCallCount.get());
+        }
+    }
+
+    @Test
+    public void asyncCopyAfterCloseAndCloseBeforeWorkerStartsReturnInvalidHandleViaExecutor() throws Exception {
+        FakeNativeBridge closedBridge = new FakeNativeBridge(301L);
+        try (BlockedExecutor blocked = new BlockedExecutor()) {
+            QrcodeDetector detector = new QrcodeDetector(closedBridge, blocked.executor);
+            detector.close();
+
+            CallbackCapture dataCapture = new CallbackCapture();
+            CallbackCapture pixelCapture = new CallbackCapture();
+            CallbackCapture invalidArgCapture = new CallbackCapture();
+            detector.detectQRCode(new byte[]{1, 2, 3}, InputOwnership.COPY, dataCapture);
+            detector.detectQRCode(new byte[4], PixelFormat.RGBA, 1, 1, 0, InputOwnership.COPY, pixelCapture);
+            detector.detectQRCode((byte[]) null, InputOwnership.COPY, invalidArgCapture);
+
+            assertEquals(1, dataCapture.latch.getCount());
+            assertEquals(1, pixelCapture.latch.getCount());
+            assertEquals(1, invalidArgCapture.latch.getCount());
+            blocked.release();
+
+            assertTrue(dataCapture.latch.await(5, TimeUnit.SECONDS));
+            assertTrue(pixelCapture.latch.await(5, TimeUnit.SECONDS));
+            assertTrue(invalidArgCapture.latch.await(5, TimeUnit.SECONDS));
+            assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE, dataCapture.result.get().errorCode);
+            assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE, pixelCapture.result.get().errorCode);
+            assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT, invalidArgCapture.result.get().errorCode);
+            assertEquals(blocked.workerThread, dataCapture.thread.get());
+            assertEquals(blocked.workerThread, pixelCapture.thread.get());
+            assertEquals(blocked.workerThread, invalidArgCapture.thread.get());
+            assertEquals(0, closedBridge.decodeCallCount.get());
+        }
+
+        FakeNativeBridge raceBridge = new FakeNativeBridge(302L);
+        try (BlockedExecutor blocked = new BlockedExecutor()) {
+            QrcodeDetector detector = new QrcodeDetector(raceBridge, blocked.executor);
+
+            CallbackCapture dataCapture = new CallbackCapture();
+            CallbackCapture pixelCapture = new CallbackCapture();
+            detector.detectQRCode(new byte[]{1, 2, 3}, InputOwnership.COPY, dataCapture);
+            detector.detectQRCode(new byte[4], PixelFormat.RGBA, 1, 1, 0, InputOwnership.COPY, pixelCapture);
+            detector.close();
+
+            assertEquals(1, dataCapture.latch.getCount());
+            assertEquals(1, pixelCapture.latch.getCount());
+            blocked.release();
+
+            assertTrue(dataCapture.latch.await(5, TimeUnit.SECONDS));
+            assertTrue(pixelCapture.latch.await(5, TimeUnit.SECONDS));
+            assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE, dataCapture.result.get().errorCode);
+            assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE, pixelCapture.result.get().errorCode);
+            assertEquals(blocked.workerThread, dataCapture.thread.get());
+            assertEquals(blocked.workerThread, pixelCapture.thread.get());
+            assertEquals(0, raceBridge.decodeCallCount.get());
+            assertEquals(Collections.singletonList(302L), raceBridge.releasedDetectors);
+        }
     }
 }
