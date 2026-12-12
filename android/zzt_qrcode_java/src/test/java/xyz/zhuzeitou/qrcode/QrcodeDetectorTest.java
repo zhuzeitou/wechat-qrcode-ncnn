@@ -43,6 +43,10 @@ public class QrcodeDetectorTest {
         private final long initialDetectorHandle;
         int lastError = QrcodeResults.QrcodeErrorCode.OK.getValue();
         int resultSize = 0;
+        int pixelFormat;
+        int pixelWidth;
+        int pixelHeight;
+        int pixelStride;
         String resultText = "";
         float[][] resultPoints = new float[0][];
         RuntimeException decodeRuntimeException;
@@ -83,6 +87,10 @@ public class QrcodeDetectorTest {
 
         @Override
         public long detectAndDecodePixels(long nativeDetector, byte[] pixels, int format, int width, int height, int stride) {
+            pixelFormat = format;
+            pixelWidth = width;
+            pixelHeight = height;
+            pixelStride = stride;
             decodeCallCount.incrementAndGet();
             if (decodeRuntimeException != null) throw decodeRuntimeException;
             return nextResultHandle.incrementAndGet();
@@ -197,6 +205,38 @@ public class QrcodeDetectorTest {
         assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
                 detector.detectQRCodeSync(new byte[]{1}, null, 1, 1).errorCode);
         assertEquals(0, bridge.decodeCallCount.get());
+    }
+
+    @Test
+    public void rawPixelsSupportPaddedAndPackedRows() {
+        FakeNativeBridge bridge = new FakeNativeBridge();
+        QrcodeDetector.PixelFormat gray = QrcodeDetector.PixelFormat.GRAY;
+        byte[] pixels = new byte[64 + 12];
+        QrcodeDetector detector = new QrcodeDetector(bridge, Runnable::run);
+        try (detector) {
+            assertEquals(QrcodeResults.QrcodeErrorCode.OK,
+                    detector.detectQRCodeSync(pixels, gray, 12, 2, 64).errorCode);
+            assertEquals(12, bridge.pixelWidth);
+            assertEquals(2, bridge.pixelHeight);
+            assertEquals(64, bridge.pixelStride);
+            detector.detectQRCodeSync(pixels, gray, 12, 2);
+            assertEquals(0, bridge.pixelStride);
+
+            AtomicReference<QrcodeResults> result = new AtomicReference<>();
+            detector.detectQRCode(pixels, gray, 12, 2, 64, result::set);
+            assertEquals(QrcodeResults.QrcodeErrorCode.OK, result.get().errorCode);
+            assertEquals(64, bridge.pixelStride);
+            detector.detectQRCode(pixels, gray, 12, 2, result::set);
+            assertEquals(0, bridge.pixelStride);
+
+            assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                    detector.detectQRCodeSync(null, gray, 12, 2, 64).errorCode);
+            assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                    detector.detectQRCodeSync(pixels, null, 12, 2, 64).errorCode);
+        }
+        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE,
+                detector.detectQRCodeSync(pixels, gray, 12, 2, 64).errorCode);
+        assertEquals(4, bridge.decodeCallCount.get());
     }
 
     @Test

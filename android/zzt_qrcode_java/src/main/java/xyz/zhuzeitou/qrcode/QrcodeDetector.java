@@ -290,11 +290,19 @@ public class QrcodeDetector implements AutoCloseable {
      * @return The detection results.
      */
     public QrcodeResults detectQRCodeSync(byte[] pixels, PixelFormat format, int width, int height) {
+        return detectQRCodeSync(pixels, format, width, height, 0);
+    }
+
+    /**
+     * Decodes raw pixels with an optional gap between rows.
+     * @param stride Distance in bytes between row starts, or 0 for tightly packed rows.
+     */
+    public QrcodeResults detectQRCodeSync(byte[] pixels, PixelFormat format, int width, int height, int stride) {
         if (pixels == null || format == null) {
             return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT);
         }
         return runNativeDecode("detectQRCodeSync(pixels)",
-                handle -> bridge.detectAndDecodePixels(handle, pixels, format.ordinal(), width, height, 0));
+                handle -> bridge.detectAndDecodePixels(handle, pixels, format.ordinal(), width, height, stride));
     }
 
     /**
@@ -307,8 +315,17 @@ public class QrcodeDetector implements AutoCloseable {
      * @param callback The callback to receive the results.
      */
     public void detectQRCode(byte[] pixels, PixelFormat format, int width, int height, QrcodeCallback callback) {
+        detectQRCode(pixels, format, width, height, 0, callback);
+    }
+
+    /**
+     * Decodes raw pixels asynchronously. Keep the buffer unchanged until the callback.
+     * @param stride Distance in bytes between row starts, or 0 for tightly packed rows.
+     */
+    public void detectQRCode(byte[] pixels, PixelFormat format, int width, int height, int stride,
+                             QrcodeCallback callback) {
         executor.execute(() -> {
-            QrcodeResults results = detectQRCodeSync(pixels, format, width, height);
+            QrcodeResults results = detectQRCodeSync(pixels, format, width, height, stride);
             if (callback != null) {
                 callback.onResult(results);
             }

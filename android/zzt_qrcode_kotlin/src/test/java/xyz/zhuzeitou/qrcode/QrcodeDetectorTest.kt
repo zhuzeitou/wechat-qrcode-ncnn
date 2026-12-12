@@ -179,6 +179,36 @@ class QrcodeDetectorTest {
     }
 
     @Test
+    fun rawPixelsSupportPaddedAndPackedRows() = runBlocking {
+        val bridge = FakeNativeBridge()
+        val strides = mutableListOf<Int>()
+        bridge.onDetectPixelsByte = { _, _, _, width, height, stride ->
+            assertEquals(12, width)
+            assertEquals(2, height)
+            strides.add(stride)
+            bridge.nextResultHandle.incrementAndGet()
+        }
+        val gray = QrcodeDetector.PixelFormat.GRAY
+        val pixels = ByteArray(64 + 12)
+        val detector = QrcodeDetector(bridge, Executor { it.run() })
+        detector.use {
+            assertEquals(QrcodeResults.QrcodeErrorCode.OK, it.detectQRCodeSync(pixels, gray, 12, 2, 64).errorCode)
+            it.detectQRCodeSync(pixels, gray, 12, 2)
+            var result: QrcodeResults? = null
+            it.detectQRCode(pixels, gray, 12, 2, 64) { value -> result = value }
+            assertEquals(QrcodeResults.QrcodeErrorCode.OK, result?.errorCode)
+            it.detectQRCode(pixels, gray, 12, 2) { value -> result = value }
+            assertEquals(QrcodeResults.QrcodeErrorCode.OK, it.detectQRCode(pixels, gray, 12, 2, 64).errorCode)
+            it.detectQRCode(pixels, gray, 12, 2)
+            assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                it.detectQRCodeSync(null, gray, 12, 2, 64).errorCode)
+        }
+        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE,
+            detector.detectQRCodeSync(pixels, gray, 12, 2, 64).errorCode)
+        assertEquals(listOf(64, 0, 64, 0, 64, 0), strides)
+    }
+
+    @Test
     fun unexpectedRuntimeExceptionMapsToErrorInternalLogsAndReleasesResult() {
         val bridge = FakeNativeBridge()
         bridge.onGetResultSize = { 1 }

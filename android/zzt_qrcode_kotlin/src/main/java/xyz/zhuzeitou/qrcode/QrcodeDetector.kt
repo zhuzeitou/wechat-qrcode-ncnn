@@ -340,12 +340,17 @@ class QrcodeDetector internal constructor(
      */
     fun detectQRCodeSync(
         pixels: ByteArray?, format: PixelFormat, width: Int, height: Int
+    ): QrcodeResults = detectQRCodeSync(pixels, format, width, height, 0)
+
+    /** Decodes raw pixels. [stride] is the byte distance between row starts, or 0 for packed rows. */
+    fun detectQRCodeSync(
+        pixels: ByteArray?, format: PixelFormat, width: Int, height: Int, stride: Int
     ): QrcodeResults {
         if (pixels == null) {
             return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT)
         }
         return runNativeDecode("detectQRCodeSync(pixels)") { handle ->
-            bridge.detectAndDecodePixels(handle, pixels, format.ordinal, width, height, 0)
+            bridge.detectAndDecodePixels(handle, pixels, format.ordinal, width, height, stride)
         }
     }
 
@@ -360,9 +365,18 @@ class QrcodeDetector internal constructor(
      */
     fun detectQRCode(
         pixels: ByteArray?, format: PixelFormat, width: Int, height: Int, callback: QrcodeCallback?
+    ) = detectQRCode(pixels, format, width, height, 0, callback)
+
+    /**
+     * Keep the buffer unchanged until the callback.
+     * [stride] is the byte distance between row starts, or 0 for packed rows.
+     */
+    fun detectQRCode(
+        pixels: ByteArray?, format: PixelFormat, width: Int, height: Int, stride: Int,
+        callback: QrcodeCallback?
     ) {
         executor.execute {
-            val results = detectQRCodeSync(pixels, format, width, height)
+            val results = detectQRCodeSync(pixels, format, width, height, stride)
             callback?.onResult(results)
         }
     }
@@ -381,8 +395,13 @@ class QrcodeDetector internal constructor(
      */
     suspend fun detectQRCode(
         pixels: ByteArray?, format: PixelFormat, width: Int, height: Int
+    ): QrcodeResults = detectQRCode(pixels, format, width, height, 0)
+
+    /** Decodes on a worker. [stride] is the byte distance between row starts, or 0 for packed rows. */
+    suspend fun detectQRCode(
+        pixels: ByteArray?, format: PixelFormat, width: Int, height: Int, stride: Int
     ): QrcodeResults = withContext(dispatcher) {
-        detectQRCodeSync(pixels, format, width, height)
+        detectQRCodeSync(pixels, format, width, height, stride)
     }
 
     companion object {
