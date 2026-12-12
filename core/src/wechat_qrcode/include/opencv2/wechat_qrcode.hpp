@@ -7,6 +7,10 @@
 
 #ifndef __OPENCV_WECHAT_QRCODE_HPP__
 #define __OPENCV_WECHAT_QRCODE_HPP__
+#include <memory>
+#include <string>
+#include <vector>
+
 #include "simpleocv.h"
 
 #ifdef ZZT_QRCODE_ENABLE_MODEL_FALLBACK_TEST
