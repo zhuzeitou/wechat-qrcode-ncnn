@@ -38,34 +38,37 @@ namespace ZZT.QRCode.Native
             internal bool IsNull => _nativePtr == IntPtr.Zero;
         }
 
-        [DllImport(DLLName, EntryPoint = "zzt_qrcode_create_detector")]
+        [DllImport(DLLName, EntryPoint = "zzt_qrcode_create_detector", CallingConvention = CallingConvention.Cdecl)]
         internal static extern NativeDetector CreateDetector();
 
-        [DllImport(DLLName, EntryPoint = "zzt_qrcode_release_detector")]
+        [DllImport(DLLName, EntryPoint = "zzt_qrcode_release_detector", CallingConvention = CallingConvention.Cdecl)]
         internal static extern int ReleaseDetector(NativeDetector detector);
 
-        [DllImport(DLLName, EntryPoint = "zzt_qrcode_detect_and_decode_data")]
+        [DllImport(DLLName, EntryPoint = "zzt_qrcode_detect_and_decode_data",
+            CallingConvention = CallingConvention.Cdecl)]
         internal static extern int DetectAndDecode(NativeDetector detector, in byte data, int dataLen,
             out NativeResult resultPtr);
 
-        [DllImport(DLLName, EntryPoint = "zzt_qrcode_detect_and_decode_path_u16")]
+        [DllImport(DLLName, EntryPoint = "zzt_qrcode_detect_and_decode_path_u16",
+            CallingConvention = CallingConvention.Cdecl)]
         internal static extern int DetectAndDecode(NativeDetector detector,
             [MarshalAs(UnmanagedType.LPWStr)] string path, out NativeResult result);
 
-        [DllImport(DLLName, EntryPoint = "zzt_qrcode_detect_and_decode_pixels")]
+        [DllImport(DLLName, EntryPoint = "zzt_qrcode_detect_and_decode_pixels",
+            CallingConvention = CallingConvention.Cdecl)]
         internal static extern int DetectAndDecode(NativeDetector detector, in byte pixels, int format, int width,
             int height, int stride, out NativeResult result);
 
-        [DllImport(DLLName, EntryPoint = "zzt_qrcode_release_result")]
+        [DllImport(DLLName, EntryPoint = "zzt_qrcode_release_result", CallingConvention = CallingConvention.Cdecl)]
         internal static extern int ReleaseResult(NativeResult result);
 
-        [DllImport(DLLName, EntryPoint = "zzt_qrcode_get_result_size")]
+        [DllImport(DLLName, EntryPoint = "zzt_qrcode_get_result_size", CallingConvention = CallingConvention.Cdecl)]
         internal static extern int GetResultSize(NativeResult result, ref int size);
 
-        [DllImport(DLLName, EntryPoint = "zzt_qrcode_get_result_text")]
+        [DllImport(DLLName, EntryPoint = "zzt_qrcode_get_result_text", CallingConvention = CallingConvention.Cdecl)]
         internal static extern int GetResultText(NativeResult result, int index, [Out] byte[] buf, ref int bufLen);
 
-        [DllImport(DLLName, EntryPoint = "zzt_qrcode_get_result_points")]
+        [DllImport(DLLName, EntryPoint = "zzt_qrcode_get_result_points", CallingConvention = CallingConvention.Cdecl)]
         internal static extern int GetResultPoints(NativeResult result, int index, [Out] float[] pts, ref int ptsLen);
 
         [StructLayout(LayoutKind.Sequential)]
