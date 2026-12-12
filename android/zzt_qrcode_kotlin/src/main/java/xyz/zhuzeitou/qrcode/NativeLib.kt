@@ -18,11 +18,7 @@ internal object NativeLib {
     @JvmStatic external fun getLastError(): Int
 
     @JvmStatic
-    private external fun configureLogSink(enabled: Boolean, minLevel: Int): Int
-
-    @JvmStatic
-    internal fun configureLogSinkFromFacade(enabled: Boolean, minLevel: Int): Int =
-        configureLogSink(enabled, minLevel)
+    external fun configureLogSink(enabled: Boolean, minLevel: Int): Int
 
     /** The only JNI-facing managed logging entry point. */
     @JvmStatic
@@ -34,6 +30,6 @@ internal object NativeLib {
         operation: String?,
         message: String?
     ) {
-        QrcodeLog.dispatch(level, errorCode, detectorId, resultId, operation, message)
+        QrcodeLog.runtimeSink.dispatchFromNative(level, errorCode, detectorId, resultId, operation, message)
     }
 }

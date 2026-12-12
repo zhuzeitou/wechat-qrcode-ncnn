@@ -72,7 +72,7 @@ interface NativeBridge {
 
         @Override
         public void log(LogLevel level, QrcodeResults.QrcodeErrorCode errorCode, String operation, String message) {
-            NativeLib.logManaged(level, errorCode, operation, message);
+            QrcodeLog.logManaged(level, errorCode, operation, message);
         }
     };
 }
