@@ -39,6 +39,14 @@ jobs:
     with:
       native-artifact-name: android-core-libs
 
+  unity-managed-tests:
+    needs: [windows-build, linux-build]
+    uses: ./.github/workflows/reusable-unity-managed-tests.yml
+    with:
+      windows-x64-artifact-name: windows-x64
+      windows-x86-artifact-name: windows-x86
+      linux-x86_64-artifact-name: linux-x86_64
+
   unity-packaging:
     needs: [windows-build, linux-build, macos-build, android-native-build, ios-build]
     uses: ./.github/workflows/reusable-unity.yml

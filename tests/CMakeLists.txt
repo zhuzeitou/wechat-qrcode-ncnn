@@ -30,9 +30,11 @@ if ((WIN32 AND NOT MSVC) OR APPLE)
 endif ()
 add_test(NAME qrcode_model_fallback_test COMMAND qrcode_model_fallback_test)
 
+set_target_properties(qrcodetest qrcode_validation_test qrcode_model_fallback_test PROPERTIES
+    MACOSX_BUNDLE OFF
+)
 set_target_properties(qrcodetest qrcode_validation_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:zzt_qrcode>
-    MACOSX_BUNDLE OFF
 )
 
 if (CMAKE_BUILD_TYPE STREQUAL "Release")

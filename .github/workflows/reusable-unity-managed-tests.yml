@@ -1,0 +1,57 @@
+name: Reusable Unity Managed Tests
+
+on:
+  workflow_call:
+    inputs:
+      windows-x64-artifact-name:
+        required: true
+        type: string
+      windows-x86-artifact-name:
+        required: true
+        type: string
+      linux-x86_64-artifact-name:
+        required: true
+        type: string
+
+jobs:
+  test:
+    name: Unity managed tests (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Linux x86_64
+            runner: ubuntu-latest
+            artifact: ${{ inputs.linux-x86_64-artifact-name }}
+            dotnet_arch: x64
+            native_dir: native/lib
+            pointer_size: 8
+          - platform: Windows x64
+            runner: windows-latest
+            artifact: ${{ inputs.windows-x64-artifact-name }}
+            dotnet_arch: x64
+            native_dir: native/bin
+            pointer_size: 8
+          - platform: Windows x86
+            runner: windows-latest
+            artifact: ${{ inputs.windows-x86-artifact-name }}
+            dotnet_arch: x86
+            native_dir: native/bin
+            pointer_size: 4
+
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '8.0.x'
+          architecture: ${{ matrix.dotnet_arch }}
+          check-latest: false
+      - uses: actions/download-artifact@v8.0.1
+        with:
+          name: ${{ matrix.artifact }}
+          path: native
+      - name: Run wrapper tests with the native library
+        run: >-
+          dotnet run --configuration Release --project tests/unity-managed/ZZT.QRCode.ManagedTests.csproj --
+          --native-dir ${{ matrix.native_dir }} --expect-pointer-size ${{ matrix.pointer_size }}
