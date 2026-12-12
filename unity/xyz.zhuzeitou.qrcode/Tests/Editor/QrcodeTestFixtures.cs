@@ -246,9 +246,12 @@ namespace ZZT.QRCode.Tests
         internal byte[] LastPixels;
         internal int LastStride;
 
-        public Bridge.NativeDetector CreateDetector()
+        internal int CreateError;
+
+        public int CreateDetectorWithOptions(IntPtr options, out Bridge.NativeDetector detector)
         {
-            return DetectorHandle;
+            detector = DetectorHandle;
+            return CreateError;
         }
 
         public int ReleaseDetector(Bridge.NativeDetector detector)

@@ -77,12 +77,21 @@ namespace ZZT.QRCode
         /// Initializes the native detector.
         /// </para>
         /// </summary>
+        /// <exception cref="QrcodeInitializationException">Native detector creation failed.</exception>
         public QrcodeDetector() : this(DefaultNativeBridge.Instance) { }
 
         internal QrcodeDetector(INativeBridge bridge)
         {
             _bridge = bridge;
-            _detector = bridge.CreateDetector();
+            int error = bridge.CreateDetectorWithOptions(IntPtr.Zero, out var detector);
+            if (error != 0 || detector.IsNull)
+            {
+                if (!detector.IsNull) bridge.ReleaseDetector(detector);
+                throw new QrcodeInitializationException(error == 0
+                    ? QrcodeResults.ErrorCode.ErrorInternal
+                    : QrcodeResults.MapErrorCode(error));
+            }
+            _detector = detector;
         }
 
         /// <summary>

@@ -6,7 +6,7 @@ namespace ZZT.QRCode.Native
 {
     internal interface INativeBridge
     {
-        Bridge.NativeDetector CreateDetector();
+        int CreateDetectorWithOptions(IntPtr options, out Bridge.NativeDetector detector);
         int ReleaseDetector(Bridge.NativeDetector detector);
         int DetectAndDecodeData(Bridge.NativeDetector detector, ReadOnlySpan<byte> data, out Bridge.NativeResult result);
         int DetectAndDecodePath(Bridge.NativeDetector detector, string path, out Bridge.NativeResult result);
@@ -22,7 +22,8 @@ namespace ZZT.QRCode.Native
     {
         internal static readonly DefaultNativeBridge Instance = new();
 
-        public Bridge.NativeDetector CreateDetector() => Bridge.CreateDetector();
+        public int CreateDetectorWithOptions(IntPtr options, out Bridge.NativeDetector detector)
+            => Bridge.CreateDetectorWithOptions(options, out detector);
         public int ReleaseDetector(Bridge.NativeDetector detector) => Bridge.ReleaseDetector(detector);
 
         public int DetectAndDecodeData(Bridge.NativeDetector detector, ReadOnlySpan<byte> data,
@@ -95,8 +96,9 @@ namespace ZZT.QRCode.Native
             internal bool IsNull => _nativePtr == IntPtr.Zero;
         }
 
-        [DllImport(DLLName, EntryPoint = "zzt_qrcode_create_detector", CallingConvention = CallingConvention.Cdecl)]
-        internal static extern NativeDetector CreateDetector();
+        [DllImport(DLLName, EntryPoint = "zzt_qrcode_create_detector_with_options",
+            CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int CreateDetectorWithOptions(IntPtr options, out NativeDetector detector);
 
         [DllImport(DLLName, EntryPoint = "zzt_qrcode_release_detector", CallingConvention = CallingConvention.Cdecl)]
         internal static extern int ReleaseDetector(NativeDetector detector);

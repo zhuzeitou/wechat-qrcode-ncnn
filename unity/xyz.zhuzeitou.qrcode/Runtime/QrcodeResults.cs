@@ -77,7 +77,22 @@ namespace ZZT.QRCode
             ErrorOutOfMemory = -6,
             /// <summary>Internal error (C++ exception)</summary>
             ErrorInternal = -7,
+            /// <summary>Unrecognized native error code.</summary>
+            ErrorUnknown = int.MinValue
         }
+
+        internal static ErrorCode MapErrorCode(int error) => error switch
+        {
+            0 => ErrorCode.OK,
+            -1 => ErrorCode.ErrorInvalidHandle,
+            -2 => ErrorCode.ErrorInvalidIndex,
+            -3 => ErrorCode.ErrorBufferTooSmall,
+            -4 => ErrorCode.ErrorDecodeFailed,
+            -5 => ErrorCode.ErrorInvalidArgument,
+            -6 => ErrorCode.ErrorOutOfMemory,
+            -7 => ErrorCode.ErrorInternal,
+            _ => ErrorCode.ErrorUnknown
+        };
 
         /// <summary>Get detected QR codes. Empty if an error occurred.</summary>
         public QrcodeResult[] Results { get; }
@@ -117,14 +132,14 @@ namespace ZZT.QRCode
         {
             if (err != 0)
             {
-                return FromErrorCode((ErrorCode)err);
+                return FromErrorCode(MapErrorCode(err));
             }
 
             int resultSize = 0;
             err = bridge.GetResultSize(resultPtr, ref resultSize);
             if (err != 0 || resultSize <= 0)
             {
-                return FromErrorCode((ErrorCode)err);
+                return FromErrorCode(MapErrorCode(err));
             }
 
             QrcodeResult[] ret = new QrcodeResult[resultSize];
@@ -137,7 +152,7 @@ namespace ZZT.QRCode
                     err = bridge.GetResultText(resultPtr, i, null, ref bufSize);
                     if (err != 0)
                     {
-                        return FromErrorCode((ErrorCode)err);
+                        return FromErrorCode(MapErrorCode(err));
                     }
 
                     if (bufSize > 0)
@@ -149,7 +164,7 @@ namespace ZZT.QRCode
                             err = bridge.GetResultText(resultPtr, i, textBuf, ref bufSize);
                             if (err != 0)
                             {
-                                return FromErrorCode((ErrorCode)err);
+                                return FromErrorCode(MapErrorCode(err));
                             }
 
                             if (bufSize > 0)
@@ -171,7 +186,7 @@ namespace ZZT.QRCode
                     err = bridge.GetResultPoints(resultPtr, i, null, ref count);
                     if (err != 0)
                     {
-                        return FromErrorCode((ErrorCode)err);
+                        return FromErrorCode(MapErrorCode(err));
                     }
 
                     if (count > 0)
@@ -183,7 +198,7 @@ namespace ZZT.QRCode
                             err = bridge.GetResultPoints(resultPtr, i, points, ref count);
                             if (err != 0)
                             {
-                                return FromErrorCode((ErrorCode)err);
+                                return FromErrorCode(MapErrorCode(err));
                             }
 
                             if (count > 0)

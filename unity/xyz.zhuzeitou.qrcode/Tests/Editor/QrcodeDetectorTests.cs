@@ -25,6 +25,25 @@ namespace ZZT.QRCode.Tests
         }
 
         [Test]
+        public void ConstructionReportsNativeFailuresAndReleasesOnlyLiveHandles()
+        {
+            foreach (var (code, expected) in new[] { (-6, Error.ErrorOutOfMemory), (-7, Error.ErrorInternal),
+                         (-999, Error.ErrorUnknown), (0, Error.ErrorInternal) })
+            {
+                var bridge = new FakeNativeBridge { DetectorHandle = default, CreateError = code };
+                var failure = Assert.Throws<QrcodeInitializationException>(() => new QrcodeDetector(bridge));
+                Assert.AreEqual(expected, failure.ErrorCode);
+                Assert.AreEqual(0, bridge.ReleasedDetectors);
+            }
+
+            var leaked = new FakeNativeBridge { CreateError = -6 };
+            Assert.AreEqual(Error.ErrorOutOfMemory,
+                Assert.Throws<QrcodeInitializationException>(() => new QrcodeDetector(leaked)).ErrorCode);
+            Assert.AreEqual(1, leaked.ReleasedDetectors);
+            Assert.AreEqual(Error.ErrorUnknown, QrcodeResults.Parse(default, -999).Error);
+        }
+
+        [Test]
         public void PixelBoundsIncludeOnlyUsefulBytesOnTheLastRow()
         {
             static bool Valid(int length, Format format, int width, int height, int stride) =>
