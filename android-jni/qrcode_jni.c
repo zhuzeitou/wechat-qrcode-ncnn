@@ -156,7 +156,9 @@ jint zzt_qrcode_get_last_error_jni(JNIEnv *env, jclass clazz) {
 }
 
 jlong zzt_qrcode_create_detector_jni(JNIEnv *env, jclass clazz) {
-    return handle_to_jlong(zzt_qrcode_create_detector());
+    zzt_qrcode_detector_h detector = NULL;
+    last_error = zzt_qrcode_create_detector_with_options(NULL, &detector);
+    return last_error == ZZT_QRCODE_OK ? handle_to_jlong(detector) : 0;
 }
 
 void zzt_qrcode_release_detector_jni(JNIEnv *env, jclass clazz, jlong native_detector) {

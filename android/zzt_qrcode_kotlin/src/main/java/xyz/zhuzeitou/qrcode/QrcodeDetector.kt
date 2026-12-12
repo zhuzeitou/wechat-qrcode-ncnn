@@ -64,10 +64,33 @@ class QrcodeDetector internal constructor(
         fun onResult(results: QrcodeResults)
     }
 
-    private val nativeDetector = AtomicLong(bridge.createDetector())
+    private val nativeDetector: AtomicLong
+
+    init {
+        val handle = bridge.createDetector()
+        val error = bridge.getLastError()
+        if (handle == 0L || error != QrcodeResults.QrcodeErrorCode.OK.value) {
+            if (handle != 0L) {
+                bridge.releaseDetector(handle)
+            }
+            val errorCode = if (error != QrcodeResults.QrcodeErrorCode.OK.value) {
+                QrcodeResults.QrcodeErrorCode.fromValue(error)
+            } else {
+                QrcodeResults.QrcodeErrorCode.ERROR_INTERNAL
+            }
+            bridge.log(
+                LogLevel.ERROR,
+                "QrcodeDetector: failed to initialize native detector ($errorCode)"
+            )
+            throw QrcodeInitializationException(errorCode)
+        }
+        nativeDetector = AtomicLong(handle)
+    }
 
     /**
      * Creates a new QrcodeDetector instance and initializes the native detector.
+     *
+     * @throws QrcodeInitializationException if native detector initialization fails.
      */
     constructor() : this(DefaultNativeBridge)
 

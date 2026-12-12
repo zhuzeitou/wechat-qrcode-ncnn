@@ -42,6 +42,7 @@ public class QrcodeDetectorTest {
         final AtomicLong nextResultHandle = new AtomicLong(2000L);
 
         private final long initialDetectorHandle;
+        int createError;
         int lastError = QrcodeResults.QrcodeErrorCode.OK.getValue();
         int resultSize = 0;
         int pixelFormat;
@@ -55,15 +56,21 @@ public class QrcodeDetectorTest {
         Error textError;
 
         FakeNativeBridge() {
-            this(201L);
+            this(201L, QrcodeResults.QrcodeErrorCode.OK.getValue());
         }
 
         FakeNativeBridge(long initialDetectorHandle) {
+            this(initialDetectorHandle, QrcodeResults.QrcodeErrorCode.OK.getValue());
+        }
+
+        FakeNativeBridge(long initialDetectorHandle, int createError) {
             this.initialDetectorHandle = initialDetectorHandle;
+            this.createError = createError;
         }
 
         @Override
         public long createDetector() {
+            lastError = createError;
             return initialDetectorHandle;
         }
 
@@ -176,17 +183,62 @@ public class QrcodeDetectorTest {
         assertEquals(0, bridge.decodeCallCount.get());
     }
 
+    private void assertInitializationFailure(
+            long handle,
+            int createError,
+            QrcodeResults.QrcodeErrorCode expectedErrorCode,
+            List<Long> expectedReleased
+    ) {
+        FakeNativeBridge bridge = new FakeNativeBridge(handle, createError);
+        try {
+            new QrcodeDetector(bridge);
+            fail("Expected QrcodeInitializationException");
+        } catch (QrcodeInitializationException e) {
+            assertEquals(expectedErrorCode, e.getErrorCode());
+            assertTrue(e.getMessage().contains(expectedErrorCode.name()));
+        }
+        assertEquals(expectedReleased, bridge.releasedDetectors);
+        boolean foundErrorLog = false;
+        for (LogEntry entry : bridge.logs) {
+            if (entry.level == LogLevel.ERROR && entry.message.contains(expectedErrorCode.name())) {
+                foundErrorLog = true;
+                break;
+            }
+        }
+        assertTrue("Expected LogLevel.ERROR log entry for " + expectedErrorCode, foundErrorLog);
+    }
+
     @Test
-    public void failedDetectorCreationShortCircuitsAndDoesNotReleaseZeroHandle() {
-        FakeNativeBridge bridge = new FakeNativeBridge(0L);
-        QrcodeDetector detector = new QrcodeDetector(bridge);
+    public void failedDetectorCreationThrowsInitializationExceptionForNativeErrors() {
+        assertInitializationFailure(0L, QrcodeResults.QrcodeErrorCode.ERROR_OUT_OF_MEMORY.getValue(),
+                QrcodeResults.QrcodeErrorCode.ERROR_OUT_OF_MEMORY, Collections.emptyList());
+        assertInitializationFailure(0L, QrcodeResults.QrcodeErrorCode.ERROR_INTERNAL.getValue(),
+                QrcodeResults.QrcodeErrorCode.ERROR_INTERNAL, Collections.emptyList());
+        assertInitializationFailure(0L, -999,
+                QrcodeResults.QrcodeErrorCode.ERROR_UNKNOWN, Collections.emptyList());
+    }
 
-        QrcodeResults result = detector.detectQRCodeSync("/tmp/a.png");
-        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE, result.errorCode);
-        assertEquals(0, bridge.decodeCallCount.get());
+    @Test
+    public void failedDetectorCreationWithZeroHandleAndOkErrorMapsToErrorInternal() {
+        assertInitializationFailure(0L, QrcodeResults.QrcodeErrorCode.OK.getValue(),
+                QrcodeResults.QrcodeErrorCode.ERROR_INTERNAL, Collections.emptyList());
+    }
 
-        detector.close();
-        assertTrue(bridge.releasedDetectors.isEmpty());
+    @Test
+    public void failedDetectorCreationWithNonZeroHandleAndErrorReleasesLeakedHandleOnce() {
+        assertInitializationFailure(88L, QrcodeResults.QrcodeErrorCode.ERROR_OUT_OF_MEMORY.getValue(),
+                QrcodeResults.QrcodeErrorCode.ERROR_OUT_OF_MEMORY, Collections.singletonList(88L));
+    }
+
+    @Test
+    public void initializationExceptionDefaultsNullErrorCodeToUnknown() {
+        QrcodeInitializationException defaultMsg = new QrcodeInitializationException(null);
+        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_UNKNOWN, defaultMsg.getErrorCode());
+        assertTrue(defaultMsg.getMessage().contains(QrcodeResults.QrcodeErrorCode.ERROR_UNKNOWN.name()));
+
+        QrcodeInitializationException customMsg = new QrcodeInitializationException(null, "custom message");
+        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_UNKNOWN, customMsg.getErrorCode());
+        assertEquals("custom message", customMsg.getMessage());
     }
 
     @Test

@@ -91,7 +91,7 @@ public class QrcodeResults {
             return value;
         }
 
-        private static QrcodeErrorCode fromValue(int value) {
+        static QrcodeErrorCode fromValue(int value) {
             return VALUE_MAP.getOrDefault(value, ERROR_UNKNOWN);
         }
     }

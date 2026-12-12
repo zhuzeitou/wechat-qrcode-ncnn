@@ -26,7 +26,8 @@ import java.util.concurrent.atomic.AtomicReference
 class QrcodeDetectorTest {
 
     private class FakeNativeBridge(
-        private val initialDetectorHandle: Long = 101L
+        private val initialDetectorHandle: Long = 101L,
+        initialErrorCode: Int = QrcodeResults.QrcodeErrorCode.OK.value
     ) : NativeBridge {
         val releasedDetectors = CopyOnWriteArrayList<Long>()
         val releasedResults = CopyOnWriteArrayList<Long>()
@@ -41,7 +42,7 @@ class QrcodeDetectorTest {
         var onDetectPixelsInt: (Long, IntArray, Int, Int, Int, Int) -> Long =
             { _, _, _, _, _, _ -> nextResultHandle.incrementAndGet() }
 
-        var lastErrorCode: Int = QrcodeResults.QrcodeErrorCode.OK.value
+        var lastErrorCode: Int = initialErrorCode
         var onGetResultSize: (Long) -> Int = { 0 }
         var onGetResultText: (Long, Int) -> String? = { _, _ -> "" }
         var onGetResultPoints: (Long, Int) -> Array<FloatArray>? = { _, _ -> emptyArray() }
@@ -142,16 +143,61 @@ class QrcodeDetectorTest {
     }
 
     @Test
-    fun failedDetectorCreationShortCircuitsAndDoesNotReleaseZeroHandle() {
-        val bridge = FakeNativeBridge(initialDetectorHandle = 0L)
-        val detector = QrcodeDetector(bridge)
+    fun detectorCreationErrorsThrowInitializationExceptionAndDoNotReleaseZeroHandle() {
+        val cases = listOf(
+            QrcodeResults.QrcodeErrorCode.ERROR_OUT_OF_MEMORY.value to
+                QrcodeResults.QrcodeErrorCode.ERROR_OUT_OF_MEMORY,
+            QrcodeResults.QrcodeErrorCode.ERROR_INTERNAL.value to
+                QrcodeResults.QrcodeErrorCode.ERROR_INTERNAL,
+            -999 to QrcodeResults.QrcodeErrorCode.ERROR_UNKNOWN,
+            QrcodeResults.QrcodeErrorCode.OK.value to
+                QrcodeResults.QrcodeErrorCode.ERROR_INTERNAL
+        )
+        for ((nativeError, expectedErrorCode) in cases) {
+            assertInitializationFailure(
+                initialHandle = 0L,
+                nativeErrorCode = nativeError,
+                expectedErrorCode = expectedErrorCode,
+                expectedReleasedHandles = emptyList()
+            )
+        }
+    }
 
-        val result = detector.detectQRCodeSync("/tmp/a.png")
-        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE, result.errorCode)
+    @Test
+    fun detectorCreationErrorWithNonZeroHandleReleasesLeakedHandleOnceBeforeThrowing() {
+        assertInitializationFailure(
+            initialHandle = 77L,
+            nativeErrorCode = QrcodeResults.QrcodeErrorCode.ERROR_OUT_OF_MEMORY.value,
+            expectedErrorCode = QrcodeResults.QrcodeErrorCode.ERROR_OUT_OF_MEMORY,
+            expectedReleasedHandles = listOf(77L)
+        )
+    }
+
+    private fun assertInitializationFailure(
+        initialHandle: Long,
+        nativeErrorCode: Int,
+        expectedErrorCode: QrcodeResults.QrcodeErrorCode,
+        expectedReleasedHandles: List<Long>
+    ) {
+        val bridge = FakeNativeBridge(
+            initialDetectorHandle = initialHandle,
+            initialErrorCode = nativeErrorCode
+        )
+        try {
+            QrcodeDetector(bridge)
+            fail("Expected QrcodeInitializationException for handle=$initialHandle error=$nativeErrorCode")
+        } catch (e: QrcodeInitializationException) {
+            assertTrue(IllegalStateException::class.java.isInstance(e))
+            assertEquals(expectedErrorCode, e.errorCode)
+            assertTrue(e.message?.contains(expectedErrorCode.name) == true)
+        }
+        assertEquals(expectedReleasedHandles, bridge.releasedDetectors)
         assertEquals(0, bridge.decodeCallCount.get())
-
-        detector.close()
-        assertTrue(bridge.releasedDetectors.isEmpty())
+        assertTrue(
+            bridge.logs.any { (level, msg) ->
+                level == LogLevel.ERROR && msg.contains(expectedErrorCode.name)
+            }
+        )
     }
 
     @Test

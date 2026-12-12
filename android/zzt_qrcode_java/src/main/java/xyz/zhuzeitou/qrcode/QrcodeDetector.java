@@ -97,6 +97,8 @@ public class QrcodeDetector implements AutoCloseable {
      * Creates a new QrcodeDetector instance.
      * <p>
      * Initializes the native detector.
+     *
+     * @throws QrcodeInitializationException if native detector initialization fails.
      */
     public QrcodeDetector() {
         this(NativeBridge.DEFAULT, threadPool);
@@ -109,7 +111,19 @@ public class QrcodeDetector implements AutoCloseable {
     QrcodeDetector(NativeBridge bridge, Executor executor) {
         this.bridge = bridge;
         this.executor = executor;
-        this.nativeDetector = new AtomicLong(bridge.createDetector());
+        long handle = bridge.createDetector();
+        int error = bridge.getLastError();
+        if (handle == 0L || error != QrcodeResults.QrcodeErrorCode.OK.getValue()) {
+            if (handle != 0L) {
+                bridge.releaseDetector(handle);
+            }
+            QrcodeResults.QrcodeErrorCode errorCode = error != QrcodeResults.QrcodeErrorCode.OK.getValue()
+                    ? QrcodeResults.QrcodeErrorCode.fromValue(error)
+                    : QrcodeResults.QrcodeErrorCode.ERROR_INTERNAL;
+            bridge.log(LogLevel.ERROR, "QrcodeDetector: failed to initialize native detector (" + errorCode + ")");
+            throw new QrcodeInitializationException(errorCode);
+        }
+        this.nativeDetector = new AtomicLong(handle);
     }
 
     /**
