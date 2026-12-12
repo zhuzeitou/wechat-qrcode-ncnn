@@ -168,7 +168,6 @@ namespace ZZT.QRCode.Native
         private static readonly NativeLogCallback NativeLogCallbackRoot = OnNativeLogCallback;
         private static readonly NativeLogUserDataDestroy NativeLogDestroyRoot = OnNativeLogDestroy;
 
-        internal static event Action<QrcodeLogEvent> LogEventReceived;
 
         [DllImport(DLLName, EntryPoint = "zzt_qrcode_add_runtime_log_sink",
             CallingConvention = CallingConvention.Cdecl)]
@@ -202,10 +201,11 @@ namespace ZZT.QRCode.Native
             bool entered = false;
             try
             {
-                QrcodeLog.EnterNativeLogCallback();
+                var lifetime = (ManagedLogSink.NativeSinkLifetime)GCHandle.FromIntPtr(userData).Target;
+                ManagedLogSink.EnterNativeLogCallback();
                 entered = true;
                 if (TryMarshalLogEvent(eventPtr, out var logEvent))
-                    LogEventReceived?.Invoke(logEvent);
+                    lifetime.Owner.DispatchFromNative(logEvent);
             }
             catch
             {
@@ -217,7 +217,7 @@ namespace ZZT.QRCode.Native
                 {
                     try
                     {
-                        QrcodeLog.ExitNativeLogCallback();
+                        ManagedLogSink.ExitNativeLogCallback();
                     }
                     catch
                     {
@@ -234,7 +234,8 @@ namespace ZZT.QRCode.Native
         {
             try
             {
-                QrcodeLog.OnNativeLogSinkDestroyed(userData);
+                var lifetime = (ManagedLogSink.NativeSinkLifetime)GCHandle.FromIntPtr(userData).Target;
+                lifetime.Owner.OnNativeLogSinkDestroyed(lifetime);
             }
             catch
             {
@@ -244,7 +245,7 @@ namespace ZZT.QRCode.Native
             {
                 try
                 {
-                    QrcodeLog.FinalizeNativeLogSinkLifetime(userData);
+                    ManagedLogSink.FinalizeNativeLogSinkLifetime(userData);
                 }
                 catch
                 {
