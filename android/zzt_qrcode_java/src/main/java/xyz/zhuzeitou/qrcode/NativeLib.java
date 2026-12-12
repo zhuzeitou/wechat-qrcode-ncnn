@@ -25,25 +25,43 @@ public class NativeLib {
         System.loadLibrary("zzt_qrcode_jni");
     }
 
-    static void logManaged(LogLevel level, String message) {
+    static void logManaged(
+            LogLevel level,
+            QrcodeResults.QrcodeErrorCode errorCode,
+            String operation,
+            String message
+    ) {
         if (level == null || message == null) return;
         synchronized (logLock) {
             if (!listenersPresentLocked() || level.nativeValue() < desiredLogLevel) {
                 return;
             }
         }
-        dispatchLog(level.nativeValue(), message);
+        QrcodeResults.QrcodeErrorCode normalizedError =
+                errorCode != null ? errorCode : QrcodeResults.QrcodeErrorCode.ERROR_UNKNOWN;
+        dispatchLogEvent(new QrcodeLogEvent(level, normalizedError, operation, message, 0L, 0L));
     }
 
-    static void dispatchLog(int level, String message) {
+    static void dispatchLog(
+            int level,
+            int errorCode,
+            long detectorId,
+            long resultId,
+            String operation,
+            String message
+    ) {
         LogLevel logLevel = LogLevel.fromNativeValue(level);
         if (logLevel == null) return;
+        QrcodeResults.QrcodeErrorCode mappedError = QrcodeResults.QrcodeErrorCode.fromValue(errorCode);
+        dispatchLogEvent(new QrcodeLogEvent(logLevel, mappedError, operation, message, detectorId, resultId));
+    }
 
+    private static void dispatchLogEvent(QrcodeLogEvent event) {
         dispatchingLog.set(Boolean.TRUE);
         try {
             for (QrcodeLogCallback callback : logCallbacks) {
                 try {
-                    callback.onLog(logLevel, message);
+                    callback.onLog(event);
                 } catch (Throwable ignored) {
                     // Logging must not alter native QR operation.
                 }
@@ -53,7 +71,7 @@ public class NativeLib {
                 Runnable task = () -> {
                     for (Object object : snapshot) {
                         try {
-                            ((QrcodeLogCallback) object).onLog(logLevel, message);
+                            ((QrcodeLogCallback) object).onLog(event);
                         } catch (Throwable ignored) {
                             // Logging must not alter native QR operation.
                         }

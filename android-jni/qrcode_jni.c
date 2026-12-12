@@ -1,5 +1,5 @@
 #include <jni.h>
-#include <malloc.h>
+#include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
 #include <threads.h>
@@ -431,11 +431,22 @@ static void ZZT_QRCODE_CALLBACK native_log_sink_destroy(void *user_data) {
     mtx_unlock(&g_log_mutex);
 }
 
+static jstring utf8_bytes_to_jstring(JNIEnv *env, const char *src, uint32_t len) {
+    if (len > INT32_MAX) return NULL;
+    if (src == NULL || len == 0) return (*env)->NewString(env, empty_jchar, 0);
+    char16_t small[256];
+    char16_t *buffer = len <= sizeof(small) / sizeof(*small) ? small : malloc(sizeof(*buffer) * len);
+    if (buffer == NULL) return NULL;
+    int count = utf8_to_utf16((const char8_t *) src, (int) len, buffer, (int) len);
+    jstring result = (*env)->NewString(env, (const jchar *) buffer, count);
+    if (buffer != small) free(buffer);
+    return result;
+}
+
 static void ZZT_QRCODE_CALLBACK native_log_callback(
         const zzt_qrcode_log_event_t *event, void *user_data) {
     (void) user_data;
-    if (!g_log_mutex_initialized || event == NULL || event->message == NULL ||
-        event->message_len > INT32_MAX) return;
+    if (!g_log_mutex_initialized || event == NULL || event->struct_size < sizeof(*event)) return;
     mtx_lock(&g_log_mutex);
     JavaVM *jvm = g_jvm;
     mtx_unlock(&g_log_mutex);
@@ -445,7 +456,11 @@ static void ZZT_QRCODE_CALLBACK native_log_callback(
     jint get_env_err = (*jvm)->GetEnv(jvm, (void **) &env, JNI_VERSION_1_6);
     jboolean did_attach = JNI_FALSE;
     if (get_env_err == JNI_EDETACHED) {
-        if ((*jvm)->AttachCurrentThread(jvm, &env, NULL) != JNI_OK || env == NULL) return;
+#ifdef __ANDROID__
+        if ((*jvm)->AttachCurrentThread(jvm, &env, NULL) != JNI_OK) return;
+#else
+        if ((*jvm)->AttachCurrentThread(jvm, (void **) &env, NULL) != JNI_OK) return;
+#endif
         did_attach = JNI_TRUE;
     } else if (get_env_err != JNI_OK || env == NULL) return;
 
@@ -459,24 +474,20 @@ static void ZZT_QRCODE_CALLBACK native_log_callback(
         return;
     }
 
-    const int message_len = (int) event->message_len;
-    char16_t *message_u16 = NULL;
-    jstring message = NULL;
-    if (message_len == 0) {
-        message = (*env)->NewString(env, empty_jchar, 0);
-    } else if ((message_u16 = malloc(sizeof(char16_t) * (size_t) message_len)) != NULL) {
-        int u16_len = utf8_to_utf16((const char8_t *) event->message, message_len,
-                                    message_u16, message_len);
-        message = (*env)->NewString(env, (const jchar *) message_u16, u16_len);
-    }
+    jstring operation = utf8_bytes_to_jstring(env, event->operation, event->operation_len);
+    jstring message = operation ? utf8_bytes_to_jstring(env, event->message, event->message_len) : NULL;
     if (message != NULL) {
+        zzt_qrcode_error_t saved = last_error;
         ++g_inside_log_callback;
-        (*env)->CallStaticVoidMethod(env, log_class, log_method, (jint) event->level, message);
+        (*env)->CallStaticVoidMethod(env, log_class, log_method, (jint) event->level,
+                                     (jint) event->error_code, (jlong) event->detector_id,
+                                     (jlong) event->result_id, operation, message);
         --g_inside_log_callback;
+        last_error = saved;
     }
     if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
-    free(message_u16);
     if (message != NULL) (*env)->DeleteLocalRef(env, message);
+    if (operation != NULL) (*env)->DeleteLocalRef(env, operation);
     (*env)->DeleteLocalRef(env, log_class);
     if (did_attach) (*jvm)->DetachCurrentThread(jvm);
 }
@@ -606,11 +617,10 @@ static zzt_qrcode_error_t reconcile_log_sink(int enabled, int32_t level) {
 
 jint zzt_qrcode_configure_log_sink_jni(JNIEnv *env, jclass clazz, jboolean enabled, jint level) {
     (void) env; (void) clazz;
-    last_error = reconcile_log_sink(enabled == JNI_TRUE, (int32_t) level);
-    return (jint) last_error;
+    return (jint) reconcile_log_sink(enabled == JNI_TRUE, (int32_t) level);
 }
 
-jint JNI_OnLoad(JavaVM *vm, void *reserved) {
+JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
     (void) reserved;
     JNIEnv *env = NULL;
     if ((*vm)->GetEnv(vm, (void **) &env, JNI_VERSION_1_6) != JNI_OK) return JNI_ERR;
@@ -627,7 +637,8 @@ jint JNI_OnLoad(JavaVM *vm, void *reserved) {
     g_jvm = vm;
     g_log_class = (jclass) (*env)->NewGlobalRef(env, cls);
     if (g_log_class != NULL)
-        g_log_method = (*env)->GetStaticMethodID(env, g_log_class, "dispatchLog", "(ILjava/lang/String;)V");
+        g_log_method = (*env)->GetStaticMethodID(env, g_log_class, "dispatchLog",
+                                                "(IIJJLjava/lang/String;Ljava/lang/String;)V");
     jclass failed_log_class = NULL;
     if (g_log_class == NULL || g_log_method == NULL) {
         failed_log_class = g_log_class;
@@ -671,7 +682,7 @@ jint JNI_OnLoad(JavaVM *vm, void *reserved) {
     return JNI_VERSION_1_6;
 }
 
-void JNI_OnUnload(JavaVM *vm, void *reserved) {
+JNIEXPORT void JNICALL JNI_OnUnload(JavaVM *vm, void *reserved) {
     (void) reserved;
     if (!g_log_mutex_initialized) return;
     mtx_lock(&g_log_mutex);

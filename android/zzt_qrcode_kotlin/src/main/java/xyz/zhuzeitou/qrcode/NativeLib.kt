@@ -26,7 +26,14 @@ internal object NativeLib {
 
     /** The only JNI-facing managed logging entry point. */
     @JvmStatic
-    fun dispatchLog(level: Int, message: String) {
-        QrcodeLog.dispatch(level, message)
+    fun dispatchLog(
+        level: Int,
+        errorCode: Int,
+        detectorId: Long,
+        resultId: Long,
+        operation: String?,
+        message: String?
+    ) {
+        QrcodeLog.dispatch(level, errorCode, detectorId, resultId, operation, message)
     }
 }

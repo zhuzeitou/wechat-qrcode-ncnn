@@ -26,7 +26,12 @@ internal interface NativeBridge {
     fun getResultText(nativeResult: Long, index: Int): String?
     fun getResultPoints(nativeResult: Long, index: Int): Array<FloatArray>?
     fun getLastError(): Int
-    fun log(level: LogLevel, message: String)
+    fun log(
+        level: LogLevel,
+        errorCode: QrcodeResults.QrcodeErrorCode,
+        operation: String,
+        message: String
+    )
 }
 
 internal object DefaultNativeBridge : NativeBridge {
@@ -59,5 +64,10 @@ internal object DefaultNativeBridge : NativeBridge {
     override fun getResultPoints(nativeResult: Long, index: Int): Array<FloatArray>? =
         NativeLib.getResultPoints(nativeResult, index)
     override fun getLastError(): Int = NativeLib.getLastError()
-    override fun log(level: LogLevel, message: String) = QrcodeLog.logManaged(level, message)
+    override fun log(
+        level: LogLevel,
+        errorCode: QrcodeResults.QrcodeErrorCode,
+        operation: String,
+        message: String
+    ) = QrcodeLog.logManaged(level, errorCode, operation, message)
 }

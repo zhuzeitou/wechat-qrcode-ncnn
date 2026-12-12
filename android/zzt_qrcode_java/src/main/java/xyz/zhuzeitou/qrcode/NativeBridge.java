@@ -12,7 +12,7 @@ interface NativeBridge {
     String getResultText(long nativeResult, int index);
     float[][] getResultPoints(long nativeResult, int index);
     int getLastError();
-    void log(LogLevel level, String message);
+    void log(LogLevel level, QrcodeResults.QrcodeErrorCode errorCode, String operation, String message);
 
     NativeBridge DEFAULT = new NativeBridge() {
         @Override
@@ -71,8 +71,8 @@ interface NativeBridge {
         }
 
         @Override
-        public void log(LogLevel level, String message) {
-            NativeLib.logManaged(level, message);
+        public void log(LogLevel level, QrcodeResults.QrcodeErrorCode errorCode, String operation, String message) {
+            NativeLib.logManaged(level, errorCode, operation, message);
         }
     };
 }

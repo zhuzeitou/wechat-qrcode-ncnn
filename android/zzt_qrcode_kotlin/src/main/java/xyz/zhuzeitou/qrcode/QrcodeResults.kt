@@ -95,7 +95,12 @@ class QrcodeResults private constructor(
                     return fromError(QrcodeErrorCode.fromValue(currentError))
                 }
                 if (size < 0) {
-                    bridge.log(LogLevel.ERROR, "parseResult: invalid negative result size ($size)")
+                    bridge.log(
+                        LogLevel.ERROR,
+                        QrcodeErrorCode.ERROR_INTERNAL,
+                        "QrcodeResults.parseResult",
+                        "parseResult: invalid negative result size ($size)"
+                    )
                     return fromError(QrcodeErrorCode.ERROR_INTERNAL)
                 }
 
@@ -133,6 +138,8 @@ class QrcodeResults private constructor(
             } catch (e: Exception) {
                 bridge.log(
                     LogLevel.ERROR,
+                    QrcodeErrorCode.ERROR_INTERNAL,
+                    "QrcodeResults.parseResult",
                     "parseResult failed: ${e.javaClass.simpleName}: ${e.message}"
                 )
                 return fromError(QrcodeErrorCode.ERROR_INTERNAL)

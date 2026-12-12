@@ -20,6 +20,8 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
@@ -27,21 +29,11 @@ import static org.junit.Assert.fail;
 
 public class QrcodeDetectorTest {
 
-    private static final class LogEntry {
-        final LogLevel level;
-        final String message;
-
-        LogEntry(LogLevel level, String message) {
-            this.level = level;
-            this.message = message;
-        }
-    }
-
     private static class FakeNativeBridge implements NativeBridge {
         final List<Long> releasedDetectors = new CopyOnWriteArrayList<>();
         final List<Long> releasedResults = new CopyOnWriteArrayList<>();
         final AtomicInteger decodeCallCount = new AtomicInteger(0);
-        final List<LogEntry> logs = new CopyOnWriteArrayList<>();
+        final List<QrcodeLogEvent> logs = new CopyOnWriteArrayList<>();
         final AtomicLong nextResultHandle = new AtomicLong(2000L);
 
         private final long initialDetectorHandle;
@@ -146,8 +138,8 @@ public class QrcodeDetectorTest {
         }
 
         @Override
-        public void log(LogLevel level, String message) {
-            logs.add(new LogEntry(level, message));
+        public void log(LogLevel level, QrcodeResults.QrcodeErrorCode errorCode, String operation, String message) {
+            logs.add(new QrcodeLogEvent(level, errorCode, operation, message, 0L, 0L));
         }
     }
 
@@ -206,13 +198,18 @@ public class QrcodeDetectorTest {
         }
         assertEquals(expectedReleased, bridge.releasedDetectors);
         boolean foundErrorLog = false;
-        for (LogEntry entry : bridge.logs) {
-            if (entry.level == LogLevel.ERROR && entry.message.contains(expectedErrorCode.name())) {
+        for (QrcodeLogEvent event : bridge.logs) {
+            if (event.getLevel() == LogLevel.ERROR
+                    && event.getErrorCode() == expectedErrorCode
+                    && "QrcodeDetector.init".equals(event.getOperation())
+                    && event.getDetectorId() == 0L
+                    && event.getResultId() == 0L
+                    && event.getMessage().contains(expectedErrorCode.name())) {
                 foundErrorLog = true;
                 break;
             }
         }
-        assertTrue("Expected LogLevel.ERROR log entry for " + expectedErrorCode, foundErrorLog);
+        assertTrue("Expected structured LogLevel.ERROR log event for " + expectedErrorCode, foundErrorLog);
     }
 
     @Test
@@ -330,8 +327,13 @@ public class QrcodeDetectorTest {
         assertNull(res.qrcodeResults);
         assertEquals(Collections.singletonList(2001L), bridge.releasedResults);
         boolean foundErrorLog = false;
-        for (LogEntry entry : bridge.logs) {
-            if (entry.level == LogLevel.ERROR && entry.message.contains("IllegalStateException")) {
+        for (QrcodeLogEvent event : bridge.logs) {
+            if (event.getLevel() == LogLevel.ERROR
+                    && event.getErrorCode() == QrcodeResults.QrcodeErrorCode.ERROR_INTERNAL
+                    && "QrcodeResults.parseResult".equals(event.getOperation())
+                    && event.getDetectorId() == 0L
+                    && event.getResultId() == 0L
+                    && event.getMessage().contains("IllegalStateException")) {
                 foundErrorLog = true;
                 break;
             }
@@ -709,5 +711,121 @@ public class QrcodeDetectorTest {
             assertEquals(0, raceBridge.decodeCallCount.get());
             assertEquals(Collections.singletonList(302L), raceBridge.releasedDetectors);
         }
+    }
+
+    @Test
+    public void qrcodeLogEventStoresFieldsNormalizesNullsAndImplementsValueEquality() {
+        QrcodeLogEvent event = new QrcodeLogEvent(
+                LogLevel.DEBUG,
+                QrcodeResults.QrcodeErrorCode.OK,
+                "zzt_qrcode_detect_and_decode_pixels",
+                "decoded 1 code",
+                0x8000000000000001L,
+                -1L
+        );
+        assertEquals(LogLevel.DEBUG, event.getLevel());
+        assertEquals(QrcodeResults.QrcodeErrorCode.OK, event.getErrorCode());
+        assertEquals("zzt_qrcode_detect_and_decode_pixels", event.getOperation());
+        assertEquals("decoded 1 code", event.getMessage());
+        assertEquals(0x8000000000000001L, event.getDetectorId());
+        assertEquals(-1L, event.getResultId());
+
+        QrcodeLogEvent equalEvent = new QrcodeLogEvent(
+                LogLevel.DEBUG,
+                QrcodeResults.QrcodeErrorCode.OK,
+                "zzt_qrcode_detect_and_decode_pixels",
+                "decoded 1 code",
+                0x8000000000000001L,
+                -1L
+        );
+        assertEquals(event, equalEvent);
+        assertEquals(event.hashCode(), equalEvent.hashCode());
+        assertTrue(event.toString().contains("zzt_qrcode_detect_and_decode_pixels"));
+
+        QrcodeLogEvent differentId = new QrcodeLogEvent(
+                LogLevel.DEBUG,
+                QrcodeResults.QrcodeErrorCode.OK,
+                "zzt_qrcode_detect_and_decode_pixels",
+                "decoded 1 code",
+                0L,
+                -1L
+        );
+        assertNotEquals(event, differentId);
+        assertFalse(event.equals(null));
+
+        QrcodeLogEvent normalized = new QrcodeLogEvent(LogLevel.WARN, null, null, null, 0L, 0L);
+        assertEquals(LogLevel.WARN, normalized.getLevel());
+        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_UNKNOWN, normalized.getErrorCode());
+        assertEquals("", normalized.getOperation());
+        assertEquals("", normalized.getMessage());
+        assertEquals(0L, normalized.getDetectorId());
+        assertEquals(0L, normalized.getResultId());
+
+        try {
+            new QrcodeLogEvent(null, QrcodeResults.QrcodeErrorCode.OK, "op", "msg", 0L, 0L);
+            fail("Expected NullPointerException for null level");
+        } catch (NullPointerException expected) {
+            assertEquals("level", expected.getMessage());
+        }
+    }
+
+    @Test
+    public void qrcodeErrorCodeFromValueMapsUnknownCodesToErrorUnknown() {
+        assertEquals(QrcodeResults.QrcodeErrorCode.OK, QrcodeResults.QrcodeErrorCode.fromValue(0));
+        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE, QrcodeResults.QrcodeErrorCode.fromValue(-1));
+        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_UNKNOWN, QrcodeResults.QrcodeErrorCode.fromValue(-999));
+    }
+
+    @Test
+    public void managedErrorAndClosedHandleLogsEmitStructuredEvents() {
+        FakeNativeBridge bridge = new FakeNativeBridge();
+        QrcodeDetector detector = new QrcodeDetector(bridge, Runnable::run);
+
+        bridge.decodeRuntimeException = new IllegalStateException("native boom");
+        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INTERNAL,
+                detector.detectQRCodeSync(new byte[]{1, 2}).errorCode);
+        bridge.decodeRuntimeException = null;
+
+        bridge.resultSize = -3;
+        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INTERNAL,
+                detector.detectQRCodeSync("/tmp/neg.png").errorCode);
+        bridge.resultSize = 0;
+
+        detector.close();
+        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE,
+                detector.detectQRCodeSync("/tmp/closed.png").errorCode);
+        detector.detectQRCode(new byte[]{1}, InputOwnership.COPY, results -> {});
+
+        assertEquals(4, bridge.logs.size());
+
+        QrcodeLogEvent decodeEx = bridge.logs.get(0);
+        assertEquals(LogLevel.ERROR, decodeEx.getLevel());
+        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INTERNAL, decodeEx.getErrorCode());
+        assertEquals("detectQRCodeSync(byte[])", decodeEx.getOperation());
+        assertEquals(0L, decodeEx.getDetectorId());
+        assertEquals(0L, decodeEx.getResultId());
+        assertTrue(decodeEx.getMessage().contains("IllegalStateException"));
+
+        QrcodeLogEvent negSize = bridge.logs.get(1);
+        assertEquals(LogLevel.ERROR, negSize.getLevel());
+        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INTERNAL, negSize.getErrorCode());
+        assertEquals("QrcodeResults.parseResult", negSize.getOperation());
+        assertEquals(0L, negSize.getDetectorId());
+        assertEquals(0L, negSize.getResultId());
+        assertTrue(negSize.getMessage().contains("-3"));
+
+        QrcodeLogEvent closedSync = bridge.logs.get(2);
+        assertEquals(LogLevel.WARN, closedSync.getLevel());
+        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE, closedSync.getErrorCode());
+        assertEquals("detectQRCodeSync(path)", closedSync.getOperation());
+        assertEquals(0L, closedSync.getDetectorId());
+        assertEquals(0L, closedSync.getResultId());
+
+        QrcodeLogEvent closedCopy = bridge.logs.get(3);
+        assertEquals(LogLevel.WARN, closedCopy.getLevel());
+        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE, closedCopy.getErrorCode());
+        assertEquals("detectQRCode", closedCopy.getOperation());
+        assertEquals(0L, closedCopy.getDetectorId());
+        assertEquals(0L, closedCopy.getResultId());
     }
 }

@@ -12,6 +12,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 @RunWith(AndroidJUnit4.class)
@@ -27,8 +29,9 @@ public class ExampleInstrumentedTest {
     @Test
     public void directListenerReceivesInvalidHandleSynchronouslyAndDisables() {
         AtomicInteger callbacks = new AtomicInteger();
-        QrcodeLogCallback callback = (level, message) -> {
-            assertEquals(LogLevel.WARN, level);
+        AtomicReference<QrcodeLogEvent> capturedEvent = new AtomicReference<>();
+        QrcodeLogCallback callback = event -> {
+            capturedEvent.compareAndSet(null, event);
             callbacks.incrementAndGet();
         };
 
@@ -36,6 +39,14 @@ public class ExampleInstrumentedTest {
         QrcodeLog.add(callback);
         NativeLib.detectAndDecodePixels(0L, new byte[]{0}, 0, 1, 1, 1);
         assertEquals(1, callbacks.get());
+
+        QrcodeLogEvent event = capturedEvent.get();
+        assertNotNull(event);
+        assertEquals(LogLevel.WARN, event.getLevel());
+        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE, event.getErrorCode());
+        assertEquals("zzt_qrcode_detect_and_decode_pixels", event.getOperation());
+        assertEquals(0L, event.getDetectorId());
+        assertEquals(0L, event.getResultId());
 
         QrcodeLog.remove(callback);
         NativeLib.detectAndDecodePixels(0L, new byte[]{0}, 0, 1, 1, 1);
@@ -51,18 +62,24 @@ public class ExampleInstrumentedTest {
         CountDownLatch emitterFinished = new CountDownLatch(1);
         CountDownLatch removerFinished = new CountDownLatch(1);
         AtomicInteger callbacks = new AtomicInteger();
+        AtomicReference<QrcodeLogEvent> capturedEvent = new AtomicReference<>();
+        AtomicReference<Throwable> callbackFailure = new AtomicReference<>();
         AtomicReference<QrcodeLogCallback> callbackRef = new AtomicReference<>();
 
-        QrcodeLogCallback callback = (level, message) -> {
+        QrcodeLogCallback callback = event -> {
+            capturedEvent.compareAndSet(null, event);
             callbacks.incrementAndGet();
             callbackEntered.countDown();
             try {
-                assertTrue(permitReentrantRemoval.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+                if (!permitReentrantRemoval.await(TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                    callbackFailure.compareAndSet(null, new AssertionError("Timed out waiting for reentrant removal"));
+                    return;
+                }
                 QrcodeLog.remove(callbackRef.get());
                 reentrantRemovalReturned.countDown();
             } catch (InterruptedException exception) {
                 Thread.currentThread().interrupt();
-                throw new AssertionError(exception);
+                callbackFailure.compareAndSet(null, new AssertionError(exception));
             }
         };
         callbackRef.set(callback);
@@ -88,7 +105,16 @@ public class ExampleInstrumentedTest {
         assertTrue(reentrantRemovalReturned.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
         assertTrue(emitterFinished.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
         assertTrue(removerFinished.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+        assertNull(callbackFailure.get());
         assertEquals(1, callbacks.get());
+
+        QrcodeLogEvent event = capturedEvent.get();
+        assertNotNull(event);
+        assertEquals(LogLevel.WARN, event.getLevel());
+        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE, event.getErrorCode());
+        assertEquals("zzt_qrcode_detect_and_decode_pixels", event.getOperation());
+        assertEquals(0L, event.getDetectorId());
+        assertEquals(0L, event.getResultId());
 
         NativeLib.detectAndDecodePixels(0L, new byte[]{0}, 0, 1, 1, 1);
         assertEquals(1, callbacks.get());

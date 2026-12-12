@@ -6,8 +6,10 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
@@ -21,20 +23,26 @@ class ExampleInstrumentedTest {
 
     @Test
     fun directListenerReceivesInvalidHandleSynchronouslyAndDisables() {
-        val callbacks = AtomicInteger()
-        val callback = QrcodeLogCallback { level, _ ->
-            assertEquals(LogLevel.WARN, level)
-            callbacks.incrementAndGet()
+        val events = CopyOnWriteArrayList<QrcodeLogEvent>()
+        val callback = QrcodeLogCallback { event ->
+            events.add(event)
         }
 
         assertEquals(0, QrcodeLog.setMinimumLevel(LogLevel.WARN))
         QrcodeLog.add(callback)
         NativeLib.detectAndDecodePixels(0L, byteArrayOf(0), 0, 1, 1, 1)
-        assertEquals(1, callbacks.get())
+        assertEquals(1, events.size)
+        val event = events[0]
+        assertEquals(LogLevel.WARN, event.level)
+        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE, event.errorCode)
+        assertEquals("zzt_qrcode_detect_and_decode_pixels", event.operation)
+        assertEquals(0L, event.detectorId)
+        assertEquals(0L, event.resultId)
+        assertTrue(event.message.isNotEmpty())
 
         QrcodeLog.remove(callback)
         NativeLib.detectAndDecodePixels(0L, byteArrayOf(0), 0, 1, 1, 1)
-        assertEquals(1, callbacks.get())
+        assertEquals(1, events.size)
     }
 
     @Test
@@ -45,18 +53,22 @@ class ExampleInstrumentedTest {
         val removalStarted = CountDownLatch(1)
         val emitterFinished = CountDownLatch(1)
         val removerFinished = CountDownLatch(1)
+        val awaitSucceeded = AtomicBoolean(false)
         val callbacks = AtomicInteger()
+        val capturedEvent = AtomicReference<QrcodeLogEvent>()
         val callbackRef = AtomicReference<QrcodeLogCallback>()
-        val callback = QrcodeLogCallback { _, _ ->
+        val callback = QrcodeLogCallback { event ->
+            capturedEvent.compareAndSet(null, event)
             callbacks.incrementAndGet()
             callbackEntered.countDown()
             try {
-                assertTrue(permitReentrantRemoval.await(TIMEOUT_SECONDS, TimeUnit.SECONDS))
-                QrcodeLog.remove(callbackRef.get())
-                reentrantRemovalReturned.countDown()
+                if (permitReentrantRemoval.await(TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                    awaitSucceeded.set(true)
+                    QrcodeLog.remove(callbackRef.get())
+                    reentrantRemovalReturned.countDown()
+                }
             } catch (exception: InterruptedException) {
                 Thread.currentThread().interrupt()
-                throw AssertionError(exception)
             }
         }
         callbackRef.set(callback)
@@ -82,7 +94,14 @@ class ExampleInstrumentedTest {
         assertTrue(reentrantRemovalReturned.await(TIMEOUT_SECONDS, TimeUnit.SECONDS))
         assertTrue(emitterFinished.await(TIMEOUT_SECONDS, TimeUnit.SECONDS))
         assertTrue(removerFinished.await(TIMEOUT_SECONDS, TimeUnit.SECONDS))
+        assertTrue(awaitSucceeded.get())
         assertEquals(1, callbacks.get())
+        val event = capturedEvent.get()
+        assertEquals(LogLevel.WARN, event.level)
+        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE, event.errorCode)
+        assertEquals("zzt_qrcode_detect_and_decode_pixels", event.operation)
+        assertEquals(0L, event.detectorId)
+        assertEquals(0L, event.resultId)
 
         NativeLib.detectAndDecodePixels(0L, byteArrayOf(0), 0, 1, 1, 1)
         assertEquals(1, callbacks.get())

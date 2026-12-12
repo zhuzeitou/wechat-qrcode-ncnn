@@ -4,9 +4,9 @@ import android.os.Handler
 import android.os.Looper
 
 /**
- * Callback interface for QR code library log messages.
+ * Callback interface for QR code library and managed wrapper log events.
  *
- * Register an instance via [QrcodeLog.add] to receive native log messages
+ * Register an instance via [QrcodeLog.add] to receive log events
  * on the calling thread, or via [QrcodeLog.addMainThread] for guaranteed
  * main-thread dispatch.
  *
@@ -16,12 +16,11 @@ import android.os.Looper
  */
 fun interface QrcodeLogCallback {
     /**
-     * Called when the native QR code library emits a log message.
+     * Called when the native QR code library or managed wrapper emits a log event.
      *
-     * @param level   Log severity.
-     * @param message Log message text.
+     * @param event Structured log event.
      */
-    fun onLog(level: LogLevel, message: String)
+    fun onLog(event: QrcodeLogEvent)
 }
 
 /**
@@ -154,23 +153,46 @@ object QrcodeLog {
         }
     }
 
-    internal fun logManaged(level: LogLevel, message: String) {
+    internal fun logManaged(
+        level: LogLevel,
+        errorCode: QrcodeResults.QrcodeErrorCode,
+        operation: String,
+        message: String
+    ) {
         synchronized(lock) {
             if ((listeners.isEmpty() && mainThreadListeners.isEmpty()) || level.nativeValue < desiredLevel) {
                 return
             }
         }
-        dispatch(level.nativeValue, message)
+        dispatchEvent(QrcodeLogEvent(level, errorCode, operation, message, 0L, 0L))
     }
 
-    internal fun dispatch(level: Int, message: String) {
+    internal fun dispatch(
+        level: Int,
+        errorCode: Int,
+        detectorId: Long,
+        resultId: Long,
+        operation: String?,
+        message: String?
+    ) {
         val logLevel = LogLevel.fromNativeValue(level) ?: return
+        val event = QrcodeLogEvent(
+            level = logLevel,
+            errorCode = QrcodeResults.QrcodeErrorCode.fromValue(errorCode),
+            operation = operation ?: "",
+            message = message ?: "",
+            detectorId = detectorId,
+            resultId = resultId
+        )
+        dispatchEvent(event)
+    }
 
+    private fun dispatchEvent(event: QrcodeLogEvent) {
         dispatching.set(true)
         try {
             for (cb in listeners) {
                 try {
-                    cb.onLog(logLevel, message)
+                    cb.onLog(event)
                 } catch (_: Throwable) {
                     // Logging must not alter native QR operation.
                 }
@@ -180,7 +202,7 @@ object QrcodeLog {
                 val task = Runnable {
                     for (entry in snapshot) {
                         try {
-                            (entry as QrcodeLogCallback).onLog(logLevel, message)
+                            (entry as QrcodeLogCallback).onLog(event)
                         } catch (_: Throwable) {
                             // Logging must not alter native QR operation.
                         }

@@ -22,10 +22,9 @@ package xyz.zhuzeitou.qrcode;
 public interface QrcodeLogCallback {
 
     /**
-     * Called when a log message is dispatched from the native library.
+     * Called when a structured log event is dispatched from the native or managed QR code library.
      *
-     * @param level   The log severity.
-     * @param message The log message content.
+     * @param event The structured log event.
      */
-    void onLog(LogLevel level, String message);
+    void onLog(QrcodeLogEvent event);
 }

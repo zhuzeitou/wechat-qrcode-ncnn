@@ -11,6 +11,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -37,7 +38,7 @@ class QrcodeDetectorTest {
         val releasedDetectors = CopyOnWriteArrayList<Long>()
         val releasedResults = CopyOnWriteArrayList<Long>()
         val decodeCallCount = AtomicInteger(0)
-        val logs = CopyOnWriteArrayList<Pair<LogLevel, String>>()
+        val logs = CopyOnWriteArrayList<QrcodeLogEvent>()
 
         var nextResultHandle = AtomicLong(1000L)
         var onDetectPath: (Long, String) -> Long = { _, _ -> nextResultHandle.incrementAndGet() }
@@ -106,8 +107,13 @@ class QrcodeDetectorTest {
 
         override fun getLastError(): Int = lastErrorCode
 
-        override fun log(level: LogLevel, message: String) {
-            logs.add(level to message)
+        override fun log(
+            level: LogLevel,
+            errorCode: QrcodeResults.QrcodeErrorCode,
+            operation: String,
+            message: String
+        ) {
+            logs.add(QrcodeLogEvent(level, errorCode, operation, message, 0L, 0L))
         }
     }
 
@@ -145,6 +151,17 @@ class QrcodeDetectorTest {
         assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE, dataResult.errorCode)
         assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE, pixelResult.errorCode)
         assertEquals(0, bridge.decodeCallCount.get())
+        assertEquals(3, bridge.logs.size)
+        assertEquals(
+            listOf("detectQRCodeSync(path)", "detectQRCodeSync(ByteArray)", "detectQRCodeSync(pixels)"),
+            bridge.logs.map { it.operation }
+        )
+        bridge.logs.forEach { event ->
+            assertEquals(LogLevel.WARN, event.level)
+            assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE, event.errorCode)
+            assertEquals(0L, event.detectorId)
+            assertEquals(0L, event.resultId)
+        }
     }
 
     @Test
@@ -199,8 +216,13 @@ class QrcodeDetectorTest {
         assertEquals(expectedReleasedHandles, bridge.releasedDetectors)
         assertEquals(0, bridge.decodeCallCount.get())
         assertTrue(
-            bridge.logs.any { (level, msg) ->
-                level == LogLevel.ERROR && msg.contains(expectedErrorCode.name)
+            bridge.logs.any { event ->
+                event.level == LogLevel.ERROR &&
+                    event.errorCode == expectedErrorCode &&
+                    event.operation == "QrcodeDetector.init" &&
+                    event.detectorId == 0L &&
+                    event.resultId == 0L &&
+                    event.message.contains(expectedErrorCode.name)
             }
         )
     }
@@ -295,8 +317,13 @@ class QrcodeDetectorTest {
         assertNull(res.qrcodeResults)
         assertEquals(listOf(1001L), bridge.releasedResults)
         assertTrue(
-            bridge.logs.any { (level, msg) ->
-                level == LogLevel.ERROR && msg.contains("IllegalStateException")
+            bridge.logs.any { event ->
+                event.level == LogLevel.ERROR &&
+                    event.errorCode == QrcodeResults.QrcodeErrorCode.ERROR_INTERNAL &&
+                    event.operation == "QrcodeResults.parseResult" &&
+                    event.detectorId == 0L &&
+                    event.resultId == 0L &&
+                    event.message.contains("IllegalStateException")
             }
         )
     }
@@ -405,6 +432,16 @@ class QrcodeDetectorTest {
         bridge.onGetResultSize = { -1 }
         val negRes = detector.detectQRCodeSync(byteArrayOf(9, 8, 7))
         assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INTERNAL, negRes.errorCode)
+        assertTrue(
+            bridge.logs.any { event ->
+                event.level == LogLevel.ERROR &&
+                    event.errorCode == QrcodeResults.QrcodeErrorCode.ERROR_INTERNAL &&
+                    event.operation == "QrcodeResults.parseResult" &&
+                    event.detectorId == 0L &&
+                    event.resultId == 0L &&
+                    event.message.contains("-1")
+            }
+        )
 
         bridge.lastErrorCode = QrcodeResults.QrcodeErrorCode.ERROR_DECODE_FAILED.value
         val errRes = detector.detectQRCodeSync(byteArrayOf(9, 8, 7))
@@ -849,5 +886,50 @@ class QrcodeDetectorTest {
             assertEquals(0, bridge.decodeCallCount.get())
             assertTrue(bridge.logs.isEmpty())
         }
+    }
+
+    @Test
+    fun qrcodeLogEventStoresFieldsAndSupportsValueEquality() {
+        val event = QrcodeLogEvent(
+            level = LogLevel.DEBUG,
+            errorCode = QrcodeResults.QrcodeErrorCode.ERROR_DECODE_FAILED,
+            operation = "zzt_qrcode_detect_and_decode_data",
+            message = "decode failed",
+            detectorId = Long.MIN_VALUE,
+            resultId = -1L
+        )
+        assertEquals(LogLevel.DEBUG, event.level)
+        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_DECODE_FAILED, event.errorCode)
+        assertEquals("zzt_qrcode_detect_and_decode_data", event.operation)
+        assertEquals("decode failed", event.message)
+        assertEquals(Long.MIN_VALUE, event.detectorId)
+        assertEquals(-1L, event.resultId)
+
+        val identical = QrcodeLogEvent(
+            level = LogLevel.DEBUG,
+            errorCode = QrcodeResults.QrcodeErrorCode.ERROR_DECODE_FAILED,
+            operation = "zzt_qrcode_detect_and_decode_data",
+            message = "decode failed",
+            detectorId = Long.MIN_VALUE,
+            resultId = -1L
+        )
+        val different = event.copy(resultId = 0L)
+
+        assertEquals(event, identical)
+        assertEquals(event.hashCode(), identical.hashCode())
+        assertNotEquals(event, different)
+        assertTrue(event.toString().contains("zzt_qrcode_detect_and_decode_data"))
+    }
+
+    @Test
+    fun unknownNativeErrorCodeMapsToErrorUnknown() {
+        assertEquals(
+            QrcodeResults.QrcodeErrorCode.ERROR_UNKNOWN,
+            QrcodeResults.QrcodeErrorCode.fromValue(-999)
+        )
+        assertEquals(
+            QrcodeResults.QrcodeErrorCode.OK,
+            QrcodeResults.QrcodeErrorCode.fromValue(0)
+        )
     }
 }
