@@ -187,19 +187,32 @@ namespace ZZT.QRCode
             }
         }
 
+        internal static bool ValidatePixelBuffer(int pixelLength, PixelFormat format, int width, int height,
+            int stride, out int rowBytes, out int exactStride)
+        {
+            rowBytes = exactStride = 0;
+            if (pixelLength <= 0 || width <= 0 || height <= 0 || stride < 0) return false;
+
+            int bpp = GetBpp(format);
+            if (bpp <= 0) return false;
+
+            ulong minRowBytes = (ulong)width * (ulong)bpp;
+            if (stride > 0 && (ulong)stride < minRowBytes) return false;
+
+            // The final row need not include padding. Check the full span before narrowing.
+            ulong effectiveStride = stride == 0 ? minRowBytes : (ulong)stride;
+            ulong expectedPixelBytes = effectiveStride * (ulong)(height - 1) + minRowBytes;
+            if ((ulong)pixelLength < expectedPixelBytes) return false;
+
+            rowBytes = (int)minRowBytes;
+            exactStride = (int)effectiveStride;
+            return true;
+        }
+
         private QrcodeResults DetectAndDecodeInternal(Span<byte> pixels, PixelFormat format, int width,
             int height, int stride, bool flipVertical = false)
         {
-            if (pixels.IsEmpty || width <= 0 || height <= 0)
-            {
-                return QrcodeResults.FromErrorCode(QrcodeResults.ErrorCode.ErrorInvalidArgument);
-            }
-
-            int rowBytes = width * GetBpp(format);
-            int exactStride = stride <= 0 ? rowBytes : stride;
-            int pixelBytes = pixels.Length;
-            int expectedPixelBytes = exactStride * (height - 1) + rowBytes;
-            if (pixelBytes < expectedPixelBytes)
+            if (!ValidatePixelBuffer(pixels.Length, format, width, height, stride, out int rowBytes, out int exactStride))
             {
                 return QrcodeResults.FromErrorCode(QrcodeResults.ErrorCode.ErrorInvalidArgument);
             }
