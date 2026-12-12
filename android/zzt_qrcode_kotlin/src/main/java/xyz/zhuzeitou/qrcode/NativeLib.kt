@@ -6,6 +6,7 @@ internal object NativeLib {
     }
 
     @JvmStatic external fun createDetector(): Long
+    @JvmStatic external fun createDetectorWithOptions(loggerHandle: Long, logFlags: Int): Long
     @JvmStatic external fun releaseDetector(nativeDetector: Long)
     @JvmStatic external fun detectAndDecodePath(nativeDetector: Long, path: String): Long
     @JvmStatic external fun detectAndDecodeData(nativeDetector: Long, data: ByteArray): Long
@@ -16,13 +17,16 @@ internal object NativeLib {
     @JvmStatic external fun getResultText(nativeResult: Long, index: Int): String?
     @JvmStatic external fun getResultPoints(nativeResult: Long, index: Int): Array<FloatArray>?
     @JvmStatic external fun getLastError(): Int
-
-    @JvmStatic
-    external fun configureLogSink(enabled: Boolean, minLevel: Int): Int
+    @JvmStatic external fun createLogger(outHandle: LongArray): Int
+    @JvmStatic external fun releaseLogger(loggerHandle: Long): Int
+    @JvmStatic external fun addLogSink(loggerHandle: Long, sink: Any, lifetimeToken: Long, minLevel: Int, outSinkId: LongArray): Int
+    @JvmStatic external fun removeLogSink(loggerHandle: Long, sinkId: Long): Int
+    @JvmStatic external fun setLogSinkLevel(loggerHandle: Long, sinkId: Long, minLevel: Int): Int
 
     /** The only JNI-facing managed logging entry point. */
     @JvmStatic
     fun dispatchLog(
+        sink: Any?,
         level: Int,
         errorCode: Int,
         detectorId: Long,
@@ -30,6 +34,19 @@ internal object NativeLib {
         operation: String?,
         message: String?
     ) {
-        QrcodeLog.runtimeSink.dispatchFromNative(level, errorCode, detectorId, resultId, operation, message)
+        (sink as? ManagedLogSink)?.dispatchFromNative(
+            level,
+            errorCode,
+            detectorId,
+            resultId,
+            operation,
+            message
+        )
+    }
+
+    /** JNI-facing native sink destruction notification. */
+    @JvmStatic
+    fun onLogSinkDestroyed(sink: Any?, lifetimeToken: Long) {
+        (sink as? ManagedLogSink)?.onNativeSinkDestroyed(lifetimeToken)
     }
 }

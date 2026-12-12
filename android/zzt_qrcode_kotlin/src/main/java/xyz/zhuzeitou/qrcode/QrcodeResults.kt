@@ -79,10 +79,15 @@ class QrcodeResults private constructor(
     companion object {
         @JvmStatic
         internal fun parseResult(result: Long, error: Int): QrcodeResults {
-            return parseResult(result, error, DefaultNativeBridge)
+            return parseResult(result, error, DefaultNativeBridge, ManagedLogRoute.RUNTIME_ONLY)
         }
 
-        internal fun parseResult(result: Long, error: Int, bridge: NativeBridge): QrcodeResults {
+        internal fun parseResult(
+            result: Long,
+            error: Int,
+            bridge: NativeBridge,
+            logRoute: ManagedLogRoute = ManagedLogRoute.RUNTIME_ONLY
+        ): QrcodeResults {
             var currentError = error
             try {
                 if (currentError != QrcodeErrorCode.OK.value) {
@@ -95,7 +100,8 @@ class QrcodeResults private constructor(
                     return fromError(QrcodeErrorCode.fromValue(currentError))
                 }
                 if (size < 0) {
-                    bridge.log(
+                    logRoute.log(
+                        bridge,
                         LogLevel.ERROR,
                         QrcodeErrorCode.ERROR_INTERNAL,
                         "QrcodeResults.parseResult",
@@ -136,7 +142,8 @@ class QrcodeResults private constructor(
 
                 return fromResult(results)
             } catch (e: Exception) {
-                bridge.log(
+                logRoute.log(
+                    bridge,
                     LogLevel.ERROR,
                     QrcodeErrorCode.ERROR_INTERNAL,
                     "QrcodeResults.parseResult",

@@ -11,6 +11,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -25,6 +26,7 @@ import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -35,12 +37,22 @@ class QrcodeDetectorTest {
         private val initialDetectorHandle: Long = 101L,
         initialErrorCode: Int = QrcodeResults.QrcodeErrorCode.OK.value
     ) : NativeBridge {
+        private data class SinkEntry(val loggerHandle: Long, val sink: ManagedLogSink, val token: Long, var level: Int)
+
+        private val sinkLock = Any()
+        private val loggerSinks = LinkedHashMap<Long, SinkEntry>()
+        private var nextSinkId = 1L
+        val nextLoggerHandle = AtomicLong(400L)
+
+        val createdWithOptions = CopyOnWriteArrayList<Pair<Long, Int>>()
         val releasedDetectors = CopyOnWriteArrayList<Long>()
         val releasedResults = CopyOnWriteArrayList<Long>()
+        val releasedLoggers = CopyOnWriteArrayList<Long>()
         val decodeCallCount = AtomicInteger(0)
         val logs = CopyOnWriteArrayList<QrcodeLogEvent>()
 
         var nextResultHandle = AtomicLong(1000L)
+        var onCreateDetectorWithOptions: (Long, Int) -> Long = { _, _ -> initialDetectorHandle }
         var onDetectPath: (Long, String) -> Long = { _, _ -> nextResultHandle.incrementAndGet() }
         var onDetectData: (Long, ByteArray) -> Long = { _, _ -> nextResultHandle.incrementAndGet() }
         var onDetectPixelsByte: (Long, ByteArray, Int, Int, Int, Int) -> Long =
@@ -54,6 +66,11 @@ class QrcodeDetectorTest {
         var onGetResultPoints: (Long, Int) -> Array<FloatArray>? = { _, _ -> emptyArray() }
 
         override fun createDetector(): Long = initialDetectorHandle
+
+        override fun createDetectorWithOptions(loggerHandle: Long, logFlags: Int): Long {
+            createdWithOptions.add(loggerHandle to logFlags)
+            return onCreateDetectorWithOptions(loggerHandle, logFlags)
+        }
 
         override fun releaseDetector(nativeDetector: Long) {
             releasedDetectors.add(nativeDetector)
@@ -107,6 +124,70 @@ class QrcodeDetectorTest {
 
         override fun getLastError(): Int = lastErrorCode
 
+        override fun createLogger(outHandle: LongArray): Int {
+            outHandle[0] = nextLoggerHandle.incrementAndGet()
+            return 0
+        }
+
+        override fun releaseLogger(loggerHandle: Long): Int {
+            releasedLoggers.add(loggerHandle)
+            return 0
+        }
+
+        override fun addLogSink(
+            loggerHandle: Long,
+            sink: Any,
+            lifetimeToken: Long,
+            minLevel: Int,
+            outSinkId: LongArray
+        ): Int {
+            synchronized(sinkLock) {
+                val id = nextSinkId++
+                loggerSinks[id] = SinkEntry(loggerHandle, sink as ManagedLogSink, lifetimeToken, minLevel)
+                outSinkId[0] = id
+            }
+            return 0
+        }
+
+        override fun removeLogSink(loggerHandle: Long, sinkId: Long): Int {
+            val removed = synchronized(sinkLock) { loggerSinks.remove(sinkId) }
+                ?: return QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE.value
+            removed.sink.onNativeSinkDestroyed(removed.token)
+            return 0
+        }
+
+        override fun setLogSinkLevel(loggerHandle: Long, sinkId: Long, minLevel: Int): Int {
+            synchronized(sinkLock) {
+                val entry = loggerSinks[sinkId]
+                    ?: return QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE.value
+                entry.level = minLevel
+            }
+            return 0
+        }
+
+        fun emitToLogger(
+            loggerHandle: Long,
+            level: LogLevel,
+            errorCode: QrcodeResults.QrcodeErrorCode,
+            operation: String,
+            message: String,
+            detectorId: Long = 101L
+        ) {
+            val matching = synchronized(sinkLock) {
+                loggerSinks.values.filter { it.loggerHandle == loggerHandle && level.nativeValue >= it.level }
+            }
+            for (entry in matching) {
+                entry.sink.dispatchFromNative(
+                    level.nativeValue,
+                    errorCode.value,
+                    detectorId,
+                    0L,
+                    operation,
+                    message
+                )
+            }
+        }
+
         override fun log(
             level: LogLevel,
             errorCode: QrcodeResults.QrcodeErrorCode,
@@ -114,6 +195,14 @@ class QrcodeDetectorTest {
             message: String
         ) {
             logs.add(QrcodeLogEvent(level, errorCode, operation, message, 0L, 0L))
+        }
+    }
+
+    private class DirectMainThreadDispatcher : MainThreadDispatcher {
+        override fun isMainThread(): Boolean = true
+        override fun post(task: Runnable): Boolean {
+            task.run()
+            return true
         }
     }
 
@@ -885,6 +974,205 @@ class QrcodeDetectorTest {
             }
             assertEquals(0, bridge.decodeCallCount.get())
             assertTrue(bridge.logs.isEmpty())
+        }
+    }
+
+    @Test
+    fun detectorOptionsAndManagedLogRouteIsolateAndPropagateWithoutRuntimeFallback() {
+        val defaults = QrcodeDetectorOptions()
+        assertNull(defaults.logger)
+        assertFalse(defaults.propagateToRuntime)
+
+        val bridge = FakeNativeBridge()
+        val dispatcher = DirectMainThreadDispatcher()
+        val isolatedLogger = QrcodeLogger(LogLevel.WARN, bridge, dispatcher)
+        val isolatedEvents = CopyOnWriteArrayList<QrcodeLogEvent>()
+        isolatedLogger.add { isolatedEvents.add(it) }
+
+        bridge.onGetResultSize = { -1 }
+        val isolated = QrcodeDetector(
+            bridge,
+            Executor { it.run() },
+            options = QrcodeDetectorOptions(isolatedLogger, propagateToRuntime = false)
+        )
+        assertEquals(listOf(401L to 0), bridge.createdWithOptions.toList())
+
+        // parseResult negative size & closed-handle decode & closed COPY snapshot route to custom logger only.
+        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INTERNAL, isolated.detectQRCodeSync("/tmp/a.png").errorCode)
+        isolated.close()
+        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE, isolated.detectQRCodeSync("/tmp/b.png").errorCode)
+        assertEquals(
+            QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE,
+            awaitCallback { cb -> isolated.detectQRCode(byteArrayOf(1, 2), InputOwnership.COPY, cb) }.errorCode
+        )
+        assertTrue(bridge.logs.isEmpty())
+        assertEquals(
+            listOf("QrcodeResults.parseResult", "detectQRCodeSync(path)", "detectQRCode"),
+            isolatedEvents.map { it.operation }
+        )
+
+        // Closing the custom logger never falls back to runtime for the existing detector.
+        isolatedLogger.close()
+        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE, isolated.detectQRCodeSync("/tmp/c.png").errorCode)
+        assertTrue(bridge.logs.isEmpty())
+
+        // propagateToRuntime = true delivers to custom logger first, then runtime bridge.log.
+        val propagatedLogger = QrcodeLogger(LogLevel.WARN, bridge, dispatcher)
+        val order = CopyOnWriteArrayList<String>()
+        propagatedLogger.add { order.add("custom:${it.operation}") }
+        val propagated = QrcodeDetector(
+            bridge,
+            options = QrcodeDetectorOptions(propagatedLogger, propagateToRuntime = true)
+        )
+        assertEquals(402L to 1, bridge.createdWithOptions.last())
+        propagated.close()
+        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE, propagated.detectQRCodeSync("/tmp/d.png").errorCode)
+        assertEquals(listOf("custom:detectQRCodeSync(path)"), order.toList())
+        assertEquals(1, bridge.logs.size)
+        assertEquals("detectQRCodeSync(path)", bridge.logs[0].operation)
+
+        propagatedLogger.close()
+        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE, propagated.detectQRCodeSync("/tmp/e.png").errorCode)
+        assertEquals(1, order.size)
+        assertEquals(2, bridge.logs.size)
+    }
+
+    @Test
+    fun sharedLoggerAndClosedLoggerRejectionRespectRouteAndNeverFallBackToRuntime() {
+        val bridge = FakeNativeBridge()
+        val logger = QrcodeLogger(LogLevel.INFO, bridge, DirectMainThreadDispatcher())
+        val d1 = QrcodeDetector(bridge, options = QrcodeDetectorOptions(logger))
+        val d2 = QrcodeDetector(bridge, options = QrcodeDetectorOptions(logger))
+        assertEquals(listOf(401L to 0, 401L to 0), bridge.createdWithOptions.toList())
+
+        d1.close()
+        assertTrue(bridge.releasedLoggers.isEmpty())
+        logger.close()
+        assertEquals(listOf(401L), bridge.releasedLoggers.toList())
+
+        // Existing d2 keeps working silently without falling back to runtime even when closed.
+        assertEquals(QrcodeResults.QrcodeErrorCode.OK, d2.detectQRCodeSync("/tmp/ok.png").errorCode)
+        d2.close()
+        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE, d2.detectQRCodeSync("/tmp/closed.png").errorCode)
+        assertTrue(bridge.logs.isEmpty())
+
+        // New detector with closed logger throws ERROR_INVALID_HANDLE without calling createDetectorWithOptions.
+        try {
+            QrcodeDetector(bridge, options = QrcodeDetectorOptions(logger, propagateToRuntime = false))
+            fail("Expected QrcodeInitializationException")
+        } catch (expected: QrcodeInitializationException) {
+            assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE, expected.errorCode)
+        }
+        assertEquals(2, bridge.createdWithOptions.size)
+        assertTrue(bridge.logs.isEmpty())
+
+        try {
+            QrcodeDetector(bridge, options = QrcodeDetectorOptions(logger, propagateToRuntime = true))
+            fail("Expected QrcodeInitializationException")
+        } catch (expected: QrcodeInitializationException) {
+            assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE, expected.errorCode)
+        }
+        assertEquals(2, bridge.createdWithOptions.size)
+        assertEquals(1, bridge.logs.size)
+        assertEquals(LogLevel.ERROR, bridge.logs[0].level)
+        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE, bridge.logs[0].errorCode)
+        assertEquals("QrcodeDetector.init", bridge.logs[0].operation)
+    }
+
+    @Test
+    fun reentrantLoggerCloseInsideCreateDetectorCallbackDefersReleaseUntilBorrowEnds() {
+        val bridge = FakeNativeBridge()
+        val logger = QrcodeLogger(LogLevel.INFO, bridge, DirectMainThreadDispatcher())
+        val releasedInsideCreate = AtomicBoolean(true)
+        val events = CopyOnWriteArrayList<QrcodeLogEvent>()
+
+        logger.add { ev ->
+            events.add(ev)
+            logger.close()
+        }
+        bridge.onCreateDetectorWithOptions = { loggerHandle, _ ->
+            bridge.emitToLogger(
+                loggerHandle,
+                LogLevel.INFO,
+                QrcodeResults.QrcodeErrorCode.OK,
+                "zzt_qrcode_create_detector_with_options",
+                "detector created"
+            )
+            releasedInsideCreate.set(bridge.releasedLoggers.isNotEmpty())
+            101L
+        }
+
+        QrcodeDetector(bridge, options = QrcodeDetectorOptions(logger)).close()
+        assertFalse(releasedInsideCreate.get())
+        assertTrue(logger.isClosed)
+        assertEquals(1, events.size)
+        assertEquals(listOf(401L), bridge.releasedLoggers.toList())
+    }
+
+    @Test
+    fun concurrentLoggerCloseAndDetectorCreationRaceIsSafe() {
+        val bridge = FakeNativeBridge()
+        val logger = QrcodeLogger(LogLevel.WARN, bridge, DirectMainThreadDispatcher())
+        val enteredCreate = CountDownLatch(1)
+        val allowCreateReturn = CountDownLatch(1)
+        bridge.onCreateDetectorWithOptions = { _, _ ->
+            enteredCreate.countDown()
+            assertTrue(allowCreateReturn.await(5, TimeUnit.SECONDS))
+            202L
+        }
+
+        val creator = Thread {
+            QrcodeDetector(bridge, options = QrcodeDetectorOptions(logger)).close()
+        }
+        creator.start()
+        assertTrue(enteredCreate.await(5, TimeUnit.SECONDS))
+
+        val closer = Thread { logger.close() }
+        closer.start()
+        closer.join(5000)
+        assertFalse(closer.isAlive)
+        assertTrue(bridge.releasedLoggers.isEmpty())
+
+        allowCreateReturn.countDown()
+        creator.join(5000)
+        assertFalse(creator.isAlive)
+        assertEquals(listOf(401L), bridge.releasedLoggers.toList())
+
+        // Multi-round start-gated race between close() and QrcodeDetector(options).
+        bridge.onCreateDetectorWithOptions = { _, _ -> 303L }
+        repeat(12) {
+            val raceLogger = QrcodeLogger(LogLevel.WARN, bridge, DirectMainThreadDispatcher())
+            val expectedHandle = bridge.nextLoggerHandle.get()
+            val start = CountDownLatch(1)
+            val created = AtomicReference<QrcodeDetector>()
+            val initError = AtomicReference<QrcodeInitializationException>()
+
+            val tCreate = Thread {
+                start.await()
+                try {
+                    created.set(QrcodeDetector(bridge, options = QrcodeDetectorOptions(raceLogger)))
+                } catch (e: QrcodeInitializationException) {
+                    initError.set(e)
+                }
+            }
+            val tClose = Thread {
+                start.await()
+                raceLogger.close()
+            }
+            tCreate.start()
+            tClose.start()
+            start.countDown()
+            tCreate.join(5000)
+            tClose.join(5000)
+            assertFalse(tCreate.isAlive)
+            assertFalse(tClose.isAlive)
+
+            if (created.get() != null) {
+                created.get().close()
+            } else {
+                assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE, initError.get()?.errorCode)
+            }
+            assertEquals(1, bridge.releasedLoggers.count { it == expectedHandle })
         }
     }
 

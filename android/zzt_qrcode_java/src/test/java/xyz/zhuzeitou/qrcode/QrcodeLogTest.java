@@ -2,69 +2,161 @@ package xyz.zhuzeitou.qrcode;
 
 import org.junit.Test;
 
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 public class QrcodeLogTest {
 
-    private static final class ConfigureCall {
-        final boolean enabled;
-        final int minLevel;
+    private static final class SinkRecord {
+        final ManagedLogSink sink;
+        final long token;
+        final long loggerHandle;
+        int minLevel;
 
-        ConfigureCall(boolean enabled, int minLevel) {
-            this.enabled = enabled;
+        SinkRecord(ManagedLogSink sink, long token, long loggerHandle, int minLevel) {
+            this.sink = sink;
+            this.token = token;
+            this.loggerHandle = loggerHandle;
             this.minLevel = minLevel;
-        }
-
-        @Override
-        public boolean equals(Object other) {
-            if (this == other) return true;
-            if (!(other instanceof ConfigureCall)) return false;
-            ConfigureCall that = (ConfigureCall) other;
-            return enabled == that.enabled && minLevel == that.minLevel;
-        }
-
-        @Override
-        public int hashCode() {
-            return Objects.hash(enabled, minLevel);
-        }
-
-        @Override
-        public String toString() {
-            return "ConfigureCall{enabled=" + enabled + ", minLevel=" + minLevel + "}";
         }
     }
 
     private static final class FakeSinkBackend implements SinkBackend {
-        final List<ConfigureCall> calls = new ArrayList<>();
-        int nextError = 0;
-        Runnable onConfigure;
+        final Map<Long, SinkRecord> activeSinks = new HashMap<>();
+        final ArrayDeque<SinkRecord> pendingDestroy = new ArrayDeque<>();
+        long nextSinkId = 1L;
+        int addCalls;
+        int removeCalls;
+        int setLevelCalls;
+        int lastMinLevel = -1;
+        int nextAddError;
+        int nextRemoveError;
+        int nextSetLevelError;
+        boolean delayDestroyInCallback;
+        Runnable onAdd;
+        Runnable onRemove;
+        private int callbackDepth;
 
         @Override
-        public int configure(boolean enabled, int minLevel) {
-            calls.add(new ConfigureCall(enabled, minLevel));
-            if (onConfigure != null) {
-                onConfigure.run();
+        public int addSink(ManagedLogSink sink, long token, int minLevel, long[] outId) {
+            addCalls++;
+            lastMinLevel = minLevel;
+            if (onAdd != null) {
+                onAdd.run();
             }
-            return nextError;
+            if (nextAddError != 0) {
+                return nextAddError;
+            }
+            long id;
+            synchronized (this) {
+                id = nextSinkId++;
+                activeSinks.put(id, new SinkRecord(sink, token, 0L, minLevel));
+            }
+            outId[0] = id;
+            return 0;
+        }
+
+        @Override
+        public int removeSink(long sinkId) {
+            removeCalls++;
+            if (onRemove != null) {
+                onRemove.run();
+            }
+            if (nextRemoveError != 0) {
+                return nextRemoveError;
+            }
+            SinkRecord removed;
+            boolean defer;
+            synchronized (this) {
+                removed = activeSinks.remove(sinkId);
+                if (removed == null) {
+                    return QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE.getValue();
+                }
+                defer = delayDestroyInCallback && callbackDepth > 0;
+                if (defer) {
+                    pendingDestroy.addLast(removed);
+                }
+            }
+            if (!defer) {
+                removed.sink.onNativeSinkDestroyed(removed.token);
+            }
+            return 0;
+        }
+
+        @Override
+        public int setSinkLevel(long sinkId, int minLevel) {
+            setLevelCalls++;
+            lastMinLevel = minLevel;
+            if (nextSetLevelError != 0) {
+                return nextSetLevelError;
+            }
+            synchronized (this) {
+                SinkRecord record = activeSinks.get(sinkId);
+                if (record == null) {
+                    return QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE.getValue();
+                }
+                record.minLevel = minLevel;
+            }
+            return 0;
+        }
+
+        void dispatchFromNative(
+                ManagedLogSink sink,
+                int level,
+                int errorCode,
+                long detectorId,
+                long resultId,
+                String operation,
+                String message
+        ) {
+            synchronized (this) {
+                callbackDepth++;
+            }
+            try {
+                sink.dispatchFromNative(level, errorCode, detectorId, resultId, operation, message);
+            } finally {
+                List<SinkRecord> toDestroy = null;
+                synchronized (this) {
+                    if (--callbackDepth == 0 && !pendingDestroy.isEmpty()) {
+                        toDestroy = new ArrayList<>(pendingDestroy);
+                        pendingDestroy.clear();
+                    }
+                }
+                if (toDestroy != null) {
+                    for (SinkRecord record : toDestroy) {
+                        record.sink.onNativeSinkDestroyed(record.token);
+                    }
+                }
+            }
         }
     }
 
     private static final class ManualDispatcher implements MainThreadDispatcher {
         boolean mainThread;
-        boolean acceptPosts = true;
         final ArrayDeque<Runnable> queue = new ArrayDeque<>();
 
         @Override
@@ -74,41 +166,18 @@ public class QrcodeLogTest {
 
         @Override
         public boolean post(Runnable task) {
-            if (!acceptPosts) {
-                return false;
-            }
             queue.addLast(task);
             return true;
         }
 
-        int pendingCount() {
-            return queue.size();
-        }
-
-        int drainCurrentBatch() {
-            int count = queue.size();
-            for (int i = 0; i < count; i++) {
-                Runnable task = queue.pollFirst();
-                if (task != null) {
-                    task.run();
-                }
-            }
-            return count;
-        }
-
-        int drainAll() {
+        void drainAll() {
             int ran = 0;
             while (!queue.isEmpty()) {
-                if (ran >= 1000) {
+                if (ran++ >= 1000) {
                     throw new AssertionError("Exceeded manual dispatch drain limit");
                 }
-                Runnable task = queue.pollFirst();
-                if (task != null) {
-                    task.run();
-                    ran++;
-                }
+                queue.pollFirst().run();
             }
-            return ran;
         }
     }
 
@@ -127,9 +196,7 @@ public class QrcodeLogTest {
 
         @Override
         public boolean equals(Object other) {
-            if (this == other) return true;
-            if (!(other instanceof NamedCallback)) return false;
-            return Objects.equals(name, ((NamedCallback) other).name);
+            return this == other || (other instanceof NamedCallback && Objects.equals(name, ((NamedCallback) other).name));
         }
 
         @Override
@@ -138,24 +205,261 @@ public class QrcodeLogTest {
         }
     }
 
+    private static final class FakeLoggerBridge implements NativeBridge {
+        final Map<Long, SinkRecord> activeSinks = new HashMap<>();
+        final ArrayDeque<SinkRecord> pendingDestroy = new ArrayDeque<>();
+        final List<Long> createdLoggers = new CopyOnWriteArrayList<>();
+        final List<Long> releasedLoggers = new CopyOnWriteArrayList<>();
+        final List<Long> releasedDetectors = new CopyOnWriteArrayList<>();
+        final AtomicInteger addSinkCalls = new AtomicInteger();
+        final AtomicInteger removeSinkCalls = new AtomicInteger();
+        final AtomicInteger inFlightCreates = new AtomicInteger();
+        final AtomicBoolean releasedWhileCreateInFlight = new AtomicBoolean();
+        final AtomicLong nextLoggerHandle = new AtomicLong(500L);
+        final AtomicLong nextDetectorHandle = new AtomicLong(700L);
+        final AtomicLong nextSinkId = new AtomicLong(1L);
+
+        int createLoggerError;
+        long leakedLoggerHandle;
+        int createDetectorError;
+        int lastError;
+        boolean delayDestroyInCallback;
+        volatile Runnable onCreateDetectorWithOptions;
+        private int callbackDepth;
+
+        @Override
+        public long createDetector() {
+            throw new AssertionError("Unexpected createDetector()");
+        }
+
+        @Override
+        public long createDetectorWithOptions(long loggerHandle, int logFlags) {
+            if (loggerHandle != 0L && releasedLoggers.contains(loggerHandle)) {
+                throw new AssertionError("createDetectorWithOptions called with released logger " + loggerHandle);
+            }
+            inFlightCreates.incrementAndGet();
+            try {
+                lastError = createDetectorError;
+                if (createDetectorError != 0) {
+                    return 0L;
+                }
+                long det = nextDetectorHandle.incrementAndGet();
+                if (onCreateDetectorWithOptions != null) {
+                    onCreateDetectorWithOptions.run();
+                }
+                return det;
+            } finally {
+                inFlightCreates.decrementAndGet();
+            }
+        }
+
+        @Override
+        public void releaseDetector(long nativeDetector) {
+            releasedDetectors.add(nativeDetector);
+        }
+
+        @Override
+        public long detectAndDecodePath(long nativeDetector, String path) {
+            throw new AssertionError("Unexpected detectAndDecodePath");
+        }
+
+        @Override
+        public long detectAndDecodeData(long nativeDetector, byte[] data) {
+            throw new AssertionError("Unexpected detectAndDecodeData");
+        }
+
+        @Override
+        public long detectAndDecodePixels(long nativeDetector, byte[] pixels, int format, int width, int height, int stride) {
+            throw new AssertionError("Unexpected detectAndDecodePixels(byte[])");
+        }
+
+        @Override
+        public long detectAndDecodePixels(long nativeDetector, int[] pixels, int format, int width, int height, int stride) {
+            throw new AssertionError("Unexpected detectAndDecodePixels(int[])");
+        }
+
+        @Override
+        public void releaseResult(long nativeResult) {
+            throw new AssertionError("Unexpected releaseResult");
+        }
+
+        @Override
+        public int getResultSize(long nativeResult) {
+            throw new AssertionError("Unexpected getResultSize");
+        }
+
+        @Override
+        public String getResultText(long nativeResult, int index) {
+            throw new AssertionError("Unexpected getResultText");
+        }
+
+        @Override
+        public float[][] getResultPoints(long nativeResult, int index) {
+            throw new AssertionError("Unexpected getResultPoints");
+        }
+
+        @Override
+        public int getLastError() {
+            return lastError;
+        }
+
+        @Override
+        public void log(LogLevel level, QrcodeResults.QrcodeErrorCode errorCode, String operation, String message) {
+        }
+
+        @Override
+        public int createLogger(long[] outHandle) {
+            if (createLoggerError != 0) {
+                outHandle[0] = leakedLoggerHandle;
+                return createLoggerError;
+            }
+            long handle = nextLoggerHandle.incrementAndGet();
+            createdLoggers.add(handle);
+            outHandle[0] = handle;
+            return 0;
+        }
+
+        @Override
+        public int releaseLogger(long loggerHandle) {
+            if (inFlightCreates.get() > 0) {
+                releasedWhileCreateInFlight.set(true);
+            }
+            releasedLoggers.add(loggerHandle);
+            return 0;
+        }
+
+        @Override
+        public int addLogSink(long loggerHandle, Object sink, long lifetimeToken, int minLevel, long[] outSinkId) {
+            addSinkCalls.incrementAndGet();
+            long id = nextSinkId.incrementAndGet();
+            synchronized (this) {
+                activeSinks.put(id, new SinkRecord((ManagedLogSink) sink, lifetimeToken, loggerHandle, minLevel));
+            }
+            outSinkId[0] = id;
+            return 0;
+        }
+
+        @Override
+        public int removeLogSink(long loggerHandle, long sinkId) {
+            removeSinkCalls.incrementAndGet();
+            SinkRecord removed;
+            boolean defer;
+            synchronized (this) {
+                removed = activeSinks.remove(sinkId);
+                if (removed == null || removed.loggerHandle != loggerHandle) {
+                    return QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE.getValue();
+                }
+                defer = delayDestroyInCallback && callbackDepth > 0;
+                if (defer) {
+                    pendingDestroy.addLast(removed);
+                }
+            }
+            if (!defer) {
+                removed.sink.onNativeSinkDestroyed(removed.token);
+            }
+            return 0;
+        }
+
+        @Override
+        public int setLogSinkLevel(long loggerHandle, long sinkId, int minLevel) {
+            synchronized (this) {
+                SinkRecord record = activeSinks.get(sinkId);
+                if (record == null || record.loggerHandle != loggerHandle) {
+                    return QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE.getValue();
+                }
+                record.minLevel = minLevel;
+            }
+            return 0;
+        }
+
+        void dispatchToLogger(long loggerHandle, LogLevel level, String operation, String message, long detectorId) {
+            List<SinkRecord> targets = new ArrayList<>();
+            synchronized (this) {
+                for (SinkRecord record : activeSinks.values()) {
+                    if (record.loggerHandle == loggerHandle && level.nativeValue() >= record.minLevel) {
+                        targets.add(record);
+                    }
+                }
+                callbackDepth++;
+            }
+            try {
+                for (SinkRecord target : targets) {
+                    target.sink.dispatchFromNative(level.nativeValue(), 0, detectorId, 0L, operation, message);
+                }
+            } finally {
+                List<SinkRecord> toDestroy = null;
+                synchronized (this) {
+                    if (--callbackDepth == 0 && !pendingDestroy.isEmpty()) {
+                        toDestroy = new ArrayList<>(pendingDestroy);
+                        pendingDestroy.clear();
+                    }
+                }
+                if (toDestroy != null) {
+                    for (SinkRecord record : toDestroy) {
+                        record.sink.onNativeSinkDestroyed(record.token);
+                    }
+                }
+            }
+        }
+    }
+
     private static QrcodeLogEvent event(LogLevel level, String message) {
-        return new QrcodeLogEvent(
-                level,
-                QrcodeResults.QrcodeErrorCode.OK,
-                "testOp",
-                message,
-                11L,
-                22L
-        );
+        return new QrcodeLogEvent(level, QrcodeResults.QrcodeErrorCode.OK, "testOp", message, 11L, 22L);
+    }
+
+    private static void assertStaticMethod(
+            Class<?> cls,
+            boolean expectNative,
+            Class<?> returnType,
+            String name,
+            Class<?>... paramTypes
+    ) throws NoSuchMethodException {
+        Method method = cls.getDeclaredMethod(name, paramTypes);
+        int mods = method.getModifiers();
+        assertTrue("Expected static: " + name, Modifier.isStatic(mods));
+        assertEquals("Native modifier mismatch for " + name, expectNative, Modifier.isNative(mods));
+        assertEquals("Return type mismatch for " + name, returnType, method.getReturnType());
     }
 
     @Test
-    public void lazyEnableDisableAndDuplicateSuppression() {
+    public void nativeLibReflectionMatches17Plus2Contract() throws Exception {
+        Class<?> cls = Class.forName("xyz.zhuzeitou.qrcode.NativeLib", false, QrcodeLogTest.class.getClassLoader());
+        int nativeCount = 0;
+        for (Method m : cls.getDeclaredMethods()) {
+            if (Modifier.isNative(m.getModifiers())) {
+                nativeCount++;
+            }
+        }
+        assertEquals(17, nativeCount);
+
+        assertStaticMethod(cls, true, long.class, "createDetector");
+        assertStaticMethod(cls, true, void.class, "releaseDetector", long.class);
+        assertStaticMethod(cls, true, long.class, "detectAndDecodePath", long.class, String.class);
+        assertStaticMethod(cls, true, long.class, "detectAndDecodeData", long.class, byte[].class);
+        assertStaticMethod(cls, true, long.class, "detectAndDecodePixels", long.class, byte[].class, int.class, int.class, int.class, int.class);
+        assertStaticMethod(cls, true, long.class, "detectAndDecodePixels", long.class, int[].class, int.class, int.class, int.class, int.class);
+        assertStaticMethod(cls, true, void.class, "releaseResult", long.class);
+        assertStaticMethod(cls, true, int.class, "getResultSize", long.class);
+        assertStaticMethod(cls, true, String.class, "getResultText", long.class, int.class);
+        assertStaticMethod(cls, true, float[][].class, "getResultPoints", long.class, int.class);
+        assertStaticMethod(cls, true, int.class, "getLastError");
+        assertStaticMethod(cls, true, long.class, "createDetectorWithOptions", long.class, int.class);
+        assertStaticMethod(cls, true, int.class, "createLogger", long[].class);
+        assertStaticMethod(cls, true, int.class, "releaseLogger", long.class);
+        assertStaticMethod(cls, true, int.class, "addLogSink", long.class, Object.class, long.class, int.class, long[].class);
+        assertStaticMethod(cls, true, int.class, "removeLogSink", long.class, long.class);
+        assertStaticMethod(cls, true, int.class, "setLogSinkLevel", long.class, long.class, int.class);
+
+        assertStaticMethod(cls, false, void.class, "dispatchLog", Object.class, int.class, int.class, long.class, long.class, String.class, String.class);
+        assertStaticMethod(cls, false, void.class, "onLogSinkDestroyed", Object.class, long.class);
+    }
+
+    @Test
+    public void lazyAddRemoveLevelUpdatesAndNullValidation() {
         FakeSinkBackend backend = new FakeSinkBackend();
         ManualDispatcher dispatcher = new ManualDispatcher();
-        ManagedLogSink sink = new ManagedLogSink(backend, dispatcher);
-
-        assertTrue(backend.calls.isEmpty());
+        AtomicInteger quiesced = new AtomicInteger();
+        ManagedLogSink sink = new ManagedLogSink(backend, dispatcher, LogLevel.WARN, quiesced::incrementAndGet);
 
         sink.add(null);
         sink.addMainThread(null);
@@ -163,118 +467,69 @@ public class QrcodeLogTest {
         sink.removeMainThread(null);
         sink.clear();
         sink.clearMainThread();
-        assertTrue(backend.calls.isEmpty());
+        assertEquals(0, backend.addCalls);
+        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT.getValue(), sink.setMinimumLevel(null));
+        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT.getValue(), QrcodeLog.setMinimumLevel(null));
+        assertNotNull(QrcodeLog.runtimeSink);
+
+        assertEquals(0, sink.setMinimumLevel(LogLevel.DEBUG));
+        assertEquals(0, backend.addCalls);
 
         NamedCallback directA = new NamedCallback("a");
         NamedCallback directADup = new NamedCallback("a");
         NamedCallback mainB = new NamedCallback("b");
-
         sink.add(directA);
-        assertEquals(Collections.singletonList(new ConfigureCall(true, LogLevel.WARN.nativeValue())), backend.calls);
-
         sink.add(directADup);
-        assertEquals(1, backend.calls.size());
-
         sink.addMainThread(mainB);
-        assertEquals(1, backend.calls.size());
+        assertEquals(1, backend.addCalls);
+        assertEquals(LogLevel.DEBUG.nativeValue(), backend.lastMinLevel);
 
-        QrcodeLogEvent warnEvent = event(LogLevel.WARN, "hello");
-        sink.dispatch(warnEvent);
+        sink.dispatch(event(LogLevel.DEBUG, "msg"));
         assertEquals(1, directA.events.size());
         assertEquals(0, directADup.events.size());
 
+        assertEquals(0, sink.setMinimumLevel(LogLevel.ERROR));
+        assertEquals(0, sink.setMinimumLevel(LogLevel.ERROR));
+        assertEquals(1, backend.setLevelCalls);
+        assertEquals(LogLevel.ERROR.nativeValue(), backend.lastMinLevel);
+
         sink.remove(new NamedCallback("a"));
-        assertEquals(1, backend.calls.size());
-
+        assertEquals(0, backend.removeCalls);
         sink.removeMainThread(mainB);
-        assertEquals(Arrays.asList(
-                new ConfigureCall(true, LogLevel.WARN.nativeValue()),
-                new ConfigureCall(false, LogLevel.WARN.nativeValue())
-        ), backend.calls);
-
         dispatcher.drainAll();
         assertTrue(mainB.events.isEmpty());
-
-        sink.add(directA);
-        sink.addMainThread(mainB);
-        sink.clear();
-        assertEquals(3, backend.calls.size());
-        sink.clearMainThread();
-        assertEquals(Arrays.asList(
-                new ConfigureCall(true, LogLevel.WARN.nativeValue()),
-                new ConfigureCall(false, LogLevel.WARN.nativeValue()),
-                new ConfigureCall(true, LogLevel.WARN.nativeValue()),
-                new ConfigureCall(false, LogLevel.WARN.nativeValue())
-        ), backend.calls);
+        assertEquals(1, backend.removeCalls);
+        assertTrue(backend.activeSinks.isEmpty());
+        assertEquals(1, quiesced.get());
     }
 
     @Test
-    public void setMinimumLevelBeforeAndAfterListeners() {
-        FakeSinkBackend backend = new FakeSinkBackend();
-        ManualDispatcher dispatcher = new ManualDispatcher();
-        ManagedLogSink sink = new ManagedLogSink(backend, dispatcher);
-
-        assertEquals(0, sink.setMinimumLevel(LogLevel.DEBUG));
-        assertTrue(backend.calls.isEmpty());
-
-        NamedCallback cb = new NamedCallback("cb");
-        sink.add(cb);
-        assertEquals(Collections.singletonList(new ConfigureCall(true, LogLevel.DEBUG.nativeValue())), backend.calls);
-
-        assertEquals(0, sink.setMinimumLevel(LogLevel.INFO));
-        assertEquals(0, sink.setMinimumLevel(LogLevel.INFO));
-        assertEquals(Arrays.asList(
-                new ConfigureCall(true, LogLevel.DEBUG.nativeValue()),
-                new ConfigureCall(true, LogLevel.INFO.nativeValue())
-        ), backend.calls);
-
-        sink.remove(cb);
-        assertEquals(0, sink.setMinimumLevel(LogLevel.VERBOSE));
-        assertEquals(3, backend.calls.size());
-
-        sink.addMainThread(cb);
-        assertEquals(Arrays.asList(
-                new ConfigureCall(true, LogLevel.DEBUG.nativeValue()),
-                new ConfigureCall(true, LogLevel.INFO.nativeValue()),
-                new ConfigureCall(false, LogLevel.INFO.nativeValue()),
-                new ConfigureCall(true, LogLevel.VERBOSE.nativeValue())
-        ), backend.calls);
-    }
-
-    @Test
-    public void backendFailureRecoversOnSubsequentReconcile() {
+    public void backendAddFailureRecoversOnRetry() {
         FakeSinkBackend backend = new FakeSinkBackend();
         ManualDispatcher dispatcher = new ManualDispatcher();
         ManagedLogSink sink = new ManagedLogSink(backend, dispatcher);
         NamedCallback cb = new NamedCallback("cb");
 
-        backend.nextError = QrcodeResults.QrcodeErrorCode.ERROR_INTERNAL.getValue();
+        backend.nextAddError = QrcodeResults.QrcodeErrorCode.ERROR_INTERNAL.getValue();
         sink.add(cb);
-        assertEquals(Collections.singletonList(new ConfigureCall(true, LogLevel.WARN.nativeValue())), backend.calls);
+        assertEquals(1, backend.addCalls);
+        assertTrue(backend.activeSinks.isEmpty());
 
-        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INTERNAL.getValue(), sink.setMinimumLevel(LogLevel.DEBUG));
-        assertEquals(2, backend.calls.size());
-
-        backend.nextError = 0;
+        backend.nextAddError = 0;
         assertEquals(0, sink.setMinimumLevel(LogLevel.DEBUG));
-        assertEquals(3, backend.calls.size());
-        assertEquals(new ConfigureCall(true, LogLevel.DEBUG.nativeValue()), backend.calls.get(2));
+        assertEquals(2, backend.addCalls);
+        assertEquals(1, backend.activeSinks.size());
 
         QrcodeLogEvent debugEvent = event(LogLevel.DEBUG, "ok");
         sink.dispatch(debugEvent);
         assertEquals(Collections.singletonList(debugEvent), cb.events);
 
-        backend.nextError = QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE.getValue();
         sink.remove(cb);
-        assertEquals(new ConfigureCall(false, LogLevel.DEBUG.nativeValue()), backend.calls.get(3));
-
-        backend.nextError = 0;
-        assertEquals(0, sink.setMinimumLevel(LogLevel.INFO));
-        assertEquals(new ConfigureCall(false, LogLevel.INFO.nativeValue()), backend.calls.get(4));
+        assertTrue(backend.activeSinks.isEmpty());
     }
 
     @Test
-    public void dispatchAppliesLevelFilterAndMapsNativeEvents() {
+    public void dispatchFiltersLevelsMapsNativeEventsAndIsolatesExceptions() {
         FakeSinkBackend backend = new FakeSinkBackend();
         ManualDispatcher dispatcher = new ManualDispatcher();
         dispatcher.mainThread = true;
@@ -282,78 +537,44 @@ public class QrcodeLogTest {
 
         List<QrcodeLogEvent> directEvents = new ArrayList<>();
         List<QrcodeLogEvent> mainEvents = new ArrayList<>();
-        sink.add(directEvents::add);
-        sink.addMainThread(mainEvents::add);
-        assertEquals(0, sink.setMinimumLevel(LogLevel.INFO));
-
-        sink.dispatch(event(LogLevel.VERBOSE, "v"));
-        sink.dispatch(event(LogLevel.DEBUG, "d"));
-        sink.dispatchFromNative(-1, 0, 1L, 2L, "bad", "ignored");
-        sink.dispatchFromNative(99, 0, 1L, 2L, "bad", "ignored");
-        sink.dispatchFromNative(LogLevel.DEBUG.nativeValue(), 0, 1L, 2L, "filtered", "ignored");
-        assertTrue(directEvents.isEmpty());
-        assertTrue(mainEvents.isEmpty());
-
-        QrcodeLogEvent infoEvent = event(LogLevel.INFO, "info");
-        sink.dispatch(infoEvent);
-        sink.dispatchFromNative(
-                LogLevel.ERROR.nativeValue(),
-                -999,
-                0x8000000000000001L,
-                -1L,
-                null,
-                null
-        );
-
-        assertEquals(2, directEvents.size());
-        assertEquals(directEvents, mainEvents);
-        assertEquals(infoEvent, directEvents.get(0));
-
-        QrcodeLogEvent nativeMapped = directEvents.get(1);
-        assertEquals(LogLevel.ERROR, nativeMapped.getLevel());
-        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_UNKNOWN, nativeMapped.getErrorCode());
-        assertEquals("", nativeMapped.getOperation());
-        assertEquals("", nativeMapped.getMessage());
-        assertEquals(0x8000000000000001L, nativeMapped.getDetectorId());
-        assertEquals(-1L, nativeMapped.getResultId());
-    }
-
-    @Test
-    public void listenerExceptionIsolationAcrossDirectAndMainThread() {
-        FakeSinkBackend backend = new FakeSinkBackend();
-        ManualDispatcher dispatcher = new ManualDispatcher();
-        ManagedLogSink sink = new ManagedLogSink(backend, dispatcher);
-
-        List<QrcodeLogEvent> directGood = new ArrayList<>();
-        List<QrcodeLogEvent> mainGood = new ArrayList<>();
-
         sink.add(e -> {
             throw new IllegalStateException("direct boom");
         });
         sink.add(e -> {
             throw new AssertionError("direct error");
         });
-        sink.add(directGood::add);
-
+        sink.add(directEvents::add);
         sink.addMainThread(e -> {
             throw new RuntimeException("main boom");
         });
-        sink.addMainThread(mainGood::add);
+        sink.addMainThread(mainEvents::add);
+        assertEquals(0, sink.setMinimumLevel(LogLevel.INFO));
 
-        QrcodeLogEvent warnEvent = event(LogLevel.WARN, "survive");
-        sink.dispatch(warnEvent);
-        assertEquals(Collections.singletonList(warnEvent), directGood);
-        assertTrue(mainGood.isEmpty());
+        sink.dispatch(event(LogLevel.DEBUG, "filtered"));
+        backend.dispatchFromNative(sink, -1, 0, 1L, 2L, "bad", "ignored");
+        backend.dispatchFromNative(sink, 99, 0, 1L, 2L, "bad", "ignored");
+        backend.dispatchFromNative(sink, LogLevel.DEBUG.nativeValue(), 0, 1L, 2L, "filtered", "ignored");
+        assertTrue(directEvents.isEmpty());
+        assertTrue(mainEvents.isEmpty());
 
-        dispatcher.drainAll();
-        assertEquals(Collections.singletonList(warnEvent), mainGood);
+        backend.dispatchFromNative(sink, LogLevel.ERROR.nativeValue(), -999, 0x8000000000000001L, -1L, null, null);
+        assertEquals(1, directEvents.size());
+        assertEquals(directEvents, mainEvents);
+        QrcodeLogEvent mapped = directEvents.get(0);
+        assertEquals(LogLevel.ERROR, mapped.getLevel());
+        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_UNKNOWN, mapped.getErrorCode());
+        assertEquals("", mapped.getOperation());
+        assertEquals("", mapped.getMessage());
+        assertEquals(0x8000000000000001L, mapped.getDetectorId());
+        assertEquals(-1L, mapped.getResultId());
     }
 
     @Test
-    public void queuedMainThreadCancellationForRemoveRemoveReaddPartialAndClear() {
+    public void queuedMainThreadCancellationAndCloseDropStaleEvents() {
         FakeSinkBackend backend = new FakeSinkBackend();
         ManualDispatcher dispatcher = new ManualDispatcher();
-        ManagedLogSink sink = new ManagedLogSink(backend, dispatcher);
+        AtomicInteger quiesced = new AtomicInteger();
+        ManagedLogSink sink = new ManagedLogSink(backend, dispatcher, LogLevel.WARN, quiesced::incrementAndGet);
 
         List<QrcodeLogEvent> eventsA = new ArrayList<>();
         List<QrcodeLogEvent> eventsB = new ArrayList<>();
@@ -368,215 +589,167 @@ public class QrcodeLogTest {
 
         QrcodeLogEvent e1 = event(LogLevel.WARN, "e1");
         sink.dispatch(e1);
-        assertEquals(1, dispatcher.pendingCount());
-
         sink.removeMainThread(cbA);
         sink.removeMainThread(cbB);
         sink.addMainThread(cbB);
 
         QrcodeLogEvent e2 = event(LogLevel.ERROR, "e2");
         sink.dispatch(e2);
-        assertEquals(2, dispatcher.pendingCount());
-
         dispatcher.drainAll();
         assertTrue(eventsA.isEmpty());
         assertEquals(Collections.singletonList(e2), eventsB);
         assertEquals(Arrays.asList(e1, e2), eventsC);
 
-        QrcodeLogEvent e3 = event(LogLevel.ERROR, "e3");
-        sink.dispatch(e3);
-        assertEquals(1, dispatcher.pendingCount());
-        sink.clearMainThread();
+        sink.dispatch(event(LogLevel.ERROR, "e3"));
+        sink.close();
         dispatcher.drainAll();
-
-        assertTrue(eventsA.isEmpty());
         assertEquals(Collections.singletonList(e2), eventsB);
         assertEquals(Arrays.asList(e1, e2), eventsC);
+        assertEquals(1, quiesced.get());
+        assertTrue(backend.activeSinks.isEmpty());
     }
 
     @Test
-    public void snapshotCapturedBeforeAnyCallbackRuns() {
+    public void reentrantUnsubscribeLevelChangeAndCloseInsideNativeCallback() {
         FakeSinkBackend backend = new FakeSinkBackend();
+        backend.delayDestroyInCallback = true;
         ManualDispatcher dispatcher = new ManualDispatcher();
-        ManagedLogSink sink = new ManagedLogSink(backend, dispatcher);
+        AtomicInteger quiesced = new AtomicInteger();
+        ManagedLogSink sink = new ManagedLogSink(backend, dispatcher, LogLevel.WARN, quiesced::incrementAndGet);
 
-        List<QrcodeLogEvent> lateDirectEvents = new ArrayList<>();
-        List<QrcodeLogEvent> lateMainEvents = new ArrayList<>();
-        List<QrcodeLogEvent> removedMainEvents = new ArrayList<>();
-        QrcodeLogCallback lateDirect = lateDirectEvents::add;
-        QrcodeLogCallback lateMain = lateMainEvents::add;
-        QrcodeLogCallback removedMain = removedMainEvents::add;
+        List<QrcodeLogEvent> kept = new ArrayList<>();
+        AtomicReference<QrcodeLogCallback> firstRef = new AtomicReference<>();
+        QrcodeLogCallback first = e -> {
+            sink.setMinimumLevel(LogLevel.INFO);
+            sink.remove(firstRef.get());
+        };
+        firstRef.set(first);
+        QrcodeLogCallback second = kept::add;
 
-        sink.add(e -> {
-            sink.add(lateDirect);
-            sink.addMainThread(lateMain);
-            sink.removeMainThread(removedMain);
-        });
-        sink.addMainThread(removedMain);
+        sink.add(first);
+        sink.add(second);
+        backend.dispatchFromNative(sink, LogLevel.WARN.nativeValue(), 0, 1L, 0L, "op", "keep");
+        assertEquals(1, kept.size());
+        assertEquals(1, backend.activeSinks.size());
+        assertEquals(LogLevel.INFO.nativeValue(), backend.lastMinLevel);
+        assertEquals(0, quiesced.get());
 
-        QrcodeLogEvent e1 = event(LogLevel.WARN, "e1");
-        sink.dispatch(e1);
-        dispatcher.drainAll();
+        sink.remove(second);
+        assertEquals(1, quiesced.get());
+        assertTrue(backend.activeSinks.isEmpty());
 
-        assertTrue(lateDirectEvents.isEmpty());
-        assertTrue(lateMainEvents.isEmpty());
-        assertTrue(removedMainEvents.isEmpty());
-
-        QrcodeLogEvent e2 = event(LogLevel.ERROR, "e2");
-        sink.dispatch(e2);
-        dispatcher.drainAll();
-
-        assertEquals(Collections.singletonList(e2), lateDirectEvents);
-        assertEquals(Collections.singletonList(e2), lateMainEvents);
-        assertTrue(removedMainEvents.isEmpty());
+        AtomicInteger closedQuiesced = new AtomicInteger();
+        ManagedLogSink closeSink = new ManagedLogSink(backend, dispatcher, LogLevel.WARN, closedQuiesced::incrementAndGet);
+        closeSink.add(e -> closeSink.close());
+        backend.dispatchFromNative(closeSink, LogLevel.WARN.nativeValue(), 0, 1L, 0L, "op", "close");
+        assertEquals(1, closedQuiesced.get());
+        assertTrue(backend.activeSinks.isEmpty());
     }
 
     @Test
-    public void reentrantMutationInsideDirectAndQueuedCallbacksDefersReconcile() {
+    public void externalRemoveWaitsForInFlightNativeCallbackWithoutDeadlock() throws Exception {
+        CountDownLatch inCallback = new CountDownLatch(1);
+        CountDownLatch allowCallbackExit = new CountDownLatch(1);
+        CountDownLatch inRemove = new CountDownLatch(1);
+        CountDownLatch allowRemoveFinish = new CountDownLatch(1);
+
         FakeSinkBackend backend = new FakeSinkBackend();
+        backend.onRemove = () -> {
+            inRemove.countDown();
+            try {
+                assertTrue(allowRemoveFinish.await(5, TimeUnit.SECONDS));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(e);
+            }
+        };
         ManualDispatcher dispatcher = new ManualDispatcher();
-        ManagedLogSink sink = new ManagedLogSink(backend, dispatcher);
+        AtomicInteger quiesced = new AtomicInteger();
+        ManagedLogSink sink = new ManagedLogSink(backend, dispatcher, LogLevel.WARN, quiesced::incrementAndGet);
 
-        AtomicInteger callsAtDirectEntry = new AtomicInteger(-1);
-        AtomicInteger callsAtDirectExit = new AtomicInteger(-1);
-        List<QrcodeLogCallback> directRef = new ArrayList<>(1);
-        QrcodeLogCallback directCb = e -> {
-            callsAtDirectEntry.set(backend.calls.size());
-            sink.remove(directRef.get(0));
-            sink.setMinimumLevel(LogLevel.DEBUG);
-            callsAtDirectExit.set(backend.calls.size());
+        QrcodeLogCallback cb = e -> {
+            inCallback.countDown();
+            try {
+                assertTrue(allowCallbackExit.await(5, TimeUnit.SECONDS));
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(ex);
+            }
         };
-        directRef.add(directCb);
+        sink.add(cb);
 
-        sink.add(directCb);
-        assertEquals(1, backend.calls.size());
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            Future<?> dispatchFuture = pool.submit(() -> {
+                try {
+                    backend.dispatchFromNative(sink, LogLevel.WARN.nativeValue(), 0, 1L, 0L, "op", "inflight");
+                } finally {
+                    allowRemoveFinish.countDown();
+                }
+            });
+            assertTrue(inCallback.await(5, TimeUnit.SECONDS));
 
-        sink.dispatch(event(LogLevel.WARN, "direct-trigger"));
-        assertEquals(1, callsAtDirectEntry.get());
-        assertEquals(1, callsAtDirectExit.get());
-        assertEquals(1, backend.calls.size());
-        assertEquals(1, dispatcher.pendingCount());
+            Future<?> removeFuture = pool.submit(() -> sink.remove(cb));
+            assertTrue(inRemove.await(5, TimeUnit.SECONDS));
+            assertEquals(0, quiesced.get());
 
-        dispatcher.drainAll();
-        assertEquals(2, backend.calls.size());
-        assertEquals(new ConfigureCall(false, LogLevel.DEBUG.nativeValue()), backend.calls.get(1));
+            allowCallbackExit.countDown();
+            dispatchFuture.get(5, TimeUnit.SECONDS);
+            removeFuture.get(5, TimeUnit.SECONDS);
 
-        AtomicInteger callsAtMainEntry = new AtomicInteger(-1);
-        AtomicInteger callsAtMainExit = new AtomicInteger(-1);
-        List<QrcodeLogCallback> mainRef = new ArrayList<>(1);
-        QrcodeLogCallback mainCb = e -> {
-            callsAtMainEntry.set(backend.calls.size());
-            sink.removeMainThread(mainRef.get(0));
-            sink.setMinimumLevel(LogLevel.ERROR);
-            callsAtMainExit.set(backend.calls.size());
-        };
-        mainRef.add(mainCb);
-
-        sink.addMainThread(mainCb);
-        assertEquals(3, backend.calls.size());
-        assertEquals(new ConfigureCall(true, LogLevel.DEBUG.nativeValue()), backend.calls.get(2));
-
-        sink.dispatch(event(LogLevel.DEBUG, "main-trigger"));
-        assertEquals(1, dispatcher.pendingCount());
-
-        // Queued main-thread callback must also defer its reconcile rather than configuring synchronously.
-        dispatcher.drainCurrentBatch();
-        assertEquals(3, callsAtMainEntry.get());
-        assertEquals(3, callsAtMainExit.get());
-        assertEquals(3, backend.calls.size());
-        assertEquals(1, dispatcher.pendingCount());
-
-        dispatcher.drainAll();
-        assertEquals(4, backend.calls.size());
-        assertEquals(new ConfigureCall(false, LogLevel.ERROR.nativeValue()), backend.calls.get(3));
+            assertEquals(1, quiesced.get());
+            assertTrue(backend.activeSinks.isEmpty());
+        } finally {
+            allowCallbackExit.countDown();
+            allowRemoveFinish.countDown();
+            pool.shutdownNow();
+        }
     }
 
     @Test
     public void nestedDispatchAcrossTwoSinksAndSelfRecursionSuppression() {
-        FakeSinkBackend outerBackend = new FakeSinkBackend();
-        FakeSinkBackend innerBackend = new FakeSinkBackend();
+        FakeSinkBackend backend = new FakeSinkBackend();
+        backend.delayDestroyInCallback = true;
         ManualDispatcher dispatcher = new ManualDispatcher();
-        ManagedLogSink outerSink = new ManagedLogSink(outerBackend, dispatcher);
-        ManagedLogSink innerSink = new ManagedLogSink(innerBackend, dispatcher);
+        ManagedLogSink outerSink = new ManagedLogSink(backend, dispatcher);
+        ManagedLogSink innerSink = new ManagedLogSink(backend, dispatcher);
 
-        List<QrcodeLogEvent> outerEvents = new ArrayList<>();
-        List<QrcodeLogEvent> innerEvents = new ArrayList<>();
-        AtomicInteger innerCallsBeforeOuterReturns = new AtomicInteger(-1);
-        AtomicInteger queuedBeforeOuterReturns = new AtomicInteger(-1);
-
-        QrcodeLogEvent selfRecurseEvent = event(LogLevel.ERROR, "self-recurse");
-        QrcodeLogEvent nestedInnerEvent = event(LogLevel.WARN, "nested-inner");
-
-        outerSink.add(e -> {
-            outerEvents.add(e);
-            outerSink.dispatch(selfRecurseEvent);
-            innerSink.dispatch(nestedInnerEvent);
-            innerCallsBeforeOuterReturns.set(innerBackend.calls.size());
-            queuedBeforeOuterReturns.set(dispatcher.pendingCount());
-        });
-        innerSink.add(e -> {
-            innerEvents.add(e);
+        List<String> outerMessages = new ArrayList<>();
+        List<String> innerMessages = new ArrayList<>();
+        AtomicReference<QrcodeLogCallback> outerCbRef = new AtomicReference<>();
+        QrcodeLogCallback outerCb = e -> {
+            outerMessages.add(e.getMessage());
+            backend.dispatchFromNative(outerSink, LogLevel.ERROR.nativeValue(), 0, 1L, 0L, "op", "self-recurse");
+            backend.dispatchFromNative(innerSink, LogLevel.WARN.nativeValue(), 0, 2L, 0L, "op", "nested-inner");
+            outerSink.remove(outerCbRef.get());
+        };
+        outerCbRef.set(outerCb);
+        QrcodeLogCallback innerCb = e -> {
+            innerMessages.add(e.getMessage());
             innerSink.setMinimumLevel(LogLevel.ERROR);
-        });
+        };
 
-        QrcodeLogEvent outerEvent = event(LogLevel.WARN, "outer");
-        outerSink.dispatch(outerEvent);
+        outerSink.add(outerCb);
+        innerSink.add(innerCb);
+        backend.dispatchFromNative(outerSink, LogLevel.WARN.nativeValue(), 0, 1L, 0L, "op", "outer");
 
-        assertEquals(Collections.singletonList(outerEvent), outerEvents);
-        assertEquals(Collections.singletonList(nestedInnerEvent), innerEvents);
-        assertEquals(1, innerCallsBeforeOuterReturns.get());
-        assertEquals(1, queuedBeforeOuterReturns.get());
-        assertEquals(1, innerBackend.calls.size());
-
-        dispatcher.drainAll();
-        assertEquals(Arrays.asList(
-                new ConfigureCall(true, LogLevel.WARN.nativeValue()),
-                new ConfigureCall(true, LogLevel.ERROR.nativeValue())
-        ), innerBackend.calls);
+        assertEquals(Collections.singletonList("outer"), outerMessages);
+        assertEquals(Collections.singletonList("nested-inner"), innerMessages);
+        assertEquals(1, backend.activeSinks.size());
+        assertEquals(LogLevel.ERROR.nativeValue(), backend.lastMinLevel);
     }
 
     @Test
-    public void queuedMainThreadDispatchGuardsSelfRecursionAndAllowsOtherSink() {
-        FakeSinkBackend outerBackend = new FakeSinkBackend();
-        FakeSinkBackend innerBackend = new FakeSinkBackend();
-        ManualDispatcher dispatcher = new ManualDispatcher();
-        ManagedLogSink outerSink = new ManagedLogSink(outerBackend, dispatcher);
-        ManagedLogSink innerSink = new ManagedLogSink(innerBackend, dispatcher);
-
-        List<QrcodeLogEvent> innerMainEvents = new ArrayList<>();
-        List<QrcodeLogEvent> outerDirectEvents = new ArrayList<>();
-        QrcodeLogEvent innerSelfEvent = event(LogLevel.ERROR, "inner-self");
-        QrcodeLogEvent crossToOuterEvent = event(LogLevel.ERROR, "cross-outer");
-
-        outerSink.add(outerDirectEvents::add);
-        innerSink.addMainThread(e -> {
-            innerMainEvents.add(e);
-            innerSink.dispatch(innerSelfEvent);
-            outerSink.dispatch(crossToOuterEvent);
-        });
-
-        QrcodeLogEvent initialEvent = event(LogLevel.WARN, "initial");
-        innerSink.dispatch(initialEvent);
-        assertTrue(innerMainEvents.isEmpty());
-        assertEquals(1, dispatcher.pendingCount());
-
-        dispatcher.drainCurrentBatch();
-        assertEquals(Collections.singletonList(initialEvent), innerMainEvents);
-        assertEquals(Collections.singletonList(crossToOuterEvent), outerDirectEvents);
-        assertEquals(0, dispatcher.pendingCount());
-    }
-
-    @Test
-    public void dispatchAndBackendConfigureDoNotHoldLockAcrossCallbacksOrBackend() throws Exception {
+    public void dispatchAndBackendCallsDoNotHoldLockAcrossCallbacks() throws Exception {
         FakeSinkBackend backend = new FakeSinkBackend();
         ManualDispatcher dispatcher = new ManualDispatcher();
         ManagedLogSink sink = new ManagedLogSink(backend, dispatcher);
 
         AtomicBoolean backendLockFree = new AtomicBoolean(false);
-        backend.onConfigure = () -> {
+        backend.onAdd = () -> {
             CountDownLatch done = new CountDownLatch(1);
             Thread probe = new Thread(() -> {
-                sink.dispatch(event(LogLevel.VERBOSE, "probe-during-configure"));
+                sink.dispatch(event(LogLevel.VERBOSE, "probe"));
                 done.countDown();
             });
             probe.start();
@@ -591,7 +764,7 @@ public class QrcodeLogTest {
         sink.add(e -> {
             CountDownLatch done = new CountDownLatch(1);
             Thread probe = new Thread(() -> {
-                sink.dispatch(event(LogLevel.VERBOSE, "probe-during-callback"));
+                sink.dispatch(event(LogLevel.VERBOSE, "probe"));
                 done.countDown();
             });
             probe.start();
@@ -601,47 +774,124 @@ public class QrcodeLogTest {
                 Thread.currentThread().interrupt();
             }
         });
-
         assertTrue(backendLockFree.get());
-        backend.onConfigure = null;
+        backend.onAdd = null;
 
-        sink.dispatch(event(LogLevel.WARN, "check-callback-lock"));
+        sink.dispatch(event(LogLevel.WARN, "check"));
         assertTrue(callbackLockFree.get());
     }
 
     @Test
-    public void rejectedPostInCallbackDoesNotLeaveSinkStuck() {
-        FakeSinkBackend backend = new FakeSinkBackend();
-        ManualDispatcher dispatcher = new ManualDispatcher();
-        ManagedLogSink sink = new ManagedLogSink(backend, dispatcher);
+    public void qrcodeLoggerLifecycleInitFailureAndZeroSubscriberClose() {
+        FakeLoggerBridge failBridge = new FakeLoggerBridge();
+        failBridge.createLoggerError = QrcodeResults.QrcodeErrorCode.ERROR_OUT_OF_MEMORY.getValue();
+        failBridge.leakedLoggerHandle = 999L;
+        try {
+            new QrcodeLogger(LogLevel.WARN, failBridge, new ManualDispatcher());
+            fail("Expected QrcodeInitializationException");
+        } catch (QrcodeInitializationException e) {
+            assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_OUT_OF_MEMORY, e.getErrorCode());
+        }
+        assertEquals(Collections.singletonList(999L), failBridge.releasedLoggers);
 
-        AtomicInteger desiredLevel = new AtomicInteger(LogLevel.DEBUG.nativeValue());
-        sink.add(e -> {
-            LogLevel next = desiredLevel.get() == LogLevel.DEBUG.nativeValue()
-                    ? LogLevel.DEBUG
-                    : LogLevel.INFO;
-            sink.setMinimumLevel(next);
-        });
-        dispatcher.acceptPosts = false;
+        try {
+            new QrcodeLogger(null, new FakeLoggerBridge(), new ManualDispatcher());
+            fail("Expected IllegalArgumentException for null minLevel");
+        } catch (IllegalArgumentException expected) {
+        }
 
-        sink.dispatch(event(LogLevel.WARN, "post-fails"));
-        assertEquals(1, backend.calls.size());
+        FakeLoggerBridge bridge = new FakeLoggerBridge();
+        QrcodeLogger logger = new QrcodeLogger(LogLevel.VERBOSE, bridge, new ManualDispatcher());
+        assertEquals(0, bridge.addSinkCalls.get());
+        assertFalse(logger.isClosed());
+        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT.getValue(), logger.setMinimumLevel(null));
 
-        dispatcher.acceptPosts = true;
-        desiredLevel.set(LogLevel.INFO.nativeValue());
-        sink.dispatch(event(LogLevel.WARN, "post-recovers"));
-        assertEquals(1, dispatcher.pendingCount());
-
-        dispatcher.drainAll();
-        assertEquals(Arrays.asList(
-                new ConfigureCall(true, LogLevel.WARN.nativeValue()),
-                new ConfigureCall(true, LogLevel.INFO.nativeValue())
-        ), backend.calls);
+        logger.close();
+        assertTrue(logger.isClosed());
+        assertEquals(1, bridge.releasedLoggers.size());
+        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE.getValue(), logger.setMinimumLevel(LogLevel.INFO));
+        logger.add(e -> {});
+        assertEquals(0, bridge.addSinkCalls.get());
+        logger.close();
+        assertEquals(1, bridge.releasedLoggers.size());
     }
 
     @Test
-    public void runtimeSinkExistsAndRejectsNullMinimumLevel() {
-        assertNotNull(QrcodeLog.runtimeSink);
-        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT.getValue(), QrcodeLog.setMinimumLevel(null));
+    public void reentrantLoggerCloseDuringCreateCallbackDefersReleaseUntilBorrowEnds() {
+        FakeLoggerBridge bridge = new FakeLoggerBridge();
+        bridge.delayDestroyInCallback = true;
+        QrcodeLogger logger = new QrcodeLogger(LogLevel.INFO, bridge, new ManualDispatcher());
+        List<QrcodeLogEvent> events = new ArrayList<>();
+        logger.add(e -> {
+            events.add(e);
+            logger.close();
+            // Native callback and detector borrow are both still active here.
+            assertTrue(bridge.releasedLoggers.isEmpty());
+        });
+
+        bridge.onCreateDetectorWithOptions = () ->
+                bridge.dispatchToLogger(501L, LogLevel.INFO, "zzt_qrcode_create_detector", "detector created", 88L);
+
+        try (QrcodeDetector detector = new QrcodeDetector(bridge, Runnable::run, new QrcodeDetectorOptions(logger, false))) {
+            assertNotNull(detector);
+            assertTrue(logger.isClosed());
+            assertEquals(1, events.size());
+            assertEquals(88L, events.get(0).getDetectorId());
+            assertEquals(Collections.singletonList(501L), bridge.releasedLoggers);
+            assertFalse(bridge.releasedWhileCreateInFlight.get());
+        }
+        assertEquals(1, bridge.releasedDetectors.size());
+    }
+
+    @Test
+    public void concurrentLoggerCloseAndDetectorCreationNeverUsesReleasedHandle() throws Exception {
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            for (int iter = 0; iter < 50; iter++) {
+                FakeLoggerBridge bridge = new FakeLoggerBridge();
+                QrcodeLogger logger = new QrcodeLogger(LogLevel.WARN, bridge, new ManualDispatcher());
+                long expectedHandle = bridge.createdLoggers.get(0);
+                CountDownLatch start = new CountDownLatch(1);
+                AtomicInteger created = new AtomicInteger();
+                AtomicInteger rejected = new AtomicInteger();
+
+                Future<?> creator = pool.submit(() -> {
+                    try {
+                        start.await();
+                        try (QrcodeDetector detector = new QrcodeDetector(
+                                bridge, Runnable::run, new QrcodeDetectorOptions(logger, false))) {
+                            assertNotNull(detector);
+                            created.incrementAndGet();
+                        }
+                    } catch (QrcodeInitializationException e) {
+                        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE, e.getErrorCode());
+                        rejected.incrementAndGet();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(e);
+                    }
+                });
+                Future<?> closer = pool.submit(() -> {
+                    try {
+                        start.await();
+                        logger.close();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(e);
+                    }
+                });
+
+                start.countDown();
+                creator.get(5, TimeUnit.SECONDS);
+                closer.get(5, TimeUnit.SECONDS);
+
+                assertEquals(1, created.get() + rejected.get());
+                assertFalse("releaseLogger ran while createDetectorWithOptions was in flight",
+                        bridge.releasedWhileCreateInFlight.get());
+                assertEquals(Collections.singletonList(expectedHandle), bridge.releasedLoggers);
+            }
+        } finally {
+            pool.shutdownNow();
+        }
     }
 }

@@ -6,6 +6,7 @@ public class NativeLib {
     }
 
     static void dispatchLog(
+            Object sink,
             int level,
             int errorCode,
             long detectorId,
@@ -13,17 +14,26 @@ public class NativeLib {
             String operation,
             String message
     ) {
-        QrcodeLog.runtimeSink.dispatchFromNative(
-                level,
-                errorCode,
-                detectorId,
-                resultId,
-                operation,
-                message
-        );
+        if (sink instanceof ManagedLogSink) {
+            ((ManagedLogSink) sink).dispatchFromNative(
+                    level,
+                    errorCode,
+                    detectorId,
+                    resultId,
+                    operation,
+                    message
+            );
+        }
+    }
+
+    static void onLogSinkDestroyed(Object sink, long lifetimeToken) {
+        if (sink instanceof ManagedLogSink) {
+            ((ManagedLogSink) sink).onNativeSinkDestroyed(lifetimeToken);
+        }
     }
 
     public static native long createDetector();
+    static native long createDetectorWithOptions(long loggerHandle, int logFlags);
     public static native void releaseDetector(long nativeDetector);
     public static native long detectAndDecodePath(long nativeDetector, String path);
     public static native long detectAndDecodeData(long nativeDetector, byte[] data);
@@ -34,5 +44,9 @@ public class NativeLib {
     public static native String getResultText(long nativeResult, int index);
     public static native float[][] getResultPoints(long nativeResult, int index);
     public static native int getLastError();
-    static native int configureLogSink(boolean enabled, int minLevel);
+    static native int createLogger(long[] outHandle);
+    static native int releaseLogger(long loggerHandle);
+    static native int addLogSink(long loggerHandle, Object sink, long lifetimeToken, int minLevel, long[] outSinkId);
+    static native int removeLogSink(long loggerHandle, long sinkId);
+    static native int setLogSinkLevel(long loggerHandle, long sinkId, int minLevel);
 }

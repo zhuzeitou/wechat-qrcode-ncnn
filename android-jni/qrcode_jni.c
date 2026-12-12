@@ -31,33 +31,33 @@ static inline zzt_qrcode_result_h jlong_to_result(jlong handle) {
 
 static thread_local zzt_qrcode_error_t last_error = ZZT_QRCODE_OK;
 
-/* Runtime log sink bridge state.  The native sink exists only while either
- * managed listener list is non-empty. */
-typedef struct {
-    uint64_t generation;
-    int destroyed;
-} NativeLogSinkLifetime;
+static inline zzt_qrcode_logger_h jlong_to_logger(jlong handle) {
+#if UINTPTR_MAX < UINT64_MAX
+    if ((uint64_t) handle > UINTPTR_MAX) return NULL;
+#endif
+    return (zzt_qrcode_logger_h) (uintptr_t) handle;
+}
 
+typedef struct NativeLogSinkContext {
+    JavaVM *jvm;
+    jobject sink_global_ref;
+    jlong lifetime_token;
+    zzt_qrcode_logger_h logger;
+    zzt_qrcode_log_sink_id_t sink_id;
+    struct NativeLogSinkContext *prev, *next;
+    int registered;
+} NativeLogSinkContext;
+
+/* Only the unload registry is shared. Core owns each successfully added
+ * context until destroy_user_data, including during callback-origin removal. */
 static mtx_t g_log_mutex;
 static cnd_t g_log_cv;
-static int g_log_mutex_initialized = 0;
-static JavaVM *g_jvm = NULL;
-static jclass g_log_class = NULL;
-static jmethodID g_log_method = NULL;
-static zzt_qrcode_log_sink_id_t g_log_sink_id = 0;
-static NativeLogSinkLifetime *g_log_lifetime = NULL;
-static uint64_t g_desired_generation = 0;
-static uint64_t g_applied_generation = 0;
-static uint64_t g_transition_token = 0;
-static uint64_t g_lifetime_generation = 0;
-static int g_desired_enabled = 0;
-static int g_actual_enabled = 0;
-static int32_t g_desired_level = ZZT_QRCODE_LOG_LEVEL_WARN;
-static int32_t g_actual_level = ZZT_QRCODE_LOG_LEVEL_WARN;
-static int g_transitioning = 0;
-static int g_unloading = 0;
-static zzt_qrcode_error_t g_log_error = ZZT_QRCODE_OK;
-static thread_local int g_inside_log_callback = 0;
+static NativeLogSinkContext *g_active_sinks;
+static size_t g_live_contexts;
+static int g_unloading;
+static jweak g_log_class;
+static jmethodID g_log_method;
+static jmethodID g_destroy_method;
 static const jchar empty_jchar[] = {0};
 
 /**
@@ -420,17 +420,6 @@ zzt_qrcode_get_result_points_jni(JNIEnv *env, jclass clazz, jlong native_result,
     return points_array;
 }
 
-/* The core owns a lifetime only after add succeeds.  Destruction is its
- * quiescence acknowledgement; it is deliberately separate from registration. */
-static void ZZT_QRCODE_CALLBACK native_log_sink_destroy(void *user_data) {
-    NativeLogSinkLifetime *lifetime = (NativeLogSinkLifetime *) user_data;
-    if (lifetime == NULL || !g_log_mutex_initialized) return;
-    mtx_lock(&g_log_mutex);
-    lifetime->destroyed = 1;
-    cnd_broadcast(&g_log_cv);
-    mtx_unlock(&g_log_mutex);
-}
-
 static jstring utf8_bytes_to_jstring(JNIEnv *env, const char *src, uint32_t len) {
     if (len > INT32_MAX) return NULL;
     if (src == NULL || len == 0) return (*env)->NewString(env, empty_jchar, 0);
@@ -443,181 +432,205 @@ static jstring utf8_bytes_to_jstring(JNIEnv *env, const char *src, uint32_t len)
     return result;
 }
 
-static void ZZT_QRCODE_CALLBACK native_log_callback(
-        const zzt_qrcode_log_event_t *event, void *user_data) {
-    (void) user_data;
-    if (!g_log_mutex_initialized || event == NULL || event->struct_size < sizeof(*event)) return;
-    mtx_lock(&g_log_mutex);
-    JavaVM *jvm = g_jvm;
-    mtx_unlock(&g_log_mutex);
-    if (jvm == NULL) return;
-
+static JNIEnv *callback_env(JavaVM *vm, int *attached) {
     JNIEnv *env = NULL;
-    jint get_env_err = (*jvm)->GetEnv(jvm, (void **) &env, JNI_VERSION_1_6);
-    jboolean did_attach = JNI_FALSE;
-    if (get_env_err == JNI_EDETACHED) {
+    jint status = (*vm)->GetEnv(vm, (void **) &env, JNI_VERSION_1_6);
+    *attached = 0;
+    if (status == JNI_OK) return env;
+    if (status != JNI_EDETACHED) return NULL;
 #ifdef __ANDROID__
-        if ((*jvm)->AttachCurrentThread(jvm, &env, NULL) != JNI_OK) return;
+    status = (*vm)->AttachCurrentThread(vm, &env, NULL);
 #else
-        if ((*jvm)->AttachCurrentThread(jvm, (void **) &env, NULL) != JNI_OK) return;
+    status = (*vm)->AttachCurrentThread(vm, (void **) &env, NULL);
 #endif
-        did_attach = JNI_TRUE;
-    } else if (get_env_err != JNI_OK || env == NULL) return;
-
-    mtx_lock(&g_log_mutex);
-    jclass log_class = g_log_class == NULL ? NULL : (jclass) (*env)->NewLocalRef(env, g_log_class);
-    jmethodID log_method = g_log_method;
-    mtx_unlock(&g_log_mutex);
-    if (log_class == NULL || log_method == NULL) {
-        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
-        if (did_attach) (*jvm)->DetachCurrentThread(jvm);
-        return;
-    }
-
-    jstring operation = utf8_bytes_to_jstring(env, event->operation, event->operation_len);
-    jstring message = operation ? utf8_bytes_to_jstring(env, event->message, event->message_len) : NULL;
-    if (message != NULL) {
-        zzt_qrcode_error_t saved = last_error;
-        ++g_inside_log_callback;
-        (*env)->CallStaticVoidMethod(env, log_class, log_method, (jint) event->level,
-                                     (jint) event->error_code, (jlong) event->detector_id,
-                                     (jlong) event->result_id, operation, message);
-        --g_inside_log_callback;
-        last_error = saved;
-    }
-    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
-    if (message != NULL) (*env)->DeleteLocalRef(env, message);
-    if (operation != NULL) (*env)->DeleteLocalRef(env, operation);
-    (*env)->DeleteLocalRef(env, log_class);
-    if (did_attach) (*jvm)->DetachCurrentThread(jvm);
+    if (status != JNI_OK) return NULL;
+    *attached = 1;
+    return env;
 }
 
-/* Exactly one caller owns a transition.  Native calls run with the mutex
- * released; stale calls can therefore never commit a newer desired generation. */
-static zzt_qrcode_error_t reconcile_log_sink(int enabled, int32_t level) {
-    if (!g_log_mutex_initialized) return ZZT_QRCODE_ERROR_INTERNAL;
-    mtx_lock(&g_log_mutex);
-    if (level < ZZT_QRCODE_LOG_LEVEL_VERBOSE || level > ZZT_QRCODE_LOG_LEVEL_ERROR) {
-        g_log_error = ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
-        mtx_unlock(&g_log_mutex);
-        return g_log_error;
-    }
-    if (g_unloading) enabled = 0;
-    if (enabled != g_desired_enabled || level != g_desired_level) {
-        g_desired_enabled = enabled;
-        g_desired_level = level;
-        ++g_desired_generation;
-    }
-    if (g_inside_log_callback) {
-        mtx_unlock(&g_log_mutex);
-        return ZZT_QRCODE_OK;
-    }
-    while (g_transitioning) cnd_wait(&g_log_cv, &g_log_mutex);
-    if (g_actual_enabled == g_desired_enabled &&
-        (!g_actual_enabled || g_actual_level == g_desired_level)) {
-        g_log_error = ZZT_QRCODE_OK;
-        mtx_unlock(&g_log_mutex);
-        return ZZT_QRCODE_OK;
-    }
+static void unlink_sink_locked(NativeLogSinkContext *ctx) {
+    if (!ctx->registered) return;
+    if (ctx->prev) ctx->prev->next = ctx->next;
+    else g_active_sinks = ctx->next;
+    if (ctx->next) ctx->next->prev = ctx->prev;
+    ctx->registered = 0;
+}
 
-    const uint64_t token = ++g_transition_token;
-    const uint64_t generation = g_desired_generation;
-    const int target_enabled = g_desired_enabled;
-    const int32_t target_level = g_desired_level;
-    const zzt_qrcode_log_sink_id_t old_sink_id = g_log_sink_id;
-    NativeLogSinkLifetime *lifetime = NULL;
-    int remove = 0, update = 0;
-    g_transitioning = 1;
-    if (target_enabled && !g_actual_enabled) {
-        lifetime = calloc(1, sizeof(*lifetime));
-        if (lifetime == NULL) {
-            g_transitioning = 0;
-            g_log_error = ZZT_QRCODE_ERROR_OUT_OF_MEMORY;
-            cnd_broadcast(&g_log_cv);
-            mtx_unlock(&g_log_mutex);
-            return g_log_error;
-        }
-        lifetime->generation = ++g_lifetime_generation;
-    } else if (!target_enabled && g_actual_enabled) {
-        remove = 1;
-        lifetime = g_log_lifetime;
-    } else {
-        update = 1;
-    }
+static void free_context(NativeLogSinkContext *ctx) {
+    free(ctx);
+    mtx_lock(&g_log_mutex);
+    if (--g_live_contexts == 0) cnd_broadcast(&g_log_cv);
+    mtx_unlock(&g_log_mutex);
+}
+
+static void ZZT_QRCODE_CALLBACK native_log_sink_destroy(void *user_data) {
+    NativeLogSinkContext *ctx = user_data;
+    mtx_lock(&g_log_mutex);
+    unlink_sink_locked(ctx);
+    int notify = !g_unloading;
     mtx_unlock(&g_log_mutex);
 
-    zzt_qrcode_error_t error;
-    zzt_qrcode_log_sink_id_t new_sink_id = 0;
-    if (lifetime != NULL && !remove) {
-        zzt_qrcode_log_sink_options_t options = ZZT_QRCODE_LOG_SINK_OPTIONS_INIT;
-        options.callback = native_log_callback;
-        options.user_data = lifetime;
-        options.destroy_user_data = native_log_sink_destroy;
-        options.min_level = target_level;
-        error = zzt_qrcode_add_runtime_log_sink(&options, &new_sink_id);
-    } else if (remove) {
-        error = zzt_qrcode_remove_runtime_log_sink(old_sink_id);
-    } else if (update) {
-        error = zzt_qrcode_set_runtime_log_sink_level(old_sink_id, target_level);
-    } else {
-        error = ZZT_QRCODE_ERROR_INTERNAL;
-    }
-
-    mtx_lock(&g_log_mutex);
-    if (!g_transitioning || token != g_transition_token || generation != g_desired_generation) {
-        const int remove_new_sink = lifetime != NULL && !remove &&
-                                    error == ZZT_QRCODE_OK && new_sink_id != 0;
-        mtx_unlock(&g_log_mutex);
-        if (remove_new_sink) (void) zzt_qrcode_remove_runtime_log_sink(new_sink_id);
-        mtx_lock(&g_log_mutex);
-        if (remove && error == ZZT_QRCODE_OK && lifetime != NULL && lifetime->destroyed) {
-            free(lifetime);
-            g_log_lifetime = NULL;
-            g_log_sink_id = 0;
-            g_actual_enabled = 0;
-        } else if (update && error == ZZT_QRCODE_OK) {
-            g_actual_level = target_level;
-        } else if (lifetime != NULL && !remove) {
-            free(lifetime);
-        }
-        if (g_transitioning && token == g_transition_token) {
-            g_transitioning = 0;
-            cnd_broadcast(&g_log_cv);
-        }
-        mtx_unlock(&g_log_mutex);
-        return error;
-    }
-    if (error == ZZT_QRCODE_OK) {
-        if (remove) {
-            if (lifetime == NULL || !lifetime->destroyed) {
-                error = ZZT_QRCODE_ERROR_INTERNAL;
-            } else {
-                free(lifetime);
-                g_log_lifetime = NULL;
-                g_log_sink_id = 0;
-                g_actual_enabled = 0;
+    int attached;
+    JNIEnv *env = callback_env(ctx->jvm, &attached);
+    if (env != NULL) {
+        if (notify && !(*env)->ExceptionCheck(env)) {
+            jclass cls = (jclass) (*env)->NewLocalRef(env, g_log_class);
+            if (cls != NULL) {
+                zzt_qrcode_error_t saved = last_error;
+                (*env)->CallStaticVoidMethod(env, cls, g_destroy_method,
+                                             ctx->sink_global_ref, ctx->lifetime_token);
+                last_error = saved;
+                (*env)->DeleteLocalRef(env, cls);
             }
-        } else if (update) {
-            g_actual_level = target_level;
-        } else {
-            g_log_lifetime = lifetime;
-            g_log_sink_id = new_sink_id;
-            g_actual_enabled = 1;
-            g_actual_level = target_level;
+            if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
         }
+        (*env)->DeleteGlobalRef(env, ctx->sink_global_ref);
+        if (attached) (*ctx->jvm)->DetachCurrentThread(ctx->jvm);
     }
-    if (error != ZZT_QRCODE_OK && lifetime != NULL && !remove) free(lifetime);
-    g_log_error = error;
-    g_applied_generation = generation;
-    g_transitioning = 0;
-    cnd_broadcast(&g_log_cv);
-    mtx_unlock(&g_log_mutex);
+    free_context(ctx);
+}
+
+static void ZZT_QRCODE_CALLBACK native_log_callback(
+        const zzt_qrcode_log_event_t *event, void *user_data) {
+    if (!event || event->struct_size < sizeof(*event)) return;
+    NativeLogSinkContext *ctx = user_data;
+    int attached;
+    JNIEnv *env = callback_env(ctx->jvm, &attached);
+    if (!env) return;
+
+    /* Never consume an exception belonging to the enclosing detector call. */
+    if (!(*env)->ExceptionCheck(env)) {
+        jclass cls = (jclass) (*env)->NewLocalRef(env, g_log_class);
+        jobject sink = cls ? (*env)->NewLocalRef(env, ctx->sink_global_ref) : NULL;
+        jstring operation = sink ? utf8_bytes_to_jstring(env, event->operation, event->operation_len) : NULL;
+        jstring message = operation ? utf8_bytes_to_jstring(env, event->message, event->message_len) : NULL;
+        if (message) {
+            zzt_qrcode_error_t saved = last_error;
+            (*env)->CallStaticVoidMethod(env, cls, g_log_method, sink, (jint) event->level,
+                                         (jint) event->error_code, (jlong) event->detector_id,
+                                         (jlong) event->result_id, operation, message);
+            last_error = saved;
+        }
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        if (message) (*env)->DeleteLocalRef(env, message);
+        if (operation) (*env)->DeleteLocalRef(env, operation);
+        if (sink) (*env)->DeleteLocalRef(env, sink);
+        if (cls) (*env)->DeleteLocalRef(env, cls);
+    }
+    if (attached) (*ctx->jvm)->DetachCurrentThread(ctx->jvm);
+}
+
+static jlong create_detector_with_options(JNIEnv *env, jclass cls, jlong handle, jint flags) {
+    if (!handle && !flags) return zzt_qrcode_create_detector_jni(env, cls);
+    zzt_qrcode_detector_options_t options = ZZT_QRCODE_DETECTOR_OPTIONS_INIT;
+    options.logger = jlong_to_logger(handle);
+    if (handle && !options.logger) {
+        last_error = ZZT_QRCODE_ERROR_INVALID_HANDLE;
+        return 0;
+    }
+    options.log_flags = (uint32_t) flags;
+    zzt_qrcode_detector_h detector = NULL;
+    last_error = zzt_qrcode_create_detector_with_options(&options, &detector);
+    return last_error == ZZT_QRCODE_OK ? handle_to_jlong(detector) : 0;
+}
+
+static jint create_logger(JNIEnv *env, jclass cls, jlongArray out) {
+    (void) cls;
+    if (!out || (*env)->GetArrayLength(env, out) < 1) return ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
+    zzt_qrcode_logger_h logger = NULL;
+    zzt_qrcode_error_t error = zzt_qrcode_create_logger(&logger);
+    if (error == ZZT_QRCODE_OK) {
+        jlong value = handle_to_jlong(logger);
+        (*env)->SetLongArrayRegion(env, out, 0, 1, &value);
+    }
     return error;
 }
 
-jint zzt_qrcode_configure_log_sink_jni(JNIEnv *env, jclass clazz, jboolean enabled, jint level) {
-    (void) env; (void) clazz;
-    return (jint) reconcile_log_sink(enabled == JNI_TRUE, (int32_t) level);
+static jint release_logger(JNIEnv *env, jclass cls, jlong handle) {
+    (void) env; (void) cls;
+    return zzt_qrcode_release_logger(jlong_to_logger(handle));
+}
+
+static jint remove_sink(zzt_qrcode_logger_h logger, zzt_qrcode_log_sink_id_t id) {
+    return logger ? zzt_qrcode_logger_remove_sink(logger, id) : zzt_qrcode_remove_runtime_log_sink(id);
+}
+
+static jint add_log_sink(JNIEnv *env, jclass cls, jlong handle, jobject sink, jlong token,
+                         jint level, jlongArray out) {
+    (void) cls;
+    if (!sink || !out || (*env)->GetArrayLength(env, out) < 1) return ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
+    zzt_qrcode_logger_h logger = jlong_to_logger(handle);
+    if (handle && !logger) return ZZT_QRCODE_ERROR_INVALID_HANDLE;
+
+    NativeLogSinkContext *ctx = calloc(1, sizeof(*ctx));
+    if (!ctx) return ZZT_QRCODE_ERROR_OUT_OF_MEMORY;
+    if ((*env)->GetJavaVM(env, &ctx->jvm) != JNI_OK) {
+        free(ctx);
+        return ZZT_QRCODE_ERROR_INTERNAL;
+    }
+    ctx->logger = logger;
+    ctx->lifetime_token = token;
+    ctx->sink_global_ref = (*env)->NewGlobalRef(env, sink);
+    if (!ctx->sink_global_ref) {
+        free(ctx);
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        return ZZT_QRCODE_ERROR_OUT_OF_MEMORY;
+    }
+
+    mtx_lock(&g_log_mutex);
+    int unloading = g_unloading;
+    ++g_live_contexts;
+    mtx_unlock(&g_log_mutex);
+
+    zzt_qrcode_log_sink_options_t options = ZZT_QRCODE_LOG_SINK_OPTIONS_INIT;
+    options.callback = native_log_callback;
+    options.user_data = ctx;
+    options.destroy_user_data = native_log_sink_destroy;
+    options.min_level = level;
+    zzt_qrcode_log_sink_id_t id = 0;
+    zzt_qrcode_error_t error = ZZT_QRCODE_ERROR_INVALID_HANDLE;
+    if (!unloading) {
+        error = logger ? zzt_qrcode_logger_add_sink(logger, &options, &id)
+                       : zzt_qrcode_add_runtime_log_sink(&options, &id);
+    }
+    if (error != ZZT_QRCODE_OK) {
+        (*env)->DeleteGlobalRef(env, ctx->sink_global_ref);
+        free_context(ctx);
+        return error;
+    }
+
+    mtx_lock(&g_log_mutex);
+    unloading = g_unloading;
+    if (!unloading) {
+        ctx->sink_id = id;
+        ctx->registered = 1;
+        ctx->next = g_active_sinks;
+        if (ctx->next) ctx->next->prev = ctx;
+        g_active_sinks = ctx;
+    }
+    mtx_unlock(&g_log_mutex);
+    if (unloading) {
+        remove_sink(logger, id);
+        return ZZT_QRCODE_ERROR_INVALID_HANDLE;
+    }
+    jlong value = (jlong) id;
+    (*env)->SetLongArrayRegion(env, out, 0, 1, &value);
+    return ZZT_QRCODE_OK;
+}
+
+static jint remove_log_sink(JNIEnv *env, jclass cls, jlong handle, jlong id) {
+    (void) env; (void) cls;
+    zzt_qrcode_logger_h logger = jlong_to_logger(handle);
+    if (handle && !logger) return ZZT_QRCODE_ERROR_INVALID_HANDLE;
+    return remove_sink(logger, (uint64_t) id);
+}
+
+static jint set_log_sink_level(JNIEnv *env, jclass cls, jlong handle, jlong id, jint level) {
+    (void) env; (void) cls;
+    zzt_qrcode_logger_h logger = jlong_to_logger(handle);
+    if (handle && !logger) return ZZT_QRCODE_ERROR_INVALID_HANDLE;
+    return logger ? zzt_qrcode_logger_set_sink_level(logger, (uint64_t) id, (zzt_qrcode_log_level_t) level)
+                  : zzt_qrcode_set_runtime_log_sink_level((uint64_t) id, (zzt_qrcode_log_level_t) level);
 }
 
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
@@ -625,33 +638,18 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
     JNIEnv *env = NULL;
     if ((*vm)->GetEnv(vm, (void **) &env, JNI_VERSION_1_6) != JNI_OK) return JNI_ERR;
     jclass cls = (*env)->FindClass(env, "xyz/zhuzeitou/qrcode/NativeLib");
-    if (cls == NULL) return JNI_ERR;
-    if (!g_log_mutex_initialized &&
-        (mtx_init(&g_log_mutex, mtx_plain) != thrd_success ||
-         cnd_init(&g_log_cv) != thrd_success)) {
-        (*env)->DeleteLocalRef(env, cls);
-        return JNI_ERR;
-    }
-    g_log_mutex_initialized = 1;
-    mtx_lock(&g_log_mutex);
-    g_jvm = vm;
-    g_log_class = (jclass) (*env)->NewGlobalRef(env, cls);
-    if (g_log_class != NULL)
-        g_log_method = (*env)->GetStaticMethodID(env, g_log_class, "dispatchLog",
-                                                "(IIJJLjava/lang/String;Ljava/lang/String;)V");
-    jclass failed_log_class = NULL;
-    if (g_log_class == NULL || g_log_method == NULL) {
-        failed_log_class = g_log_class;
-        g_jvm = NULL;
-        g_log_class = NULL;
-        g_log_method = NULL;
-        mtx_unlock(&g_log_mutex);
-        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
-        if (failed_log_class != NULL) (*env)->DeleteGlobalRef(env, failed_log_class);
-        (*env)->DeleteLocalRef(env, cls);
-        return JNI_ERR;
-    }
-    mtx_unlock(&g_log_mutex);
+    if (!cls) return JNI_ERR;
+    g_log_method = (*env)->GetStaticMethodID(env, cls, "dispatchLog",
+            "(Ljava/lang/Object;IIJJLjava/lang/String;Ljava/lang/String;)V");
+    if (!g_log_method) return JNI_ERR;
+    g_destroy_method = (*env)->GetStaticMethodID(env, cls, "onLogSinkDestroyed", "(Ljava/lang/Object;J)V");
+    if (!g_destroy_method) return JNI_ERR;
+    // Do not pin the class loader for the lifetime of an idle library.
+    g_log_class = (*env)->NewWeakGlobalRef(env, cls);
+    if (!g_log_class) return JNI_ERR;
+    if (mtx_init(&g_log_mutex, mtx_plain) != thrd_success) goto fail;
+    if (cnd_init(&g_log_cv) != thrd_success) goto fail_mutex;
+
     JNINativeMethod methods[] = {
             {"createDetector", "()J", (void *) zzt_qrcode_create_detector_jni},
             {"releaseDetector", "(J)V", (void *) zzt_qrcode_release_detector_jni},
@@ -664,38 +662,44 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
             {"getResultText", "(JI)Ljava/lang/String;", (void *) zzt_qrcode_get_result_text_jni},
             {"getResultPoints", "(JI)[[F", (void *) zzt_qrcode_get_result_points_jni},
             {"getLastError", "()I", (void *) zzt_qrcode_get_last_error_jni},
-            {"configureLogSink", "(ZI)I", (void *) zzt_qrcode_configure_log_sink_jni},
+            {"createDetectorWithOptions", "(JI)J", (void *) create_detector_with_options},
+            {"createLogger", "([J)I", (void *) create_logger},
+            {"releaseLogger", "(J)I", (void *) release_logger},
+            {"addLogSink", "(JLjava/lang/Object;JI[J)I", (void *) add_log_sink},
+            {"removeLogSink", "(JJ)I", (void *) remove_log_sink},
+            {"setLogSinkLevel", "(JJI)I", (void *) set_log_sink_level},
     };
-    jint result = (*env)->RegisterNatives(env, cls, methods, sizeof(methods) / sizeof(methods[0]));
-    (*env)->DeleteLocalRef(env, cls);
-    if (result != JNI_OK) {
-        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
-        mtx_lock(&g_log_mutex);
-        jclass reg_failed_class = g_log_class;
-        g_jvm = NULL;
-        g_log_class = NULL;
-        g_log_method = NULL;
-        mtx_unlock(&g_log_mutex);
-        if (reg_failed_class != NULL) (*env)->DeleteGlobalRef(env, reg_failed_class);
-        return JNI_ERR;
+    if ((*env)->RegisterNatives(env, cls, methods, sizeof(methods) / sizeof(methods[0])) == JNI_OK) {
+        (*env)->DeleteLocalRef(env, cls);
+        return JNI_VERSION_1_6;
     }
-    return JNI_VERSION_1_6;
+    cnd_destroy(&g_log_cv);
+fail_mutex:
+    mtx_destroy(&g_log_mutex);
+fail:
+    (*env)->DeleteWeakGlobalRef(env, g_log_class);
+    (*env)->DeleteLocalRef(env, cls);
+    return JNI_ERR;
 }
 
 JNIEXPORT void JNICALL JNI_OnUnload(JavaVM *vm, void *reserved) {
     (void) reserved;
-    if (!g_log_mutex_initialized) return;
     mtx_lock(&g_log_mutex);
     g_unloading = 1;
+    while (g_active_sinks) {
+        NativeLogSinkContext *ctx = g_active_sinks;
+        zzt_qrcode_logger_h logger = ctx->logger;
+        zzt_qrcode_log_sink_id_t id = ctx->sink_id;
+        unlink_sink_locked(ctx);
+        mtx_unlock(&g_log_mutex);
+        remove_sink(logger, id);
+        mtx_lock(&g_log_mutex);
+    }
+    while (g_live_contexts) cnd_wait(&g_log_cv, &g_log_mutex);
     mtx_unlock(&g_log_mutex);
-    (void) reconcile_log_sink(0, ZZT_QRCODE_LOG_LEVEL_WARN);
+    cnd_destroy(&g_log_cv);
+    mtx_destroy(&g_log_mutex);
     JNIEnv *env = NULL;
-    mtx_lock(&g_log_mutex);
-    jclass log_class = g_log_class;
-    g_jvm = NULL;
-    g_log_class = NULL;
-    g_log_method = NULL;
-    mtx_unlock(&g_log_mutex);
-    if ((*vm)->GetEnv(vm, (void **) &env, JNI_VERSION_1_6) == JNI_OK && env != NULL && log_class != NULL)
-        (*env)->DeleteGlobalRef(env, log_class);
+    if ((*vm)->GetEnv(vm, (void **) &env, JNI_VERSION_1_6) == JNI_OK)
+        (*env)->DeleteWeakGlobalRef(env, g_log_class);
 }

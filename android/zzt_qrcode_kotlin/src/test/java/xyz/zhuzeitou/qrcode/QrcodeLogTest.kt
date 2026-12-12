@@ -4,40 +4,118 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
+import java.lang.reflect.Modifier
 import java.util.ArrayDeque
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 class QrcodeLogTest {
 
-    private data class ConfigureCall(val enabled: Boolean, val minLevel: Int)
+    private data class MethodSignature(
+        val name: String,
+        val params: List<Class<*>>,
+        val returnType: Class<*>
+    )
 
-    private class TestSinkBackend : SinkBackend {
-        val calls = CopyOnWriteArrayList<ConfigureCall>()
-        private val scriptedResults = ArrayDeque<Int>()
-        @Volatile
-        var defaultResult: Int = 0
-        @Volatile
-        var onConfigure: ((Boolean, Int) -> Unit)? = null
+    private class FakeSinkBackend : SinkBackend {
+        private data class Entry(val sink: ManagedLogSink, val token: Long, var minLevel: Int)
 
-        fun enqueueResult(result: Int) {
-            synchronized(scriptedResults) {
-                scriptedResults.addLast(result)
+        private val lock = Any()
+        private val entries = LinkedHashMap<Long, Entry>()
+        private val pendingDestroys = ArrayDeque<Pair<ManagedLogSink, Long>>()
+        private var nextSinkId = 1L
+        private var callbackDepth = 0
+
+        val addCalls = AtomicInteger(0)
+        val removeCalls = AtomicInteger(0)
+        val setLevelCalls = AtomicInteger(0)
+        @Volatile var lastMinLevel: Int = -1
+        @Volatile var addError: Int = 0
+        @Volatile var removeError: Int = 0
+        @Volatile var setLevelError: Int = 0
+        @Volatile var delayDestroyInCallback: Boolean = false
+        @Volatile var onAdd: (() -> Unit)? = null
+        @Volatile var onRemove: (() -> Unit)? = null
+
+        fun activeCount(): Int = synchronized(lock) { entries.size }
+
+        override fun addSink(sink: ManagedLogSink, lifetimeToken: Long, minLevel: Int, outSinkId: LongArray): Int {
+            addCalls.incrementAndGet()
+            lastMinLevel = minLevel
+            onAdd?.invoke()
+            val err = addError
+            if (err != 0) return err
+            synchronized(lock) {
+                val id = nextSinkId++
+                entries[id] = Entry(sink, lifetimeToken, minLevel)
+                outSinkId[0] = id
             }
+            return 0
         }
 
-        override fun configure(enabled: Boolean, minLevel: Int): Int {
-            calls.add(ConfigureCall(enabled, minLevel))
-            val result = synchronized(scriptedResults) {
-                if (scriptedResults.isEmpty()) defaultResult else scriptedResults.removeFirst()
+        override fun removeSink(sinkId: Long): Int {
+            removeCalls.incrementAndGet()
+            onRemove?.invoke()
+            val err = removeError
+            if (err != 0) return err
+            val removed: Entry
+            val defer: Boolean
+            synchronized(lock) {
+                removed = entries.remove(sinkId)
+                    ?: return QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE.value
+                defer = delayDestroyInCallback && callbackDepth > 0
+                if (defer) pendingDestroys.addLast(removed.sink to removed.token)
             }
-            onConfigure?.invoke(enabled, minLevel)
-            return result
+            if (!defer) {
+                removed.sink.onNativeSinkDestroyed(removed.token)
+            }
+            return 0
+        }
+
+        override fun setSinkLevel(sinkId: Long, minLevel: Int): Int {
+            setLevelCalls.incrementAndGet()
+            lastMinLevel = minLevel
+            val err = setLevelError
+            if (err != 0) return err
+            synchronized(lock) {
+                val entry = entries[sinkId]
+                    ?: return QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE.value
+                entry.minLevel = minLevel
+            }
+            return 0
+        }
+
+        fun dispatchNative(sink: ManagedLogSink, event: QrcodeLogEvent) {
+            synchronized(lock) { callbackDepth++ }
+            try {
+                sink.dispatchFromNative(
+                    event.level.nativeValue,
+                    event.errorCode.value,
+                    event.detectorId,
+                    event.resultId,
+                    event.operation,
+                    event.message
+                )
+            } finally {
+                val destroys = ArrayList<Pair<ManagedLogSink, Long>>()
+                synchronized(lock) {
+                    if (--callbackDepth == 0) {
+                        while (pendingDestroys.isNotEmpty()) {
+                            destroys.add(pendingDestroys.removeFirst())
+                        }
+                    }
+                }
+                for ((target, token) in destroys) {
+                    target.onNativeSinkDestroyed(token)
+                }
+            }
         }
     }
 
@@ -45,40 +123,152 @@ class QrcodeLogTest {
         @Volatile var mainThread: Boolean = false
     ) : MainThreadDispatcher {
         private val queue = ArrayDeque<Runnable>()
-        @Volatile
-        var acceptPosts: Boolean = true
-        val postCalls = AtomicInteger(0)
 
         override fun isMainThread(): Boolean = mainThread
 
         override fun post(task: Runnable): Boolean {
-            postCalls.incrementAndGet()
-            if (!acceptPosts) {
-                return false
-            }
-            synchronized(queue) {
-                queue.addLast(task)
-            }
+            synchronized(queue) { queue.addLast(task) }
             return true
         }
 
         fun pendingCount(): Int = synchronized(queue) { queue.size }
 
-        fun drainOne(): Boolean {
-            val task = synchronized(queue) {
-                if (queue.isEmpty()) null else queue.removeFirst()
-            } ?: return false
-            task.run()
-            return true
-        }
-
         fun drainAll(): Int {
             var count = 0
-            while (drainOne()) {
+            while (true) {
+                val task = synchronized(queue) { if (queue.isEmpty()) null else queue.removeFirst() } ?: break
+                task.run()
                 count++
             }
             return count
         }
+    }
+
+    private class LoggerTestBridge : NativeBridge {
+        private data class SinkEntry(val loggerHandle: Long, val sink: ManagedLogSink, val token: Long, var level: Int)
+
+        private val lock = Any()
+        private val sinks = LinkedHashMap<Long, SinkEntry>()
+        private var nextSinkId = 1L
+        private var callbackDepth = 0
+        private val pendingDestroys = ArrayDeque<Pair<ManagedLogSink, Long>>()
+
+        var nextLoggerHandle = 500L
+        var createLoggerError = 0
+        var releaseLoggerError = 0
+        var delayDestroyInCallback = false
+        val createdLoggers = CopyOnWriteArrayList<Long>()
+        val releasedLoggers = CopyOnWriteArrayList<Long>()
+        val addSinkLoggers = CopyOnWriteArrayList<Long>()
+        val removeSinkLoggers = CopyOnWriteArrayList<Long>()
+        val setLevelLoggers = CopyOnWriteArrayList<Pair<Long, Int>>()
+
+        override fun createLogger(outHandle: LongArray): Int {
+            outHandle[0] = nextLoggerHandle
+            if (nextLoggerHandle != 0L) createdLoggers.add(nextLoggerHandle)
+            return createLoggerError
+        }
+
+        override fun releaseLogger(loggerHandle: Long): Int {
+            releasedLoggers.add(loggerHandle)
+            return releaseLoggerError
+        }
+
+        override fun addLogSink(
+            loggerHandle: Long,
+            sink: Any,
+            lifetimeToken: Long,
+            minLevel: Int,
+            outSinkId: LongArray
+        ): Int {
+            addSinkLoggers.add(loggerHandle)
+            synchronized(lock) {
+                val id = nextSinkId++
+                sinks[id] = SinkEntry(loggerHandle, sink as ManagedLogSink, lifetimeToken, minLevel)
+                outSinkId[0] = id
+            }
+            return 0
+        }
+
+        override fun removeLogSink(loggerHandle: Long, sinkId: Long): Int {
+            removeSinkLoggers.add(loggerHandle)
+            val entry: SinkEntry
+            val defer: Boolean
+            synchronized(lock) {
+                entry = sinks.remove(sinkId)
+                    ?: return QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE.value
+                defer = delayDestroyInCallback && callbackDepth > 0
+                if (defer) pendingDestroys.addLast(entry.sink to entry.token)
+            }
+            if (!defer) {
+                entry.sink.onNativeSinkDestroyed(entry.token)
+            }
+            return 0
+        }
+
+        override fun setLogSinkLevel(loggerHandle: Long, sinkId: Long, minLevel: Int): Int {
+            setLevelLoggers.add(loggerHandle to minLevel)
+            synchronized(lock) {
+                val entry = sinks[sinkId]
+                    ?: return QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE.value
+                entry.level = minLevel
+            }
+            return 0
+        }
+
+        fun dispatchNativeToAll(level: LogLevel, operation: String, message: String, detectorId: Long = 11L) {
+            val snapshot = synchronized(lock) {
+                callbackDepth++
+                sinks.values.toList()
+            }
+            try {
+                for (entry in snapshot) {
+                    if (level.nativeValue >= entry.level) {
+                        entry.sink.dispatchFromNative(level.nativeValue, 0, detectorId, 0L, operation, message)
+                    }
+                }
+            } finally {
+                val destroys = ArrayList<Pair<ManagedLogSink, Long>>()
+                synchronized(lock) {
+                    if (--callbackDepth == 0) {
+                        while (pendingDestroys.isNotEmpty()) {
+                            destroys.add(pendingDestroys.removeFirst())
+                        }
+                    }
+                }
+                for ((target, token) in destroys) {
+                    target.onNativeSinkDestroyed(token)
+                }
+            }
+        }
+
+        override fun createDetector(): Long = throw AssertionError("unexpected createDetector")
+        override fun createDetectorWithOptions(loggerHandle: Long, logFlags: Int): Long =
+            throw AssertionError("unexpected createDetectorWithOptions")
+        override fun releaseDetector(nativeDetector: Long): Unit =
+            throw AssertionError("unexpected releaseDetector")
+        override fun detectAndDecodePath(nativeDetector: Long, path: String): Long =
+            throw AssertionError("unexpected detectAndDecodePath")
+        override fun detectAndDecodeData(nativeDetector: Long, data: ByteArray): Long =
+            throw AssertionError("unexpected detectAndDecodeData")
+        override fun detectAndDecodePixels(
+            nativeDetector: Long, pixels: ByteArray, format: Int, width: Int, height: Int, stride: Int
+        ): Long = throw AssertionError("unexpected detectAndDecodePixels(ByteArray)")
+        override fun detectAndDecodePixels(
+            nativeDetector: Long, pixels: IntArray, format: Int, width: Int, height: Int, stride: Int
+        ): Long = throw AssertionError("unexpected detectAndDecodePixels(IntArray)")
+        override fun releaseResult(nativeResult: Long): Unit =
+            throw AssertionError("unexpected releaseResult")
+        override fun getResultSize(nativeResult: Long): Int =
+            throw AssertionError("unexpected getResultSize")
+        override fun getResultText(nativeResult: Long, index: Int): String? =
+            throw AssertionError("unexpected getResultText")
+        override fun getResultPoints(nativeResult: Long, index: Int): Array<FloatArray>? =
+            throw AssertionError("unexpected getResultPoints")
+        override fun getLastError(): Int = throw AssertionError("unexpected getLastError")
+        override fun log(
+            level: LogLevel, errorCode: QrcodeResults.QrcodeErrorCode, operation: String, message: String
+        ) = throw AssertionError("unexpected runtime log")
     }
 
     private fun event(
@@ -86,224 +276,306 @@ class QrcodeLogTest {
         errorCode: QrcodeResults.QrcodeErrorCode = QrcodeResults.QrcodeErrorCode.OK,
         operation: String = "op",
         message: String = "msg",
-        detectorId: Long = 0L,
+        detectorId: Long = 1L,
         resultId: Long = 0L
-    ): QrcodeLogEvent = QrcodeLogEvent(
-        level = level,
-        errorCode = errorCode,
-        operation = operation,
-        message = message,
-        detectorId = detectorId,
-        resultId = resultId
-    )
+    ) = QrcodeLogEvent(level, errorCode, operation, message, detectorId, resultId)
 
     @Test
-    fun runtimeSinkIsExposedOnQrcodeLog() {
-        val runtimeSink: ManagedLogSink = QrcodeLog.runtimeSink
-        assertNotNull(runtimeSink)
-        val samBackend = SinkBackend { _, _ -> 0 }
-        assertEquals(0, samBackend.configure(false, LogLevel.WARN.nativeValue))
-    }
-
-    @Test
-    fun lazyEnableOnFirstListenerAndDisableOnLastListener() {
-        val backend = TestSinkBackend()
-        val dispatcher = ManualMainThreadDispatcher()
-        val sink = ManagedLogSink(backend, dispatcher)
-
-        val direct = QrcodeLogCallback { }
-        val main = QrcodeLogCallback { }
-
-        assertTrue(backend.calls.isEmpty())
-
-        sink.add(direct)
-        assertEquals(listOf(ConfigureCall(true, LogLevel.WARN.nativeValue)), backend.calls.toList())
-
-        sink.remove(direct)
-        assertEquals(
-            listOf(
-                ConfigureCall(true, LogLevel.WARN.nativeValue),
-                ConfigureCall(false, LogLevel.WARN.nativeValue)
-            ),
-            backend.calls.toList()
+    fun nativeLibHasExact17NativeMethodsAnd2StaticCallbacksWithoutMangling() {
+        val clazz = Class.forName("xyz.zhuzeitou.qrcode.NativeLib", false, QrcodeLogTest::class.java.classLoader)
+        val nonSynthetic = clazz.declaredMethods.filter { !it.isSynthetic }
+        assertTrue(
+            "Unexpected mangled or obsolete method names: ${nonSynthetic.map { it.name }}",
+            nonSynthetic.none { it.name.contains('$') || it.name == "configureLogSink" }
         )
 
-        sink.addMainThread(main)
-        assertEquals(3, backend.calls.size)
-        assertEquals(ConfigureCall(true, LogLevel.WARN.nativeValue), backend.calls[2])
+        val expectedNative = setOf(
+            MethodSignature("createDetector", emptyList(), java.lang.Long.TYPE),
+            MethodSignature("createDetectorWithOptions", listOf(java.lang.Long.TYPE, Integer.TYPE), java.lang.Long.TYPE),
+            MethodSignature("releaseDetector", listOf(java.lang.Long.TYPE), Void.TYPE),
+            MethodSignature("detectAndDecodePath", listOf(java.lang.Long.TYPE, String::class.java), java.lang.Long.TYPE),
+            MethodSignature("detectAndDecodeData", listOf(java.lang.Long.TYPE, ByteArray::class.java), java.lang.Long.TYPE),
+            MethodSignature(
+                "detectAndDecodePixels",
+                listOf(java.lang.Long.TYPE, ByteArray::class.java, Integer.TYPE, Integer.TYPE, Integer.TYPE, Integer.TYPE),
+                java.lang.Long.TYPE
+            ),
+            MethodSignature(
+                "detectAndDecodePixels",
+                listOf(java.lang.Long.TYPE, IntArray::class.java, Integer.TYPE, Integer.TYPE, Integer.TYPE, Integer.TYPE),
+                java.lang.Long.TYPE
+            ),
+            MethodSignature("releaseResult", listOf(java.lang.Long.TYPE), Void.TYPE),
+            MethodSignature("getResultSize", listOf(java.lang.Long.TYPE), Integer.TYPE),
+            MethodSignature("getResultText", listOf(java.lang.Long.TYPE, Integer.TYPE), String::class.java),
+            MethodSignature("getResultPoints", listOf(java.lang.Long.TYPE, Integer.TYPE), Array<FloatArray>::class.java),
+            MethodSignature("getLastError", emptyList(), Integer.TYPE),
+            MethodSignature("createLogger", listOf(LongArray::class.java), Integer.TYPE),
+            MethodSignature("releaseLogger", listOf(java.lang.Long.TYPE), Integer.TYPE),
+            MethodSignature(
+                "addLogSink",
+                listOf(java.lang.Long.TYPE, Any::class.java, java.lang.Long.TYPE, Integer.TYPE, LongArray::class.java),
+                Integer.TYPE
+            ),
+            MethodSignature("removeLogSink", listOf(java.lang.Long.TYPE, java.lang.Long.TYPE), Integer.TYPE),
+            MethodSignature("setLogSinkLevel", listOf(java.lang.Long.TYPE, java.lang.Long.TYPE, Integer.TYPE), Integer.TYPE)
+        )
 
-        sink.removeMainThread(main)
-        assertEquals(4, backend.calls.size)
-        assertEquals(ConfigureCall(false, LogLevel.WARN.nativeValue), backend.calls[3])
+        val nativeMethods = nonSynthetic.filter { Modifier.isNative(it.modifiers) }
+        assertEquals(17, nativeMethods.size)
+        nativeMethods.forEach { assertTrue("${it.name} must be static", Modifier.isStatic(it.modifiers)) }
+        val actualNative = nativeMethods.map {
+            MethodSignature(it.name, it.parameterTypes.toList(), it.returnType)
+        }.toSet()
+        assertEquals(expectedNative, actualNative)
+
+        val expectedCallbacks = setOf(
+            MethodSignature(
+                "dispatchLog",
+                listOf(
+                    Any::class.java, Integer.TYPE, Integer.TYPE,
+                    java.lang.Long.TYPE, java.lang.Long.TYPE,
+                    String::class.java, String::class.java
+                ),
+                Void.TYPE
+            ),
+            MethodSignature("onLogSinkDestroyed", listOf(Any::class.java, java.lang.Long.TYPE), Void.TYPE)
+        )
+        val callbackMethods = nonSynthetic.filter { !Modifier.isNative(it.modifiers) }
+        assertEquals(2, callbackMethods.size)
+        callbackMethods.forEach { assertTrue("${it.name} must be static", Modifier.isStatic(it.modifiers)) }
+        val actualCallbacks = callbackMethods.map {
+            MethodSignature(it.name, it.parameterTypes.toList(), it.returnType)
+        }.toSet()
+        assertEquals(expectedCallbacks, actualCallbacks)
     }
 
     @Test
-    fun clearAndClearMainThreadOnlyDisableWhenAllListenersGone() {
-        val backend = TestSinkBackend()
+    fun lazyAddRemoveLevelUpdatesAndQuiescedCallback() {
+        assertNotNull(QrcodeLog.runtimeSink)
+        val backend = FakeSinkBackend()
         val dispatcher = ManualMainThreadDispatcher()
-        val sink = ManagedLogSink(backend, dispatcher)
+        val quiesced = AtomicInteger(0)
+        val sink = ManagedLogSink(backend, dispatcher, LogLevel.WARN) { quiesced.incrementAndGet() }
 
-        sink.add(QrcodeLogCallback { })
-        sink.addMainThread(QrcodeLogCallback { })
-        assertEquals(listOf(ConfigureCall(true, LogLevel.WARN.nativeValue)), backend.calls.toList())
+        val cb1 = QrcodeLogCallback { }
+        val cb2 = QrcodeLogCallback { }
+
+        assertTrue(sink.isQuiesced)
+        assertEquals(0, backend.addCalls.get())
+        assertEquals(0, sink.setMinimumLevel(LogLevel.DEBUG))
+        assertEquals(0, backend.addCalls.get())
+        assertEquals(0, backend.setLevelCalls.get())
+
+        sink.add(cb1)
+        assertFalse(sink.isQuiesced)
+        assertEquals(1, backend.addCalls.get())
+        assertEquals(LogLevel.DEBUG.nativeValue, backend.lastMinLevel)
+
+        sink.add(cb1)
+        sink.addMainThread(cb2)
+        assertEquals(1, backend.addCalls.get())
+
+        assertEquals(0, sink.setMinimumLevel(LogLevel.ERROR))
+        assertEquals(1, backend.setLevelCalls.get())
+        assertEquals(LogLevel.ERROR.nativeValue, backend.lastMinLevel)
+        assertEquals(0, sink.setMinimumLevel(LogLevel.ERROR))
+        assertEquals(1, backend.setLevelCalls.get())
+
+        sink.remove(cb1)
+        assertEquals(0, backend.removeCalls.get())
+        assertFalse(sink.isQuiesced)
+
+        sink.removeMainThread(cb2)
+        assertEquals(1, backend.removeCalls.get())
+        assertTrue(sink.isQuiesced)
+        assertEquals(1, quiesced.get())
+        assertEquals(0, backend.activeCount())
+    }
+
+    @Test
+    fun backendFailuresAllowCleanRecovery() {
+        val backend = FakeSinkBackend()
+        backend.addError = QrcodeResults.QrcodeErrorCode.ERROR_INTERNAL.value
+        val dispatcher = ManualMainThreadDispatcher()
+        val quiesced = AtomicInteger(0)
+        val sink = ManagedLogSink(backend, dispatcher, LogLevel.WARN) { quiesced.incrementAndGet() }
+        val cb = QrcodeLogCallback { }
+
+        sink.add(cb)
+        assertEquals(1, backend.addCalls.get())
+        assertEquals(0, backend.removeCalls.get())
+        assertTrue(sink.isQuiesced)
+
+        sink.remove(cb)
+        assertEquals(0, backend.removeCalls.get())
+
+        backend.addError = 0
+        sink.add(cb)
+        assertEquals(2, backend.addCalls.get())
+        assertFalse(sink.isQuiesced)
+
+        backend.setLevelError = QrcodeResults.QrcodeErrorCode.ERROR_INTERNAL.value
+        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INTERNAL.value, sink.setMinimumLevel(LogLevel.INFO))
+        backend.setLevelError = 0
+        assertEquals(0, sink.setMinimumLevel(LogLevel.INFO))
+        assertEquals(2, backend.setLevelCalls.get())
 
         sink.clear()
-        assertEquals(1, backend.calls.size)
-
-        sink.clearMainThread()
-        assertEquals(
-            listOf(
-                ConfigureCall(true, LogLevel.WARN.nativeValue),
-                ConfigureCall(false, LogLevel.WARN.nativeValue)
-            ),
-            backend.calls.toList()
-        )
-
-        backend.calls.clear()
-        sink.addMainThread(QrcodeLogCallback { })
-        sink.add(QrcodeLogCallback { })
-        assertEquals(1, backend.calls.size)
-
-        sink.clearMainThread()
-        assertEquals(1, backend.calls.size)
-
-        sink.clear()
-        assertEquals(
-            listOf(
-                ConfigureCall(true, LogLevel.WARN.nativeValue),
-                ConfigureCall(false, LogLevel.WARN.nativeValue)
-            ),
-            backend.calls.toList()
-        )
+        assertEquals(1, backend.removeCalls.get())
+        assertTrue(sink.isQuiesced)
+        assertEquals(1, quiesced.get())
     }
 
     @Test
-    fun duplicateAddAndEqualsEquivalentCallbacksAreSuppressed() {
-        val backend = TestSinkBackend()
-        val dispatcher = ManualMainThreadDispatcher()
-        val sink = ManagedLogSink(backend, dispatcher)
+    fun reentrantRemoveAndLevelChangeInsideNativeCallbackWithBothDestroyModes() {
+        for (delayDestroy in listOf(false, true)) {
+            val backend = FakeSinkBackend().apply { delayDestroyInCallback = delayDestroy }
+            val dispatcher = ManualMainThreadDispatcher()
+            val quiesced = AtomicInteger(0)
+            val sink1 = ManagedLogSink(backend, dispatcher, LogLevel.WARN) { quiesced.incrementAndGet() }
 
-        val directEvents = CopyOnWriteArrayList<QrcodeLogEvent>()
-        val mainEvents = CopyOnWriteArrayList<QrcodeLogEvent>()
+            val selfRef = AtomicReference<QrcodeLogCallback>()
+            val selfRemove = QrcodeLogCallback {
+                sink1.setMinimumLevel(LogLevel.ERROR)
+                sink1.remove(selfRef.get())
+            }
+            selfRef.set(selfRemove)
+            sink1.add(selfRemove)
 
-        data class KeyedCallback(val id: String, val target: MutableList<QrcodeLogEvent>) : QrcodeLogCallback {
-            override fun onLog(event: QrcodeLogEvent) {
-                target.add(event)
+            backend.dispatchNative(sink1, event(LogLevel.WARN, message = "self-remove-$delayDestroy"))
+            assertEquals(1, backend.removeCalls.get())
+            assertTrue(sink1.isQuiesced)
+            assertEquals(1, quiesced.get())
+
+            // Stale token after destroy must be ignored safely.
+            sink1.onNativeSinkDestroyed(999_999L)
+            assertTrue(sink1.isQuiesced)
+
+            val sink2 = ManagedLogSink(backend, dispatcher)
+            val kept = CopyOnWriteArrayList<String>()
+            val dropRef = AtomicReference<QrcodeLogCallback>()
+            val dropFirst = QrcodeLogCallback {
+                sink2.setMinimumLevel(LogLevel.INFO)
+                sink2.remove(dropRef.get())
+            }
+            dropRef.set(dropFirst)
+            sink2.add(dropFirst)
+            sink2.add(QrcodeLogCallback { kept.add(it.message) })
+
+            backend.dispatchNative(sink2, event(LogLevel.WARN, message = "keep-peer"))
+            assertFalse(sink2.isQuiesced)
+            assertEquals(LogLevel.INFO.nativeValue, backend.lastMinLevel)
+            assertEquals(listOf("keep-peer"), kept.toList())
+            sink2.clear()
+            assertTrue(sink2.isQuiesced)
+        }
+    }
+
+    @Test
+    fun concurrentExternalRemoveWaitsForInFlightNativeCallback() {
+        val inCallback = CountDownLatch(1)
+        val allowCallbackExit = CountDownLatch(1)
+        val inRemove = CountDownLatch(1)
+        val allowRemoveFinish = CountDownLatch(1)
+
+        val backend = FakeSinkBackend().apply {
+            onRemove = {
+                inRemove.countDown()
+                assertTrue(allowRemoveFinish.await(5, TimeUnit.SECONDS))
             }
         }
-
-        val direct1 = KeyedCallback("d", directEvents)
-        val direct2 = KeyedCallback("d", directEvents)
-        val main1 = KeyedCallback("m", mainEvents)
-        val main2 = KeyedCallback("m", mainEvents)
-
-        sink.add(direct1)
-        sink.add(direct1)
-        sink.add(direct2)
-        sink.addMainThread(main1)
-        sink.addMainThread(main1)
-        sink.addMainThread(main2)
-
-        assertEquals(1, backend.calls.size)
-
-        sink.dispatch(event(LogLevel.WARN, message = "once"))
-        assertEquals(1, directEvents.size)
-        assertEquals(1, dispatcher.drainAll())
-        assertEquals(1, mainEvents.size)
-
-        sink.remove(direct2)
-        sink.removeMainThread(main2)
-        assertEquals(2, backend.calls.size)
-        assertEquals(ConfigureCall(false, LogLevel.WARN.nativeValue), backend.calls[1])
-    }
-
-    @Test
-    fun setMinimumLevelBeforeAndAfterListeners() {
-        val backend = TestSinkBackend()
         val dispatcher = ManualMainThreadDispatcher()
-        val sink = ManagedLogSink(backend, dispatcher)
-
-        assertEquals(0, sink.setMinimumLevel(LogLevel.DEBUG))
-        assertTrue(backend.calls.isEmpty())
-
-        val cb = QrcodeLogCallback { }
+        val quiesced = AtomicInteger(0)
+        val sink = ManagedLogSink(backend, dispatcher, LogLevel.WARN) { quiesced.incrementAndGet() }
+        val cb = QrcodeLogCallback {
+            inCallback.countDown()
+            assertTrue(allowCallbackExit.await(5, TimeUnit.SECONDS))
+        }
         sink.add(cb)
-        assertEquals(listOf(ConfigureCall(true, LogLevel.DEBUG.nativeValue)), backend.calls.toList())
 
-        assertEquals(0, sink.setMinimumLevel(LogLevel.INFO))
-        assertEquals(
-            listOf(
-                ConfigureCall(true, LogLevel.DEBUG.nativeValue),
-                ConfigureCall(true, LogLevel.INFO.nativeValue)
-            ),
-            backend.calls.toList()
-        )
+        val dispatchThread = Thread {
+            try {
+                backend.dispatchNative(sink, event(LogLevel.WARN, message = "inflight"))
+            } finally {
+                allowRemoveFinish.countDown()
+            }
+        }
+        dispatchThread.start()
+        assertTrue(inCallback.await(5, TimeUnit.SECONDS))
 
-        assertEquals(0, sink.setMinimumLevel(LogLevel.INFO))
-        assertEquals(2, backend.calls.size)
+        val removeThread = Thread { sink.remove(cb) }
+        removeThread.start()
+        assertTrue(inRemove.await(5, TimeUnit.SECONDS))
+        assertFalse(sink.isQuiesced)
+
+        allowCallbackExit.countDown()
+        dispatchThread.join(5000)
+        removeThread.join(5000)
+        assertFalse(dispatchThread.isAlive)
+        assertFalse(removeThread.isAlive)
+        assertTrue(sink.isQuiesced)
+        assertEquals(1, quiesced.get())
+        assertEquals(1, backend.removeCalls.get())
     }
 
     @Test
-    fun backendFailureRecoveryAndRetry() {
-        val backend = TestSinkBackend()
+    fun nestedCallbacksAcrossSinksWorkWhileSelfRecursionIsSuppressedAndManagedDispatchDoesNotWrapDepth() {
+        val backend = FakeSinkBackend().apply { delayDestroyInCallback = true }
         val dispatcher = ManualMainThreadDispatcher()
-        val sink = ManagedLogSink(backend, dispatcher)
+        val sinkA = ManagedLogSink(backend, dispatcher)
+        val sinkB = ManagedLogSink(backend, dispatcher)
+        val listA = CopyOnWriteArrayList<String>()
+        val listB = CopyOnWriteArrayList<String>()
 
-        backend.enqueueResult(-7)
-        val cb = QrcodeLogCallback { }
-        sink.add(cb)
-        assertEquals(listOf(ConfigureCall(true, LogLevel.WARN.nativeValue)), backend.calls.toList())
+        val cbARef = AtomicReference<QrcodeLogCallback>()
+        val cbA = QrcodeLogCallback {
+            listA.add(it.message)
+            backend.dispatchNative(sinkB, event(LogLevel.WARN, message = "inner-b"))
+            backend.dispatchNative(sinkA, event(LogLevel.WARN, message = "self-native"))
+            sinkA.dispatch(event(LogLevel.WARN, message = "self-managed"))
+            sinkA.remove(cbARef.get())
+        }
+        cbARef.set(cbA)
+        sinkA.add(cbA)
+        sinkB.add(QrcodeLogCallback { listB.add(it.message) })
 
-        backend.enqueueResult(-7)
-        assertEquals(-7, sink.setMinimumLevel(LogLevel.DEBUG))
+        backend.dispatchNative(sinkA, event(LogLevel.WARN, message = "outer-a"))
+        assertEquals(listOf("outer-a"), listA.toList())
+        assertEquals(listOf("inner-b"), listB.toList())
+        assertTrue(sinkA.isQuiesced)
+        assertFalse(sinkB.isQuiesced)
 
-        assertEquals(0, sink.setMinimumLevel(LogLevel.DEBUG))
-        assertEquals(
-            listOf(
-                ConfigureCall(true, LogLevel.WARN.nativeValue),
-                ConfigureCall(true, LogLevel.DEBUG.nativeValue),
-                ConfigureCall(true, LogLevel.DEBUG.nativeValue)
-            ),
-            backend.calls.toList()
-        )
-
-        backend.enqueueResult(-1)
-        sink.remove(cb)
-        assertEquals(4, backend.calls.size)
-        assertEquals(ConfigureCall(false, LogLevel.DEBUG.nativeValue), backend.calls[3])
-
-        assertEquals(0, sink.setMinimumLevel(LogLevel.INFO))
-        assertEquals(5, backend.calls.size)
-        assertEquals(ConfigureCall(false, LogLevel.INFO.nativeValue), backend.calls[4])
+        // Managed-only dispatch does not increment native callback depth, so remove executes immediately.
+        val managedRef = AtomicReference<QrcodeLogCallback>()
+        val managedCb = QrcodeLogCallback {
+            listB.add(it.message)
+            sinkB.remove(managedRef.get())
+        }
+        managedRef.set(managedCb)
+        sinkB.clear()
+        sinkB.add(managedCb)
+        sinkB.dispatch(event(LogLevel.WARN, message = "managed-only"))
+        assertEquals(listOf("inner-b", "managed-only"), listB.toList())
+        assertTrue(sinkB.isQuiesced)
     }
 
     @Test
-    fun dispatchAppliesLevelFilterAndDispatchFromNativeMapsFields() {
-        val backend = TestSinkBackend()
-        val dispatcher = ManualMainThreadDispatcher()
-        val sink = ManagedLogSink(backend, dispatcher)
+    fun listenerExceptionsAreIsolatedAndDispatchFromNativeMapsFields() {
+        val backend = FakeSinkBackend()
+        val dispatcher = ManualMainThreadDispatcher(mainThread = true)
+        val sink = ManagedLogSink(backend, dispatcher, LogLevel.DEBUG)
         val received = CopyOnWriteArrayList<QrcodeLogEvent>()
 
+        sink.add(QrcodeLogCallback { throw IllegalStateException("boom") })
+        sink.add(QrcodeLogCallback { throw AssertionError("fatal") })
         sink.add(QrcodeLogCallback { received.add(it) })
+        sink.addMainThread(QrcodeLogCallback { throw IllegalArgumentException("main-boom") })
+        sink.addMainThread(QrcodeLogCallback { received.add(it) })
 
-        sink.dispatch(event(LogLevel.VERBOSE, message = "v"))
-        sink.dispatch(event(LogLevel.DEBUG, message = "d"))
-        sink.dispatch(event(LogLevel.INFO, message = "i"))
-        sink.dispatch(event(LogLevel.WARN, message = "w"))
-        sink.dispatch(event(LogLevel.ERROR, message = "e"))
-
-        assertEquals(listOf("w", "e"), received.map { it.message })
-
-        received.clear()
-        assertEquals(0, sink.setMinimumLevel(LogLevel.DEBUG))
-        sink.dispatch(event(LogLevel.VERBOSE, message = "v2"))
-        sink.dispatch(event(LogLevel.DEBUG, message = "d2"))
-        sink.dispatch(event(LogLevel.INFO, message = "i2"))
-        assertEquals(listOf("d2", "i2"), received.map { it.message })
-
-        received.clear()
-        sink.dispatchFromNative(-1, 0, 10L, 20L, "bad", "low")
-        sink.dispatchFromNative(5, 0, 10L, 20L, "bad", "high")
+        sink.dispatchFromNative(-1, 0, 1L, 2L, "bad", "low")
+        sink.dispatchFromNative(5, 0, 1L, 2L, "bad", "high")
+        sink.dispatchFromNative(LogLevel.VERBOSE.nativeValue, 0, 1L, 2L, "filtered", "verbose")
         assertTrue(received.isEmpty())
 
         sink.dispatchFromNative(
@@ -314,461 +586,212 @@ class QrcodeLogTest {
             "nativeOp",
             "unknownErr"
         )
-        sink.dispatchFromNative(
-            LogLevel.WARN.nativeValue,
-            QrcodeResults.QrcodeErrorCode.ERROR_DECODE_FAILED.value,
-            99L,
-            0L,
-            "zzt_qrcode_detect_and_decode_data",
-            "decode failed"
-        )
-
         assertEquals(2, received.size)
-        assertEquals(
-            QrcodeLogEvent(
-                level = LogLevel.ERROR,
-                errorCode = QrcodeResults.QrcodeErrorCode.ERROR_UNKNOWN,
-                operation = "nativeOp",
-                message = "unknownErr",
-                detectorId = Long.MIN_VALUE,
-                resultId = 42L
-            ),
-            received[0]
+        val expected = QrcodeLogEvent(
+            LogLevel.ERROR,
+            QrcodeResults.QrcodeErrorCode.ERROR_UNKNOWN,
+            "nativeOp",
+            "unknownErr",
+            Long.MIN_VALUE,
+            42L
         )
-        assertEquals(
-            QrcodeLogEvent(
-                level = LogLevel.WARN,
-                errorCode = QrcodeResults.QrcodeErrorCode.ERROR_DECODE_FAILED,
-                operation = "zzt_qrcode_detect_and_decode_data",
-                message = "decode failed",
-                detectorId = 99L,
-                resultId = 0L
-            ),
-            received[1]
-        )
+        assertEquals(expected, received[0])
+        assertEquals(expected, received[1])
     }
 
     @Test
-    fun listenerExceptionsAreIsolatedAcrossDirectAndMainThreadCallbacks() {
-        val backend = TestSinkBackend()
-        val dispatcher = ManualMainThreadDispatcher()
-        val sink = ManagedLogSink(backend, dispatcher)
-
-        val directReceived = CopyOnWriteArrayList<String>()
-        val mainReceived = CopyOnWriteArrayList<String>()
-
-        sink.add(QrcodeLogCallback { throw IllegalStateException("boom runtime") })
-        sink.add(QrcodeLogCallback { throw AssertionError("boom error") })
-        sink.add(QrcodeLogCallback { directReceived.add(it.message) })
-
-        sink.addMainThread(QrcodeLogCallback { throw IllegalArgumentException("main boom") })
-        sink.addMainThread(QrcodeLogCallback { mainReceived.add(it.message) })
-
-        sink.dispatch(event(LogLevel.ERROR, message = "survived"))
-        assertEquals(listOf("survived"), directReceived.toList())
-        assertTrue(mainReceived.isEmpty())
-
-        assertEquals(1, dispatcher.drainAll())
-        assertEquals(listOf("survived"), mainReceived.toList())
-    }
-
-    @Test
-    fun snapshotsCapturedTogetherBeforeCallbacksAndInactiveSubscriptionsDropCurrentEvent() {
-        val backend = TestSinkBackend()
-        val dispatcher = ManualMainThreadDispatcher()
-        val sink = ManagedLogSink(backend, dispatcher)
-
-        val log = CopyOnWriteArrayList<String>()
-        val removedDirect = QrcodeLogCallback { log.add("removedDirect:${it.message}") }
-        val keptDirect = QrcodeLogCallback { log.add("keptDirect:${it.message}") }
-        val addedDirect = QrcodeLogCallback { log.add("addedDirect:${it.message}") }
-
-        val removedMain = QrcodeLogCallback { log.add("removedMain:${it.message}") }
-        val keptMain = QrcodeLogCallback { log.add("keptMain:${it.message}") }
-        val addedMain = QrcodeLogCallback { log.add("addedMain:${it.message}") }
-
-        val mutator = QrcodeLogCallback {
-            log.add("mutator:${it.message}")
-            sink.remove(removedDirect)
-            sink.removeMainThread(removedMain)
-            sink.add(addedDirect)
-            sink.addMainThread(addedMain)
-        }
-
-        sink.add(mutator)
-        sink.add(removedDirect)
-        sink.add(keptDirect)
-        sink.addMainThread(removedMain)
-        sink.addMainThread(keptMain)
-
-        sink.dispatch(event(LogLevel.WARN, message = "first"))
-        assertEquals(listOf("mutator:first", "keptDirect:first"), log.toList())
-
-        assertEquals(1, dispatcher.drainAll())
-        assertEquals(listOf("mutator:first", "keptDirect:first", "keptMain:first"), log.toList())
-
-        log.clear()
-        sink.remove(mutator)
-        sink.dispatch(event(LogLevel.WARN, message = "second"))
-        assertEquals(1, dispatcher.drainAll())
-        assertEquals(
-            listOf("keptDirect:second", "addedDirect:second", "keptMain:second", "addedMain:second"),
-            log.toList()
-        )
-    }
-
-    @Test
-    fun mainThreadDispatchRunsInlineOnMainThreadAndQueuesOnBackgroundThread() {
-        val backend = TestSinkBackend()
-        val dispatcher = ManualMainThreadDispatcher(mainThread = true)
-        val sink = ManagedLogSink(backend, dispatcher)
-        val received = CopyOnWriteArrayList<String>()
-
-        sink.addMainThread(QrcodeLogCallback { received.add(it.message) })
-
-        sink.dispatch(event(LogLevel.WARN, message = "inline"))
-        assertEquals(listOf("inline"), received.toList())
-        assertEquals(0, dispatcher.postCalls.get())
-        assertEquals(0, dispatcher.pendingCount())
-
-        dispatcher.mainThread = false
-        sink.dispatch(event(LogLevel.WARN, message = "queued"))
-        assertEquals(listOf("inline"), received.toList())
-        assertEquals(1, dispatcher.postCalls.get())
-        assertEquals(1, dispatcher.pendingCount())
-
-        assertEquals(1, dispatcher.drainAll())
-        assertEquals(listOf("inline", "queued"), received.toList())
-    }
-
-    @Test
-    fun inlineMainThreadCallbackDefersReconcileViaPost() {
-        val backend = TestSinkBackend()
-        val dispatcher = ManualMainThreadDispatcher(mainThread = true)
-        val sink = ManagedLogSink(backend, dispatcher)
-
-        val selfRef = AtomicReference<QrcodeLogCallback>()
-        val cb = QrcodeLogCallback {
-            sink.removeMainThread(selfRef.get())
-        }
-        selfRef.set(cb)
-        sink.addMainThread(cb)
-        assertEquals(listOf(ConfigureCall(true, LogLevel.WARN.nativeValue)), backend.calls.toList())
-
-        sink.dispatch(event(LogLevel.WARN, message = "inline-remove"))
-        assertEquals(1, backend.calls.size)
-        assertEquals(1, dispatcher.pendingCount())
-
-        assertTrue(dispatcher.drainOne())
-        assertEquals(
-            listOf(
-                ConfigureCall(true, LogLevel.WARN.nativeValue),
-                ConfigureCall(false, LogLevel.WARN.nativeValue)
-            ),
-            backend.calls.toList()
-        )
-    }
-
-    @Test
-    fun queuedMainThreadCancellationOnRemoveReAddPartialUnsubscribeAndClear() {
-        val backend = TestSinkBackend()
+    fun queuedMainThreadCancellationReAddClearAndCloseDropStaleEvents() {
+        val backend = FakeSinkBackend()
         val dispatcher = ManualMainThreadDispatcher(mainThread = false)
-        val sink = ManagedLogSink(backend, dispatcher)
+        val quiesced = AtomicInteger(0)
+        val sink = ManagedLogSink(backend, dispatcher, LogLevel.WARN) { quiesced.incrementAndGet() }
 
-        val cb1Events = CopyOnWriteArrayList<String>()
-        val cb2Events = CopyOnWriteArrayList<String>()
-        val cb1 = QrcodeLogCallback { cb1Events.add(it.message) }
-        val cb2 = QrcodeLogCallback { cb2Events.add(it.message) }
+        val seen1 = CopyOnWriteArrayList<String>()
+        val seen2 = CopyOnWriteArrayList<String>()
+        val cb1 = QrcodeLogCallback { seen1.add(it.message) }
+        val cb2 = QrcodeLogCallback { seen2.add(it.message) }
 
-        // Partial unsubscribe: cb1 removed before drain, cb2 still receives.
         sink.addMainThread(cb1)
         sink.addMainThread(cb2)
-        sink.dispatch(event(LogLevel.WARN, message = "e1"))
-        sink.removeMainThread(cb1)
-        assertEquals(1, dispatcher.drainAll())
-        assertTrue(cb1Events.isEmpty())
-        assertEquals(listOf("e1"), cb2Events.toList())
-
-        // Remove + re-add same callback: stale queued e2 dropped, fresh e3 delivered.
-        cb1Events.clear()
-        cb2Events.clear()
-        sink.addMainThread(cb1)
-        sink.dispatch(event(LogLevel.WARN, message = "e2"))
+        sink.dispatch(event(LogLevel.WARN, message = "m1"))
         sink.removeMainThread(cb1)
         sink.addMainThread(cb1)
-        sink.dispatch(event(LogLevel.WARN, message = "e3"))
+        sink.dispatch(event(LogLevel.WARN, message = "m2"))
         assertEquals(2, dispatcher.drainAll())
-        assertEquals(listOf("e3"), cb1Events.toList())
-        assertEquals(listOf("e2", "e3"), cb2Events.toList())
+        assertEquals(listOf("m2"), seen1.toList())
+        assertEquals(listOf("m1", "m2"), seen2.toList())
 
-        // clearMainThread drops all queued deliveries.
-        cb1Events.clear()
-        cb2Events.clear()
-        sink.dispatch(event(LogLevel.WARN, message = "e4"))
+        sink.dispatch(event(LogLevel.WARN, message = "m3"))
         sink.clearMainThread()
         assertEquals(1, dispatcher.drainAll())
-        assertTrue(cb1Events.isEmpty())
-        assertTrue(cb2Events.isEmpty())
-        assertEquals(ConfigureCall(false, LogLevel.WARN.nativeValue), backend.calls.last())
-    }
+        assertEquals(listOf("m2"), seen1.toList())
+        assertEquals(listOf("m1", "m2"), seen2.toList())
+        assertTrue(sink.isQuiesced)
+        assertEquals(1, quiesced.get())
 
-    @Test
-    fun selfRecursionIsSuppressedAcrossDirectAndQueuedMainThreadDispatch() {
-        val backend = TestSinkBackend()
-        val dispatcher = ManualMainThreadDispatcher(mainThread = false)
-        val sink = ManagedLogSink(backend, dispatcher)
-
-        val directMessages = CopyOnWriteArrayList<String>()
-        val mainMessages = CopyOnWriteArrayList<String>()
-
-        sink.add(QrcodeLogCallback {
-            directMessages.add(it.message)
-            sink.dispatch(event(LogLevel.ERROR, message = "self-direct"))
-            sink.dispatchFromNative(LogLevel.ERROR.nativeValue, 0, 1L, 0L, "op", "self-native")
-        })
-        sink.addMainThread(QrcodeLogCallback {
-            mainMessages.add(it.message)
-            sink.dispatch(event(LogLevel.ERROR, message = "self-from-main"))
-            sink.dispatchFromNative(LogLevel.ERROR.nativeValue, 0, 2L, 0L, "op", "self-from-main-native")
-        })
-
-        sink.dispatch(event(LogLevel.WARN, message = "outer"))
-        assertEquals(listOf("outer"), directMessages.toList())
-        assertEquals(1, dispatcher.pendingCount())
-
+        sink.addMainThread(cb1)
+        sink.dispatch(event(LogLevel.WARN, message = "m4"))
+        sink.close()
         assertEquals(1, dispatcher.drainAll())
-        assertEquals(listOf("outer"), directMessages.toList())
-        assertEquals(listOf("outer"), mainMessages.toList())
-        assertEquals(0, dispatcher.pendingCount())
+        assertEquals(listOf("m2"), seen1.toList())
+        assertTrue(sink.isQuiesced)
+        assertEquals(2, quiesced.get())
+
+        // Adding or changing level after close has no effect.
+        sink.add(cb1)
+        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE.value, sink.setMinimumLevel(LogLevel.INFO))
+        assertEquals(2, backend.addCalls.get())
     }
 
     @Test
-    fun nestedDispatchDepthAcrossTwoSinksDefersReconcileUntilOutermostExit() {
-        val backend1 = TestSinkBackend()
-        val dispatcher1 = ManualMainThreadDispatcher(mainThread = false)
-        val sink1 = ManagedLogSink(backend1, dispatcher1)
-
-        val backend2 = TestSinkBackend()
-        val dispatcher2 = ManualMainThreadDispatcher(mainThread = false)
-        val sink2 = ManagedLogSink(backend2, dispatcher2)
-
-        val sink1CallsAtInnerEntry = AtomicInteger(-1)
-        val sink2CallsAfterInnerMutation = AtomicInteger(-1)
-        val sink1CallsAfterOuterMutation = AtomicInteger(-1)
-        val sink2Events = CopyOnWriteArrayList<String>()
-
-        val cb2Ref = AtomicReference<QrcodeLogCallback>()
-        val cb2 = QrcodeLogCallback {
-            sink2Events.add(it.message)
-            sink2.setMinimumLevel(LogLevel.INFO)
-            sink2.remove(cb2Ref.get())
-            sink2CallsAfterInnerMutation.set(backend2.calls.size)
-        }
-        cb2Ref.set(cb2)
-        sink2.add(cb2)
-
-        sink1.add(QrcodeLogCallback {
-            sink1CallsAtInnerEntry.set(backend1.calls.size)
-            sink2.dispatch(event(LogLevel.WARN, message = "inner"))
-            // sink2 exited, but sink1 is still inside dispatch (depth == 1),
-            // so mutating sink1 must still defer reconcile via dispatcher1.post.
-            sink1.setMinimumLevel(LogLevel.VERBOSE)
-            sink1CallsAfterOuterMutation.set(backend1.calls.size)
-        })
-
-        assertEquals(1, backend1.calls.size)
-        assertEquals(1, backend2.calls.size)
-
-        sink1.dispatch(event(LogLevel.WARN, message = "outer"))
-
-        assertEquals(1, sink1CallsAtInnerEntry.get())
-        assertEquals(1, sink2CallsAfterInnerMutation.get())
-        assertEquals(1, sink1CallsAfterOuterMutation.get())
-        assertEquals(listOf("inner"), sink2Events.toList())
-        assertEquals(1, backend1.calls.size)
-        assertEquals(1, backend2.calls.size)
-        assertEquals(1, dispatcher1.pendingCount())
-        assertEquals(1, dispatcher2.pendingCount())
-
-        assertEquals(1, dispatcher2.drainAll())
-        assertEquals(2, backend2.calls.size)
-        assertEquals(ConfigureCall(false, LogLevel.INFO.nativeValue), backend2.calls[1])
-
-        assertEquals(1, dispatcher1.drainAll())
-        assertEquals(2, backend1.calls.size)
-        assertEquals(ConfigureCall(true, LogLevel.VERBOSE.nativeValue), backend1.calls[1])
-    }
-
-    @Test
-    fun queuedMainThreadCallbackGuardsReconcileDeferralAndCrossSinkNesting() {
-        val backend1 = TestSinkBackend()
-        val dispatcher1 = ManualMainThreadDispatcher(mainThread = false)
-        val sink1 = ManagedLogSink(backend1, dispatcher1)
-
-        val backend2 = TestSinkBackend()
-        val dispatcher2 = ManualMainThreadDispatcher(mainThread = false)
-        val sink2 = ManagedLogSink(backend2, dispatcher2)
-
-        val sink2Events = CopyOnWriteArrayList<String>()
-        val backend1CallsDuringQueuedCb = AtomicInteger(-1)
-        val backend2CallsDuringQueuedCb = AtomicInteger(-1)
-
-        val cb2Ref = AtomicReference<QrcodeLogCallback>()
-        val cb2 = QrcodeLogCallback {
-            sink2Events.add(it.message)
-            sink2.remove(cb2Ref.get())
-            backend2CallsDuringQueuedCb.set(backend2.calls.size)
-        }
-        cb2Ref.set(cb2)
-        sink2.add(cb2)
-
-        val main1Ref = AtomicReference<QrcodeLogCallback>()
-        val main1 = QrcodeLogCallback {
-            sink1.removeMainThread(main1Ref.get())
-            backend1CallsDuringQueuedCb.set(backend1.calls.size)
-            sink2.dispatch(event(LogLevel.WARN, message = "from-queued-main"))
-        }
-        main1Ref.set(main1)
-        sink1.addMainThread(main1)
-
-        sink1.dispatch(event(LogLevel.WARN, message = "trigger"))
-        assertEquals(1, dispatcher1.pendingCount())
-
-        assertTrue(dispatcher1.drainOne())
-        assertEquals(1, backend1CallsDuringQueuedCb.get())
-        assertEquals(1, backend2CallsDuringQueuedCb.get())
-        assertEquals(listOf("from-queued-main"), sink2Events.toList())
-        assertEquals(1, dispatcher1.pendingCount())
-        assertEquals(1, dispatcher2.pendingCount())
-
-        assertTrue(dispatcher1.drainOne())
-        assertTrue(dispatcher2.drainOne())
-        assertEquals(ConfigureCall(false, LogLevel.WARN.nativeValue), backend1.calls.last())
-        assertEquals(ConfigureCall(false, LogLevel.WARN.nativeValue), backend2.calls.last())
-    }
-
-    @Test
-    fun postRejectionDoesNotPreventFutureReconcile() {
-        val backend = TestSinkBackend()
+    fun callbacksAndBackendCallsDoNotHoldSinkLock() {
+        val backend = FakeSinkBackend()
         val dispatcher = ManualMainThreadDispatcher(mainThread = false)
         val sink = ManagedLogSink(backend, dispatcher)
 
+        val enteredCb = CountDownLatch(1)
+        val releaseCb = CountDownLatch(1)
         sink.add(QrcodeLogCallback {
-            dispatcher.acceptPosts = false
-            sink.setMinimumLevel(LogLevel.DEBUG)
+            enteredCb.countDown()
+            assertTrue(releaseCb.await(5, TimeUnit.SECONDS))
         })
 
-        sink.dispatch(event(LogLevel.WARN, message = "rejected-post"))
-        assertEquals(1, backend.calls.size)
-        assertEquals(0, dispatcher.pendingCount())
+        val cbThread = Thread { sink.dispatch(event(LogLevel.WARN, message = "slow")) }
+        cbThread.start()
+        assertTrue(enteredCb.await(5, TimeUnit.SECONDS))
 
-        dispatcher.acceptPosts = true
-        assertEquals(0, sink.setMinimumLevel(LogLevel.INFO))
-        assertEquals(2, backend.calls.size)
-        assertEquals(ConfigureCall(true, LogLevel.INFO.nativeValue), backend.calls[1])
-    }
-
-    @Test
-    fun callbacksAndBackendConfigureDoNotHoldLockAndReentrantBackendDoesNotDeadlock() {
-        val backend = TestSinkBackend()
-        val dispatcher = ManualMainThreadDispatcher(mainThread = false)
-        val sink = ManagedLogSink(backend, dispatcher)
-
-        // 1. User callback does not hold sink lock.
-        val enteredCallback = CountDownLatch(1)
-        val releaseCallback = CountDownLatch(1)
-        val slowDirect = QrcodeLogCallback {
-            enteredCallback.countDown()
-            releaseCallback.await(5, TimeUnit.SECONDS)
-        }
-        sink.add(slowDirect)
-
-        val callbackThread = Thread {
-            sink.dispatch(event(LogLevel.WARN, message = "slow"))
-        }
-        callbackThread.start()
-        assertTrue(enteredCallback.await(5, TimeUnit.SECONDS))
-
-        val extraCb = QrcodeLogCallback { }
-        val completedWhileBlocked = AtomicBoolean(false)
-        val helperThread = Thread {
-            sink.add(extraCb)
+        val helperDone = AtomicBoolean(false)
+        val helper = Thread {
+            sink.add(QrcodeLogCallback { })
             sink.setMinimumLevel(LogLevel.DEBUG)
-            completedWhileBlocked.set(true)
+            helperDone.set(true)
         }
-        helperThread.start()
-        helperThread.join(5000)
-        assertFalse(helperThread.isAlive)
-        assertTrue(completedWhileBlocked.get())
+        helper.start()
+        helper.join(5000)
+        assertTrue(helperDone.get())
+        releaseCb.countDown()
+        cbThread.join(5000)
 
-        releaseCallback.countDown()
-        callbackThread.join(5000)
-        assertFalse(callbackThread.isAlive)
-
-        // 2. Backend configure does not hold dispatch lock.
         val enteredBackend = CountDownLatch(1)
         val releaseBackend = CountDownLatch(1)
-        val dispatchMessages = CopyOnWriteArrayList<String>()
+        backend.onAdd = {
+            enteredBackend.countDown()
+            assertTrue(releaseBackend.await(5, TimeUnit.SECONDS))
+        }
         sink.clear()
-        sink.add(QrcodeLogCallback { dispatchMessages.add(it.message) })
-
-        backend.onConfigure = { enabled, minLevel ->
-            if (enabled && minLevel == LogLevel.INFO.nativeValue) {
-                enteredBackend.countDown()
-                releaseBackend.await(5, TimeUnit.SECONDS)
-            }
-        }
-        val configureThread = Thread {
-            sink.setMinimumLevel(LogLevel.INFO)
-        }
-        configureThread.start()
+        val addThread = Thread { sink.add(QrcodeLogCallback { }) }
+        addThread.start()
         assertTrue(enteredBackend.await(5, TimeUnit.SECONDS))
 
-        val dispatchCompletedDuringConfigure = AtomicBoolean(false)
+        val dispatchDone = AtomicBoolean(false)
         val dispatchThread = Thread {
-            sink.dispatch(event(LogLevel.ERROR, message = "concurrent-dispatch"))
-            dispatchCompletedDuringConfigure.set(true)
+            sink.dispatch(event(LogLevel.ERROR, message = "during-add"))
+            dispatchDone.set(true)
         }
         dispatchThread.start()
         dispatchThread.join(5000)
-        assertFalse(dispatchThread.isAlive)
-        assertTrue(dispatchCompletedDuringConfigure.get())
-        assertEquals(listOf("concurrent-dispatch"), dispatchMessages.toList())
-
+        assertTrue(dispatchDone.get())
         releaseBackend.countDown()
-        configureThread.join(5000)
-        assertFalse(configureThread.isAlive)
+        addThread.join(5000)
+    }
 
-        // 3. Reentrant dispatchFromNative inside backend.configure that removes the last listener
-        //    must not deadlock against reconciling == true.
-        backend.onConfigure = null
-        sink.clear()
-        val reentrantMessages = CopyOnWriteArrayList<String>()
-        val reentrantCbRef = AtomicReference<QrcodeLogCallback>()
-        val reentrantCb = QrcodeLogCallback {
-            reentrantMessages.add(it.message)
-            sink.remove(reentrantCbRef.get())
+    @Test
+    fun qrcodeLoggerInitFailureAndLeakedHandleRelease() {
+        val dispatcher = ManualMainThreadDispatcher()
+
+        val zeroFailBridge = LoggerTestBridge().apply {
+            nextLoggerHandle = 0L
+            createLoggerError = QrcodeResults.QrcodeErrorCode.ERROR_OUT_OF_MEMORY.value
         }
-        reentrantCbRef.set(reentrantCb)
-
-        val triggered = AtomicBoolean(false)
-        backend.onConfigure = { enabled, _ ->
-            if (enabled && triggered.compareAndSet(false, true)) {
-                sink.dispatchFromNative(
-                    LogLevel.ERROR.nativeValue,
-                    0,
-                    77L,
-                    0L,
-                    "configure",
-                    "during-configure"
-                )
-            }
+        try {
+            QrcodeLogger(LogLevel.WARN, zeroFailBridge, dispatcher)
+            fail("Expected QrcodeInitializationException")
+        } catch (e: QrcodeInitializationException) {
+            assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_OUT_OF_MEMORY, e.errorCode)
         }
+        assertTrue(zeroFailBridge.releasedLoggers.isEmpty())
 
-        sink.add(reentrantCb)
-        dispatcher.drainAll()
+        val leakedBridge = LoggerTestBridge().apply {
+            nextLoggerHandle = 88L
+            createLoggerError = QrcodeResults.QrcodeErrorCode.ERROR_INTERNAL.value
+        }
+        try {
+            QrcodeLogger(LogLevel.WARN, leakedBridge, dispatcher)
+            fail("Expected QrcodeInitializationException")
+        } catch (e: QrcodeInitializationException) {
+            assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INTERNAL, e.errorCode)
+        }
+        assertEquals(listOf(88L), leakedBridge.releasedLoggers.toList())
 
-        assertEquals(listOf("during-configure"), reentrantMessages.toList())
-        assertEquals(ConfigureCall(false, LogLevel.INFO.nativeValue), backend.calls.last())
+        val zeroOkBridge = LoggerTestBridge().apply {
+            nextLoggerHandle = 0L
+            createLoggerError = 0
+        }
+        try {
+            QrcodeLogger(LogLevel.WARN, zeroOkBridge, dispatcher)
+            fail("Expected QrcodeInitializationException")
+        } catch (e: QrcodeInitializationException) {
+            assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INTERNAL, e.errorCode)
+        }
+    }
+
+    @Test
+    fun qrcodeLoggerLazySinkCloseWithoutSubscribersAndReentrantCloseInsideCallback() {
+        val dispatcher = ManualMainThreadDispatcher()
+
+        // Zero subscribers: no addLogSink; close() sets isClosed and releases logger handle once.
+        val idleBridge = LoggerTestBridge().apply { nextLoggerHandle = 501L }
+        val idleLogger = QrcodeLogger(LogLevel.VERBOSE, idleBridge, dispatcher)
+        assertFalse(idleLogger.isClosed)
+        assertTrue(idleBridge.addSinkLoggers.isEmpty())
+        idleLogger.close()
+        idleLogger.close()
+        assertTrue(idleLogger.isClosed)
+        assertEquals(listOf(501L), idleBridge.releasedLoggers.toList())
+        assertEquals(
+            QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE.value,
+            idleLogger.setMinimumLevel(LogLevel.WARN)
+        )
+        idleLogger.add(QrcodeLogCallback { })
+        assertTrue(idleBridge.addSinkLoggers.isEmpty())
+
+        // Reentrant close() inside native dispatchLog callback removes sink and releases logger handle.
+        val liveBridge = LoggerTestBridge().apply {
+            nextLoggerHandle = 502L
+            delayDestroyInCallback = true
+        }
+        val liveLogger = QrcodeLogger(LogLevel.INFO, liveBridge, dispatcher)
+        val events = CopyOnWriteArrayList<QrcodeLogEvent>()
+        liveLogger.add { ev ->
+            events.add(ev)
+            liveLogger.close()
+        }
+        assertEquals(listOf(502L), liveBridge.addSinkLoggers.toList())
+        assertTrue(liveBridge.releasedLoggers.isEmpty())
+
+        liveBridge.dispatchNativeToAll(LogLevel.INFO, "zzt_qrcode_create_detector_with_options", "detector created")
+        assertEquals(1, events.size)
+        assertTrue(liveLogger.isClosed)
+        assertEquals(listOf(502L), liveBridge.removeSinkLoggers.toList())
+        assertEquals(listOf(502L), liveBridge.releasedLoggers.toList())
+    }
+
+    @Test
+    fun qrcodeLoggerDelaysNativeReleaseWhileHandleBorrowed() {
+        val bridge = LoggerTestBridge().apply { nextLoggerHandle = 503L }
+        val dispatcher = ManualMainThreadDispatcher()
+        val logger = QrcodeLogger(LogLevel.WARN, bridge, dispatcher)
+
+        val borrowedHandle = AtomicLong(0L)
+        assertTrue(logger.tryBorrowNativeHandle().also { borrowedHandle.set(it) } == 503L)
+        assertTrue(bridge.releasedLoggers.isEmpty())
+
+        logger.close()
+        assertTrue(logger.isClosed)
+        assertTrue(bridge.releasedLoggers.isEmpty())
+        assertEquals(0L, logger.tryBorrowNativeHandle())
+
+        logger.endBorrowNativeHandle()
+        assertEquals(listOf(503L), bridge.releasedLoggers.toList())
     }
 }

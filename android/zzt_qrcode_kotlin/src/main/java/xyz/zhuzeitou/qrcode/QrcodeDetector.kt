@@ -30,7 +30,8 @@ import kotlin.math.max
 class QrcodeDetector internal constructor(
     private val bridge: NativeBridge,
     private val executor: Executor = threadPool,
-    private val dispatcher: CoroutineDispatcher = defaultDispatcher
+    private val dispatcher: CoroutineDispatcher = defaultDispatcher,
+    options: QrcodeDetectorOptions? = null
 ) : AutoCloseable {
     /**
      * Pixel format definition.
@@ -64,10 +65,37 @@ class QrcodeDetector internal constructor(
         fun onResult(results: QrcodeResults)
     }
 
+    private val logRoute = ManagedLogRoute.from(options)
     private val nativeDetector: AtomicLong
 
     init {
-        val handle = bridge.createDetector()
+        val handle: Long
+        if (options == null) {
+            handle = bridge.createDetector()
+        } else {
+            val logger = options.logger
+            var loggerHandle = 0L
+            if (logger != null) {
+                loggerHandle = logger.tryBorrowNativeHandle()
+                if (loggerHandle == 0L) {
+                    val errorCode = QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE
+                    logRoute.log(
+                        bridge,
+                        LogLevel.ERROR,
+                        errorCode,
+                        "QrcodeDetector.init",
+                        "QrcodeDetector: failed to initialize native detector ($errorCode)"
+                    )
+                    throw QrcodeInitializationException(errorCode)
+                }
+            }
+            val logFlags = if (options.propagateToRuntime) 1 else 0
+            handle = try {
+                bridge.createDetectorWithOptions(loggerHandle, logFlags)
+            } finally {
+                logger?.endBorrowNativeHandle()
+            }
+        }
         val error = bridge.getLastError()
         if (handle == 0L || error != QrcodeResults.QrcodeErrorCode.OK.value) {
             if (handle != 0L) {
@@ -78,7 +106,8 @@ class QrcodeDetector internal constructor(
             } else {
                 QrcodeResults.QrcodeErrorCode.ERROR_INTERNAL
             }
-            bridge.log(
+            logRoute.log(
+                bridge,
                 LogLevel.ERROR,
                 errorCode,
                 "QrcodeDetector.init",
@@ -97,6 +126,15 @@ class QrcodeDetector internal constructor(
     constructor() : this(DefaultNativeBridge)
 
     /**
+     * Creates a new QrcodeDetector instance with the specified [options].
+     *
+     * @param options Optional logger and runtime propagation configuration.
+     * @throws QrcodeInitializationException if native detector initialization fails or the
+     *         configured [QrcodeLogger] is already closed.
+     */
+    constructor(options: QrcodeDetectorOptions?) : this(DefaultNativeBridge, options = options)
+
+    /**
      * Releases the handle once without waiting for work. Queued decodes see an invalid
      * handle; a decode that acquired the native detector can still complete.
      */
@@ -113,7 +151,8 @@ class QrcodeDetector internal constructor(
     ): QrcodeResults {
         val handle = nativeDetector.get()
         if (handle == 0L) {
-            bridge.log(
+            logRoute.log(
+                bridge,
                 LogLevel.WARN,
                 QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE,
                 operation,
@@ -126,9 +165,10 @@ class QrcodeDetector internal constructor(
         try {
             result = decode(handle)
             val error = bridge.getLastError()
-            return QrcodeResults.parseResult(result, error, bridge)
+            return QrcodeResults.parseResult(result, error, bridge, logRoute)
         } catch (e: Exception) {
-            bridge.log(
+            logRoute.log(
+                bridge,
                 LogLevel.ERROR,
                 QrcodeResults.QrcodeErrorCode.ERROR_INTERNAL,
                 operation,
@@ -238,7 +278,8 @@ class QrcodeDetector internal constructor(
             fail(QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT))
         }
         if (nativeDetector.get() == 0L) {
-            bridge.log(
+            logRoute.log(
+                bridge,
                 LogLevel.WARN,
                 QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE,
                 "detectQRCode",
@@ -282,7 +323,8 @@ class QrcodeDetector internal constructor(
             return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT)
         }
         if (image.isRecycled) {
-            bridge.log(
+            logRoute.log(
+                bridge,
                 LogLevel.WARN,
                 QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
                 "detectQRCodeSync(Bitmap)",
@@ -293,7 +335,8 @@ class QrcodeDetector internal constructor(
         val width = image.width
         val height = image.height
         if (width <= 0 || height <= 0) {
-            bridge.log(
+            logRoute.log(
+                bridge,
                 LogLevel.WARN,
                 QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
                 "detectQRCodeSync(Bitmap)",
@@ -303,7 +346,8 @@ class QrcodeDetector internal constructor(
         }
         val config = image.config
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && config == Bitmap.Config.HARDWARE) {
-            bridge.log(
+            logRoute.log(
+                bridge,
                 LogLevel.WARN,
                 QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
                 "detectQRCodeSync(Bitmap)",
@@ -313,7 +357,8 @@ class QrcodeDetector internal constructor(
         }
         val handle = nativeDetector.get()
         if (handle == 0L) {
-            bridge.log(
+            logRoute.log(
+                bridge,
                 LogLevel.WARN,
                 QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE,
                 "detectQRCodeSync(Bitmap)",
@@ -328,7 +373,8 @@ class QrcodeDetector internal constructor(
                 Bitmap.Config.ALPHA_8, Bitmap.Config.ARGB_8888 -> {
                     val byteCount = image.byteCount
                     if (byteCount <= 0) {
-                        bridge.log(
+                        logRoute.log(
+                            bridge,
                             LogLevel.WARN,
                             QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
                             "detectQRCodeSync(Bitmap)",
@@ -356,7 +402,8 @@ class QrcodeDetector internal constructor(
                 else -> {
                     val pixelCount = width.toLong() * height.toLong()
                     if (pixelCount > Int.MAX_VALUE) {
-                        bridge.log(
+                        logRoute.log(
+                            bridge,
                             LogLevel.WARN,
                             QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
                             "detectQRCodeSync(Bitmap)",
@@ -379,9 +426,10 @@ class QrcodeDetector internal constructor(
                 }
             }
             val error = bridge.getLastError()
-            return QrcodeResults.parseResult(result, error, bridge)
+            return QrcodeResults.parseResult(result, error, bridge, logRoute)
         } catch (e: IllegalStateException) {
-            bridge.log(
+            logRoute.log(
+                bridge,
                 LogLevel.WARN,
                 QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
                 "detectQRCodeSync(Bitmap)",
@@ -389,7 +437,8 @@ class QrcodeDetector internal constructor(
             )
             return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT)
         } catch (e: IllegalArgumentException) {
-            bridge.log(
+            logRoute.log(
+                bridge,
                 LogLevel.WARN,
                 QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
                 "detectQRCodeSync(Bitmap)",
@@ -397,7 +446,8 @@ class QrcodeDetector internal constructor(
             )
             return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT)
         } catch (e: Exception) {
-            bridge.log(
+            logRoute.log(
+                bridge,
                 LogLevel.ERROR,
                 QrcodeResults.QrcodeErrorCode.ERROR_INTERNAL,
                 "detectQRCodeSync(Bitmap)",

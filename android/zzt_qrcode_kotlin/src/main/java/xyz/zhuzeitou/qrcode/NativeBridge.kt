@@ -2,6 +2,7 @@ package xyz.zhuzeitou.qrcode
 
 internal interface NativeBridge {
     fun createDetector(): Long
+    fun createDetectorWithOptions(loggerHandle: Long, logFlags: Int): Long
     fun releaseDetector(nativeDetector: Long)
     fun detectAndDecodePath(nativeDetector: Long, path: String): Long
     fun detectAndDecodeData(nativeDetector: Long, data: ByteArray): Long
@@ -26,6 +27,17 @@ internal interface NativeBridge {
     fun getResultText(nativeResult: Long, index: Int): String?
     fun getResultPoints(nativeResult: Long, index: Int): Array<FloatArray>?
     fun getLastError(): Int
+    fun createLogger(outHandle: LongArray): Int
+    fun releaseLogger(loggerHandle: Long): Int
+    fun addLogSink(
+        loggerHandle: Long,
+        sink: Any,
+        lifetimeToken: Long,
+        minLevel: Int,
+        outSinkId: LongArray
+    ): Int
+    fun removeLogSink(loggerHandle: Long, sinkId: Long): Int
+    fun setLogSinkLevel(loggerHandle: Long, sinkId: Long, minLevel: Int): Int
     fun log(
         level: LogLevel,
         errorCode: QrcodeResults.QrcodeErrorCode,
@@ -36,6 +48,8 @@ internal interface NativeBridge {
 
 internal object DefaultNativeBridge : NativeBridge {
     override fun createDetector(): Long = NativeLib.createDetector()
+    override fun createDetectorWithOptions(loggerHandle: Long, logFlags: Int): Long =
+        NativeLib.createDetectorWithOptions(loggerHandle, logFlags)
     override fun releaseDetector(nativeDetector: Long) = NativeLib.releaseDetector(nativeDetector)
     override fun detectAndDecodePath(nativeDetector: Long, path: String): Long =
         NativeLib.detectAndDecodePath(nativeDetector, path)
@@ -64,6 +78,19 @@ internal object DefaultNativeBridge : NativeBridge {
     override fun getResultPoints(nativeResult: Long, index: Int): Array<FloatArray>? =
         NativeLib.getResultPoints(nativeResult, index)
     override fun getLastError(): Int = NativeLib.getLastError()
+    override fun createLogger(outHandle: LongArray): Int = NativeLib.createLogger(outHandle)
+    override fun releaseLogger(loggerHandle: Long): Int = NativeLib.releaseLogger(loggerHandle)
+    override fun addLogSink(
+        loggerHandle: Long,
+        sink: Any,
+        lifetimeToken: Long,
+        minLevel: Int,
+        outSinkId: LongArray
+    ): Int = NativeLib.addLogSink(loggerHandle, sink, lifetimeToken, minLevel, outSinkId)
+    override fun removeLogSink(loggerHandle: Long, sinkId: Long): Int =
+        NativeLib.removeLogSink(loggerHandle, sinkId)
+    override fun setLogSinkLevel(loggerHandle: Long, sinkId: Long, minLevel: Int): Int =
+        NativeLib.setLogSinkLevel(loggerHandle, sinkId, minLevel)
     override fun log(
         level: LogLevel,
         errorCode: QrcodeResults.QrcodeErrorCode,

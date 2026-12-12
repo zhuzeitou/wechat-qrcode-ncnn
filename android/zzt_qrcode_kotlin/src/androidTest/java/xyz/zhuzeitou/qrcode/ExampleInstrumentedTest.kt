@@ -3,7 +3,9 @@ package xyz.zhuzeitou.qrcode
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.util.concurrent.CopyOnWriteArrayList
@@ -19,6 +21,7 @@ class ExampleInstrumentedTest {
     fun clearLogListeners() {
         QrcodeLog.clear()
         QrcodeLog.clearMainThread()
+        QrcodeLog.setMinimumLevel(LogLevel.WARN)
     }
 
     @Test
@@ -105,6 +108,112 @@ class ExampleInstrumentedTest {
 
         NativeLib.detectAndDecodePixels(0L, byteArrayOf(0), 0, 1, 1, 1)
         assertEquals(1, callbacks.get())
+    }
+
+    @Test
+    fun customLoggerIsolatesFromRuntimeAndPropagateOptionDeliversToBoth() {
+        val runtimeEvents = CopyOnWriteArrayList<QrcodeLogEvent>()
+        val customEvents = CopyOnWriteArrayList<QrcodeLogEvent>()
+        assertEquals(0, QrcodeLog.setMinimumLevel(LogLevel.WARN))
+        QrcodeLog.add { runtimeEvents.add(it) }
+
+        QrcodeLogger(LogLevel.INFO).use { logger ->
+            logger.add { customEvents.add(it) }
+
+            QrcodeDetector(QrcodeDetectorOptions(logger, propagateToRuntime = false)).use { detector ->
+                assertEquals(
+                    QrcodeResults.QrcodeErrorCode.ERROR_DECODE_FAILED,
+                    detector.detectQRCodeSync(byteArrayOf(1, 2, 3)).errorCode
+                )
+            }
+            assertTrue(runtimeEvents.isEmpty())
+            assertEquals(3, customEvents.size)
+            val firstId = customEvents[0].detectorId
+            assertNotEquals(0L, firstId)
+            assertEquals("zzt_qrcode_create_detector_with_options", customEvents[0].operation)
+            assertEquals(LogLevel.WARN, customEvents[1].level)
+            assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_DECODE_FAILED, customEvents[1].errorCode)
+            assertEquals(firstId, customEvents[1].detectorId)
+            assertEquals(0L, customEvents[1].resultId)
+            assertEquals("zzt_qrcode_release_detector", customEvents[2].operation)
+            assertEquals(firstId, customEvents[2].detectorId)
+
+            customEvents.clear()
+            QrcodeDetector(QrcodeDetectorOptions(logger, propagateToRuntime = true)).use { detector ->
+                assertEquals(
+                    QrcodeResults.QrcodeErrorCode.ERROR_DECODE_FAILED,
+                    detector.detectQRCodeSync(byteArrayOf(1, 2, 3)).errorCode
+                )
+            }
+            assertEquals(1, runtimeEvents.size)
+            assertEquals(LogLevel.WARN, runtimeEvents[0].level)
+            assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_DECODE_FAILED, runtimeEvents[0].errorCode)
+            assertEquals(3, customEvents.size)
+            assertEquals(runtimeEvents[0].detectorId, customEvents[1].detectorId)
+            assertNotEquals(firstId, customEvents[0].detectorId)
+        }
+    }
+
+    @Test
+    fun sharedLoggerDistinguishesDetectorsAndCloseNeverFallsBackToRuntime() {
+        val runtimeEvents = CopyOnWriteArrayList<QrcodeLogEvent>()
+        val customEvents = CopyOnWriteArrayList<QrcodeLogEvent>()
+        assertEquals(0, QrcodeLog.setMinimumLevel(LogLevel.VERBOSE))
+        QrcodeLog.add { runtimeEvents.add(it) }
+
+        val logger = QrcodeLogger(LogLevel.INFO)
+        logger.add { customEvents.add(it) }
+
+        val d1 = QrcodeDetector(QrcodeDetectorOptions(logger))
+        val d2 = QrcodeDetector(QrcodeDetectorOptions(logger))
+        try {
+            assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_DECODE_FAILED, d1.detectQRCodeSync(byteArrayOf(1)).errorCode)
+            assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_DECODE_FAILED, d2.detectQRCodeSync(byteArrayOf(2)).errorCode)
+            val distinctIds = customEvents.map { it.detectorId }.toSet()
+            assertEquals(2, distinctIds.size)
+            assertTrue(distinctIds.all { it != 0L })
+            assertTrue(runtimeEvents.isEmpty())
+
+            logger.close()
+            assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_DECODE_FAILED, d1.detectQRCodeSync(byteArrayOf(3)).errorCode)
+        } finally {
+            d1.close()
+            d2.close()
+        }
+        assertTrue(runtimeEvents.isEmpty())
+
+        try {
+            QrcodeDetector(QrcodeDetectorOptions(logger))
+            fail("Expected QrcodeInitializationException for closed logger")
+        } catch (expected: QrcodeInitializationException) {
+            assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE, expected.errorCode)
+        }
+        assertTrue(runtimeEvents.isEmpty())
+    }
+
+    @Test
+    fun reentrantLoggerCloseInsideNativeCallbackDoesNotDeadlock() {
+        val logger = QrcodeLogger(LogLevel.INFO)
+        val closedInCallback = AtomicBoolean(false)
+        val events = CopyOnWriteArrayList<QrcodeLogEvent>()
+        logger.add { event ->
+            events.add(event)
+            if (event.operation == "zzt_qrcode_create_detector_with_options") {
+                logger.close()
+                closedInCallback.set(true)
+            }
+        }
+
+        QrcodeDetector(QrcodeDetectorOptions(logger)).use { detector ->
+            assertEquals(
+                QrcodeResults.QrcodeErrorCode.ERROR_DECODE_FAILED,
+                detector.detectQRCodeSync(byteArrayOf(1, 2, 3)).errorCode
+            )
+        }
+        assertTrue(closedInCallback.get())
+        assertEquals(1, events.size)
+        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE.value, logger.setMinimumLevel(LogLevel.WARN))
+        logger.close()
     }
 
     private companion object {

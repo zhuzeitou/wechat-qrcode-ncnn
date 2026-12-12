@@ -5,7 +5,7 @@ import android.os.Looper;
 
 /** Library-wide runtime logging facade. */
 public final class QrcodeLog {
-    private static final class AndroidMainThreadDispatcher implements MainThreadDispatcher {
+    static final class AndroidMainThreadDispatcher implements MainThreadDispatcher {
         static final AndroidMainThreadDispatcher INSTANCE = new AndroidMainThreadDispatcher();
 
         private static final class HandlerHolder {
@@ -25,7 +25,7 @@ public final class QrcodeLog {
     }
 
     static final ManagedLogSink runtimeSink = new ManagedLogSink(
-            NativeLib::configureLogSink,
+            new BridgeSinkBackend(NativeBridge.DEFAULT, 0L),
             AndroidMainThreadDispatcher.INSTANCE
     );
 

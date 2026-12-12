@@ -112,10 +112,15 @@ public class QrcodeResults {
     }
 
     static QrcodeResults parseResult(long result, int error) {
-        return parseResult(result, error, NativeBridge.DEFAULT);
+        return parseResult(result, error, NativeBridge.DEFAULT, ManagedLogRoute.RUNTIME);
     }
 
     static QrcodeResults parseResult(long result, int error, NativeBridge bridge) {
+        return parseResult(result, error, bridge, ManagedLogRoute.RUNTIME);
+    }
+
+    static QrcodeResults parseResult(long result, int error, NativeBridge bridge, ManagedLogRoute logRoute) {
+        ManagedLogRoute route = logRoute != null ? logRoute : ManagedLogRoute.RUNTIME;
         try {
             if (error != QrcodeErrorCode.OK.getValue()) {
                 return fromError(QrcodeErrorCode.fromValue(error));
@@ -127,7 +132,7 @@ public class QrcodeResults {
                 return fromError(QrcodeErrorCode.fromValue(error));
             }
             if (size < 0) {
-                bridge.log(LogLevel.ERROR, QrcodeErrorCode.ERROR_INTERNAL, "QrcodeResults.parseResult",
+                route.log(bridge, LogLevel.ERROR, QrcodeErrorCode.ERROR_INTERNAL, "QrcodeResults.parseResult",
                         "parseResult: invalid negative result size (" + size + ")");
                 return fromError(QrcodeErrorCode.ERROR_INTERNAL);
             }
@@ -171,7 +176,7 @@ public class QrcodeResults {
 
             return fromResults(results);
         } catch (Exception e) {
-            bridge.log(LogLevel.ERROR, QrcodeErrorCode.ERROR_INTERNAL, "QrcodeResults.parseResult",
+            route.log(bridge, LogLevel.ERROR, QrcodeErrorCode.ERROR_INTERNAL, "QrcodeResults.parseResult",
                     "parseResult failed: " + e.getClass().getSimpleName() + ": " + e.getMessage());
             return fromError(QrcodeErrorCode.ERROR_INTERNAL);
         }

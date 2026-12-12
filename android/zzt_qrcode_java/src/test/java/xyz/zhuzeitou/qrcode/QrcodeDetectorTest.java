@@ -6,9 +6,12 @@ import xyz.zhuzeitou.qrcode.QrcodeDetector.PixelFormat;
 
 import org.junit.Test;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -18,28 +21,60 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
-import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
 public class QrcodeDetectorTest {
 
+    private static final MainThreadDispatcher NOOP_MAIN_DISPATCHER = new MainThreadDispatcher() {
+        @Override
+        public boolean isMainThread() {
+            return true;
+        }
+
+        @Override
+        public boolean post(Runnable task) {
+            task.run();
+            return true;
+        }
+    };
+
+    private static final class SinkEntry {
+        final ManagedLogSink sink;
+        final long token;
+
+        SinkEntry(ManagedLogSink sink, long token) {
+            this.sink = sink;
+            this.token = token;
+        }
+    }
+
     private static class FakeNativeBridge implements NativeBridge {
         final List<Long> releasedDetectors = new CopyOnWriteArrayList<>();
         final List<Long> releasedResults = new CopyOnWriteArrayList<>();
         final AtomicInteger decodeCallCount = new AtomicInteger(0);
+        final AtomicInteger createCallCount = new AtomicInteger(0);
+        final AtomicInteger createWithOptionsCallCount = new AtomicInteger(0);
         final List<QrcodeLogEvent> logs = new CopyOnWriteArrayList<>();
         final AtomicLong nextResultHandle = new AtomicLong(2000L);
+        final AtomicLong nextLoggerHandle = new AtomicLong(900L);
+        final AtomicLong nextSinkId = new AtomicLong(1L);
+        final Map<Long, SinkEntry> sinks = new HashMap<>();
 
         private final long initialDetectorHandle;
         int createError;
         int lastError = QrcodeResults.QrcodeErrorCode.OK.getValue();
         int resultSize = 0;
+        volatile long lastOptionsLoggerHandle;
+        volatile int lastOptionsLogFlags;
+        boolean allowLoggerCalls;
         volatile byte[] capturedData;
         volatile byte[] capturedPixels;
         volatile int pixelFormat;
@@ -67,6 +102,16 @@ public class QrcodeDetectorTest {
 
         @Override
         public long createDetector() {
+            createCallCount.incrementAndGet();
+            lastError = createError;
+            return initialDetectorHandle;
+        }
+
+        @Override
+        public long createDetectorWithOptions(long loggerHandle, int logFlags) {
+            createWithOptionsCallCount.incrementAndGet();
+            lastOptionsLoggerHandle = loggerHandle;
+            lastOptionsLogFlags = logFlags;
             lastError = createError;
             return initialDetectorHandle;
         }
@@ -140,6 +185,49 @@ public class QrcodeDetectorTest {
         @Override
         public void log(LogLevel level, QrcodeResults.QrcodeErrorCode errorCode, String operation, String message) {
             logs.add(new QrcodeLogEvent(level, errorCode, operation, message, 0L, 0L));
+        }
+
+        @Override
+        public int createLogger(long[] outHandle) {
+            if (!allowLoggerCalls) throw new AssertionError("Unexpected createLogger");
+            outHandle[0] = nextLoggerHandle.incrementAndGet();
+            return 0;
+        }
+
+        @Override
+        public int releaseLogger(long loggerHandle) {
+            if (!allowLoggerCalls) throw new AssertionError("Unexpected releaseLogger");
+            return 0;
+        }
+
+        @Override
+        public int addLogSink(long loggerHandle, Object sink, long lifetimeToken, int minLevel, long[] outSinkId) {
+            if (!allowLoggerCalls) throw new AssertionError("Unexpected addLogSink");
+            long id = nextSinkId.incrementAndGet();
+            synchronized (this) {
+                sinks.put(id, new SinkEntry((ManagedLogSink) sink, lifetimeToken));
+            }
+            outSinkId[0] = id;
+            return 0;
+        }
+
+        @Override
+        public int removeLogSink(long loggerHandle, long sinkId) {
+            if (!allowLoggerCalls) throw new AssertionError("Unexpected removeLogSink");
+            SinkEntry entry;
+            synchronized (this) {
+                entry = sinks.remove(sinkId);
+            }
+            if (entry != null) {
+                entry.sink.onNativeSinkDestroyed(entry.token);
+            }
+            return 0;
+        }
+
+        @Override
+        public int setLogSinkLevel(long loggerHandle, long sinkId, int minLevel) {
+            if (!allowLoggerCalls) throw new AssertionError("Unexpected setLogSinkLevel");
+            return 0;
         }
     }
 
@@ -510,7 +598,6 @@ public class QrcodeDetectorTest {
         FakeNativeBridge paddedBridge = new FakeNativeBridge();
         try (BlockedExecutor blocked = new BlockedExecutor();
              QrcodeDetector detector = new QrcodeDetector(paddedBridge, blocked.executor)) {
-            // RGB 2x2: minRowBytes=6, stride=8, last row without trailing padding -> 14 bytes total.
             byte[] padded = new byte[]{
                     1, 2, 3, 4, 5, 6, -1, -2,
                     7, 8, 9, 10, 11, 12
@@ -638,7 +725,6 @@ public class QrcodeDetectorTest {
             detector.detectQRCode(new byte[16], PixelFormat.RGBA, Integer.MAX_VALUE, Integer.MAX_VALUE,
                     Integer.MAX_VALUE, InputOwnership.COPY, collector);
 
-            // Null callbacks must also be tolerated safely.
             detector.detectQRCode((byte[]) null, InputOwnership.COPY, null);
             detector.detectQRCode(new byte[]{1}, null, null);
             detector.detectQRCode((byte[]) null, PixelFormat.GRAY, 1, 1, 0, InputOwnership.COPY, null);
@@ -827,5 +913,115 @@ public class QrcodeDetectorTest {
         assertEquals("detectQRCode", closedCopy.getOperation());
         assertEquals(0L, closedCopy.getDetectorId());
         assertEquals(0L, closedCopy.getResultId());
+    }
+
+    @Test
+    public void detectorOptionsDefaultsAndGetters() {
+        QrcodeDetectorOptions empty = new QrcodeDetectorOptions();
+        assertNull(empty.getLogger());
+        assertFalse(empty.isPropagateToRuntime());
+
+        FakeNativeBridge bridge = new FakeNativeBridge();
+        bridge.allowLoggerCalls = true;
+        try (QrcodeLogger logger = new QrcodeLogger(LogLevel.WARN, bridge, NOOP_MAIN_DISPATCHER)) {
+            QrcodeDetectorOptions loggerOnly = new QrcodeDetectorOptions(logger);
+            assertSame(logger, loggerOnly.getLogger());
+            assertFalse(loggerOnly.isPropagateToRuntime());
+
+            QrcodeDetectorOptions propagated = new QrcodeDetectorOptions(logger, true);
+            assertSame(logger, propagated.getLogger());
+            assertTrue(propagated.isPropagateToRuntime());
+        }
+
+        try (QrcodeDetector defaultDet = new QrcodeDetector(bridge, Runnable::run, null)) {
+            assertEquals(QrcodeResults.QrcodeErrorCode.OK,
+                    defaultDet.detectQRCodeSync(new byte[]{1, 2}).errorCode);
+        }
+    }
+
+    @Test
+    public void detectorOptionsRouteManagedLogsForIsolationPropagationAndSharing() {
+        FakeNativeBridge bridge = new FakeNativeBridge();
+        bridge.allowLoggerCalls = true;
+        List<QrcodeLogEvent> customEvents = new ArrayList<>();
+
+        try (QrcodeLogger logger = new QrcodeLogger(LogLevel.WARN, bridge, NOOP_MAIN_DISPATCHER)) {
+            logger.add(customEvents::add);
+
+            QrcodeDetector isolated = new QrcodeDetector(bridge, Runnable::run, new QrcodeDetectorOptions(logger, false));
+            assertEquals(1, bridge.createWithOptionsCallCount.get());
+            assertEquals(901L, bridge.lastOptionsLoggerHandle);
+            assertEquals(0, bridge.lastOptionsLogFlags);
+
+            QrcodeDetector shared = new QrcodeDetector(bridge, Runnable::run, new QrcodeDetectorOptions(logger, true));
+            assertEquals(2, bridge.createWithOptionsCallCount.get());
+            assertEquals(901L, bridge.lastOptionsLoggerHandle);
+            assertEquals(1, bridge.lastOptionsLogFlags);
+
+            // Managed parseResult & decode exceptions obey route isolation.
+            bridge.resultSize = -2;
+            assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INTERNAL,
+                    isolated.detectQRCodeSync(new byte[]{1}).errorCode);
+            assertTrue(bridge.logs.isEmpty());
+            assertEquals(1, customEvents.size());
+            assertEquals("QrcodeResults.parseResult", customEvents.get(0).getOperation());
+
+            assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INTERNAL,
+                    shared.detectQRCodeSync(new byte[]{1}).errorCode);
+            assertEquals(2, customEvents.size());
+            assertEquals(1, bridge.logs.size());
+            assertEquals("QrcodeResults.parseResult", bridge.logs.get(0).getOperation());
+            bridge.resultSize = 0;
+
+            // Closing logger does not fall isolated detector back to runtime, while propagated detector still logs to runtime.
+            logger.close();
+            bridge.logs.clear();
+            customEvents.clear();
+
+            assertEquals(QrcodeResults.QrcodeErrorCode.OK, isolated.detectQRCodeSync(new byte[]{1}).errorCode);
+            isolated.close();
+            assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE,
+                    isolated.detectQRCodeSync("/tmp/closed.png").errorCode);
+            assertTrue(bridge.logs.isEmpty());
+            assertTrue(customEvents.isEmpty());
+
+            shared.close();
+            assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE,
+                    shared.detectQRCodeSync("/tmp/closed2.png").errorCode);
+            assertEquals(1, bridge.logs.size());
+            assertEquals("detectQRCodeSync(path)", bridge.logs.get(0).getOperation());
+            assertTrue(customEvents.isEmpty());
+        }
+    }
+
+    @Test
+    public void closedLoggerRejectsNewDetectorWithoutNativeCallAndRespectsLogRoute() {
+        FakeNativeBridge bridge = new FakeNativeBridge();
+        bridge.allowLoggerCalls = true;
+        QrcodeLogger logger = new QrcodeLogger(LogLevel.WARN, bridge, NOOP_MAIN_DISPATCHER);
+        logger.close();
+
+        try {
+            new QrcodeDetector(bridge, Runnable::run, new QrcodeDetectorOptions(logger, false));
+            fail("Expected QrcodeInitializationException");
+        } catch (QrcodeInitializationException expected) {
+            assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE, expected.getErrorCode());
+        }
+        assertEquals(0, bridge.createCallCount.get());
+        assertEquals(0, bridge.createWithOptionsCallCount.get());
+        assertTrue(bridge.logs.isEmpty());
+
+        try {
+            new QrcodeDetector(bridge, Runnable::run, new QrcodeDetectorOptions(logger, true));
+            fail("Expected QrcodeInitializationException");
+        } catch (QrcodeInitializationException expected) {
+            assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE, expected.getErrorCode());
+        }
+        assertEquals(0, bridge.createCallCount.get());
+        assertEquals(0, bridge.createWithOptionsCallCount.get());
+        assertEquals(1, bridge.logs.size());
+        assertEquals(LogLevel.ERROR, bridge.logs.get(0).getLevel());
+        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE, bridge.logs.get(0).getErrorCode());
+        assertEquals("QrcodeDetector.init", bridge.logs.get(0).getOperation());
     }
 }

@@ -6,15 +6,20 @@ import org.junit.After;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 @RunWith(AndroidJUnit4.class)
 public class ExampleInstrumentedTest {
@@ -118,5 +123,91 @@ public class ExampleInstrumentedTest {
 
         NativeLib.detectAndDecodePixels(0L, new byte[]{0}, 0, 1, 1, 1);
         assertEquals(1, callbacks.get());
+    }
+
+    @Test
+    public void detectorSpecificLoggerIsolationPropagationSharingAndPostClose() {
+        List<QrcodeLogEvent> eventsA = new CopyOnWriteArrayList<>();
+        List<QrcodeLogEvent> eventsB = new CopyOnWriteArrayList<>();
+        List<QrcodeLogEvent> runtimeEvents = new CopyOnWriteArrayList<>();
+
+        assertEquals(0, QrcodeLog.setMinimumLevel(LogLevel.INFO));
+        QrcodeLog.add(runtimeEvents::add);
+
+        try (QrcodeLogger loggerA = new QrcodeLogger(LogLevel.INFO);
+             QrcodeLogger loggerB = new QrcodeLogger(LogLevel.WARN)) {
+            loggerA.add(eventsA::add);
+            loggerB.add(eventsB::add);
+
+            try (QrcodeDetector detA = new QrcodeDetector(new QrcodeDetectorOptions(loggerA, false));
+                 QrcodeDetector detB = new QrcodeDetector(new QrcodeDetectorOptions(loggerA, true))) {
+                assertTrue(eventsB.isEmpty());
+                assertEquals(2, eventsA.size());
+
+                QrcodeLogEvent createA = eventsA.get(0);
+                QrcodeLogEvent createB = eventsA.get(1);
+                assertEquals(LogLevel.INFO, createA.getLevel());
+                assertEquals("zzt_qrcode_create_detector_with_options", createA.getOperation());
+                assertTrue(createA.getMessage().contains("detector created"));
+                assertNotEquals(0L, createA.getDetectorId());
+                assertEquals(0L, createA.getResultId());
+
+                assertEquals(LogLevel.INFO, createB.getLevel());
+                assertNotEquals(0L, createB.getDetectorId());
+                assertNotEquals(createA.getDetectorId(), createB.getDetectorId());
+
+                assertTrue(hasEventWithDetectorId(runtimeEvents, createB.getDetectorId()));
+                assertFalse(hasEventWithDetectorId(runtimeEvents, createA.getDetectorId()));
+
+                runtimeEvents.clear();
+                loggerA.close();
+                assertTrue(loggerA.isClosed());
+
+                QrcodeResults res = detA.detectQRCodeSync(new byte[]{1, 2, 3});
+                assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_DECODE_FAILED, res.errorCode);
+                assertFalse(hasEventWithDetectorId(runtimeEvents, createA.getDetectorId()));
+
+                try {
+                    new QrcodeDetector(new QrcodeDetectorOptions(loggerA, false));
+                    fail("Expected QrcodeInitializationException for closed logger");
+                } catch (QrcodeInitializationException expected) {
+                    assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE, expected.getErrorCode());
+                }
+            }
+        }
+    }
+
+    @Test
+    public void reentrantLoggerCloseInsideCreateCallbackDoesNotDeadlock() {
+        List<QrcodeLogEvent> events = new CopyOnWriteArrayList<>();
+        try (QrcodeLogger logger = new QrcodeLogger(LogLevel.INFO)) {
+            logger.add(event -> {
+                events.add(event);
+                logger.close();
+            });
+
+            try (QrcodeDetector detector = new QrcodeDetector(new QrcodeDetectorOptions(logger, false))) {
+                assertNotNull(detector);
+                assertTrue(logger.isClosed());
+                assertEquals(1, events.size());
+                assertEquals("zzt_qrcode_create_detector_with_options", events.get(0).getOperation());
+            }
+
+            try {
+                new QrcodeDetector(new QrcodeDetectorOptions(logger, false));
+                fail("Expected QrcodeInitializationException for closed logger");
+            } catch (QrcodeInitializationException expected) {
+                assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE, expected.getErrorCode());
+            }
+        }
+    }
+
+    private static boolean hasEventWithDetectorId(List<QrcodeLogEvent> events, long detectorId) {
+        for (QrcodeLogEvent event : events) {
+            if (event.getDetectorId() == detectorId) {
+                return true;
+            }
+        }
+        return false;
     }
 }

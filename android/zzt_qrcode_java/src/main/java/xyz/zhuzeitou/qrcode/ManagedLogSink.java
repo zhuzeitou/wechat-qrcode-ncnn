@@ -4,12 +4,42 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Objects;
 
-/** Native backend seam for configuring a managed log sink. */
+/** Native backend seam for managing per-sink registration and level updates. */
 interface SinkBackend {
-    int configure(boolean enabled, int minLevel);
+    int addSink(ManagedLogSink sink, long token, int minLevel, long[] outId);
+
+    int removeSink(long sinkId);
+
+    int setSinkLevel(long sinkId, int minLevel);
 }
 
-/** Main-thread execution seam for managed log delivery and deferred sink reconciliation. */
+/** Shared {@link SinkBackend} backed by {@link NativeBridge} for a runtime or custom logger handle. */
+final class BridgeSinkBackend implements SinkBackend {
+    private final NativeBridge bridge;
+    private final long loggerHandle;
+
+    BridgeSinkBackend(NativeBridge bridge, long loggerHandle) {
+        this.bridge = Objects.requireNonNull(bridge, "bridge");
+        this.loggerHandle = loggerHandle;
+    }
+
+    @Override
+    public int addSink(ManagedLogSink sink, long token, int minLevel, long[] outId) {
+        return bridge.addLogSink(loggerHandle, sink, token, minLevel, outId);
+    }
+
+    @Override
+    public int removeSink(long sinkId) {
+        return bridge.removeLogSink(loggerHandle, sinkId);
+    }
+
+    @Override
+    public int setSinkLevel(long sinkId, int minLevel) {
+        return bridge.setLogSinkLevel(loggerHandle, sinkId, minLevel);
+    }
+}
+
+/** Main-thread execution seam for managed log delivery. */
 interface MainThreadDispatcher {
     boolean isMainThread();
 
@@ -20,8 +50,16 @@ interface MainThreadDispatcher {
  * Thread-safe managed log sink state machine shared by runtime and per-logger log facades.
  */
 final class ManagedLogSink {
-    private static final Subscription[] EMPTY_SUBSCRIPTIONS = new Subscription[0];
-    private static final ThreadLocal<ArrayList<ManagedLogSink>> ACTIVE_SINKS = new ThreadLocal<>();
+    private enum CompletionOwner {
+        INITIATOR,
+        DESTROY_CALLBACK
+    }
+
+    private enum Change {
+        ADD,
+        UPDATE,
+        REMOVE
+    }
 
     private static final class Subscription {
         final QrcodeLogCallback callback;
@@ -32,107 +70,89 @@ final class ManagedLogSink {
         }
     }
 
+    private static final class SinkAttachment {
+        final long token;
+        long sinkId;
+        boolean destroyed;
+
+        SinkAttachment(long token) {
+            this.token = token;
+        }
+    }
+
+    private static final Subscription[] EMPTY_SUBSCRIPTIONS = new Subscription[0];
+    private static final ThreadLocal<int[]> NATIVE_CALLBACK_DEPTH = new ThreadLocal<>();
+    private static final ThreadLocal<ArrayList<ManagedLogSink>> PENDING_RECONCILES = new ThreadLocal<>();
+    private static final ThreadLocal<ArrayList<ManagedLogSink>> ACTIVE_SINKS = new ThreadLocal<>();
+
     private final SinkBackend backend;
     private final MainThreadDispatcher dispatcher;
+    private final Runnable onQuiesced;
     private final Object lock = new Object();
 
     private Subscription[] directSubs = EMPTY_SUBSCRIPTIONS;
     private Subscription[] mainThreadSubs = EMPTY_SUBSCRIPTIONS;
 
-    private boolean desiredEnabled;
-    private boolean actualEnabled;
-    private int desiredLevel = LogLevel.WARN.nativeValue();
-    private int actualLevel = LogLevel.WARN.nativeValue();
-    private long desiredGeneration;
-    private boolean reconcilePosted;
-    private boolean reconciling;
-    private int lastError;
+    private boolean closed;
+    private boolean notifyOnIdle;
+    private boolean transitioning;
+    private long transitionToken;
+    private long nextLifetimeToken;
+    private CompletionOwner completionOwner = CompletionOwner.INITIATOR;
+    private int desiredLevel;
+    private int actualLevel;
+    private SinkAttachment attachment;
+    private SinkAttachment inFlightAdd;
 
     ManagedLogSink(SinkBackend backend, MainThreadDispatcher dispatcher) {
+        this(backend, dispatcher, LogLevel.WARN, null);
+    }
+
+    ManagedLogSink(SinkBackend backend, MainThreadDispatcher dispatcher, LogLevel minLevel) {
+        this(backend, dispatcher, minLevel, null);
+    }
+
+    ManagedLogSink(
+            SinkBackend backend,
+            MainThreadDispatcher dispatcher,
+            LogLevel minLevel,
+            Runnable onQuiesced
+    ) {
         this.backend = Objects.requireNonNull(backend, "backend");
         this.dispatcher = Objects.requireNonNull(dispatcher, "dispatcher");
+        this.desiredLevel = Objects.requireNonNull(minLevel, "minLevel").nativeValue();
+        this.actualLevel = this.desiredLevel;
+        this.onQuiesced = onQuiesced;
+    }
+
+    boolean isQuiesced() {
+        synchronized (lock) {
+            return !transitioning && attachment == null;
+        }
     }
 
     void add(QrcodeLogCallback callback) {
-        if (callback == null) {
-            return;
-        }
-        synchronized (lock) {
-            Subscription[] next = addSubscription(directSubs, callback);
-            if (next == directSubs) {
-                return;
-            }
-            directSubs = next;
-            updateDesiredEnabledLocked();
-        }
-        scheduleReconcile();
+        editSubscription(callback, false, true);
     }
 
     void remove(QrcodeLogCallback callback) {
-        if (callback == null) {
-            return;
-        }
-        synchronized (lock) {
-            Subscription[] next = removeSubscription(directSubs, callback);
-            if (next == directSubs) {
-                return;
-            }
-            directSubs = next;
-            updateDesiredEnabledLocked();
-        }
-        scheduleReconcile();
+        editSubscription(callback, false, false);
     }
 
     void clear() {
-        synchronized (lock) {
-            if (directSubs.length == 0) {
-                return;
-            }
-            directSubs = clearSubscriptions(directSubs);
-            updateDesiredEnabledLocked();
-        }
-        scheduleReconcile();
+        clearSubscriptions(false);
     }
 
     void addMainThread(QrcodeLogCallback callback) {
-        if (callback == null) {
-            return;
-        }
-        synchronized (lock) {
-            Subscription[] next = addSubscription(mainThreadSubs, callback);
-            if (next == mainThreadSubs) {
-                return;
-            }
-            mainThreadSubs = next;
-            updateDesiredEnabledLocked();
-        }
-        scheduleReconcile();
+        editSubscription(callback, true, true);
     }
 
     void removeMainThread(QrcodeLogCallback callback) {
-        if (callback == null) {
-            return;
-        }
-        synchronized (lock) {
-            Subscription[] next = removeSubscription(mainThreadSubs, callback);
-            if (next == mainThreadSubs) {
-                return;
-            }
-            mainThreadSubs = next;
-            updateDesiredEnabledLocked();
-        }
-        scheduleReconcile();
+        editSubscription(callback, true, false);
     }
 
     void clearMainThread() {
-        synchronized (lock) {
-            if (mainThreadSubs.length == 0) {
-                return;
-            }
-            mainThreadSubs = clearSubscriptions(mainThreadSubs);
-            updateDesiredEnabledLocked();
-        }
-        scheduleReconcile();
+        clearSubscriptions(true);
     }
 
     int setMinimumLevel(LogLevel minLevel) {
@@ -141,15 +161,30 @@ final class ManagedLogSink {
         }
         int nativeLevel = minLevel.nativeValue();
         synchronized (lock) {
-            if (nativeLevel != desiredLevel) {
-                desiredLevel = nativeLevel;
-                ++desiredGeneration;
+            if (closed) {
+                return QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE.getValue();
             }
+            desiredLevel = nativeLevel;
+        }
+        return scheduleReconcile();
+    }
+
+    void close() {
+        synchronized (lock) {
+            if (!closed) {
+                notifyOnIdle = true;
+            }
+            closed = true;
+            for (Subscription sub : mainThreadSubs) {
+                sub.active = false;
+            }
+            for (Subscription sub : directSubs) {
+                sub.active = false;
+            }
+            directSubs = EMPTY_SUBSCRIPTIONS;
+            mainThreadSubs = EMPTY_SUBSCRIPTIONS;
         }
         scheduleReconcile();
-        synchronized (lock) {
-            return lastError;
-        }
     }
 
     boolean shouldDispatch(LogLevel level) {
@@ -157,7 +192,8 @@ final class ManagedLogSink {
             return false;
         }
         synchronized (lock) {
-            return (directSubs.length > 0 || mainThreadSubs.length > 0)
+            return !closed
+                    && (directSubs.length > 0 || mainThreadSubs.length > 0)
                     && level.nativeValue() >= desiredLevel;
         }
     }
@@ -170,12 +206,19 @@ final class ManagedLogSink {
             String operation,
             String message
     ) {
-        LogLevel logLevel = LogLevel.fromNativeValue(level);
-        if (logLevel == null) {
-            return;
+        enterNativeLogCallback();
+        try {
+            LogLevel logLevel = LogLevel.fromNativeValue(level);
+            if (logLevel == null) {
+                return;
+            }
+            QrcodeResults.QrcodeErrorCode mappedError = QrcodeResults.QrcodeErrorCode.fromValue(errorCode);
+            dispatch(new QrcodeLogEvent(logLevel, mappedError, operation, message, detectorId, resultId));
+        } catch (Throwable ignored) {
+            // Logging must not alter native QR operation or leak exceptions across JNI.
+        } finally {
+            exitNativeLogCallback();
         }
-        QrcodeResults.QrcodeErrorCode mappedError = QrcodeResults.QrcodeErrorCode.fromValue(errorCode);
-        dispatch(new QrcodeLogEvent(logLevel, mappedError, operation, message, detectorId, resultId));
     }
 
     void dispatch(QrcodeLogEvent event) {
@@ -186,7 +229,7 @@ final class ManagedLogSink {
             final Subscription[] directSnapshot;
             final Subscription[] mainSnapshot;
             synchronized (lock) {
-                if (event.getLevel().nativeValue() < desiredLevel) {
+                if (closed || event.getLevel().nativeValue() < desiredLevel) {
                     return;
                 }
                 directSnapshot = this.directSubs;
@@ -200,20 +243,119 @@ final class ManagedLogSink {
                 if (dispatcher.isMainThread()) {
                     deliverSnapshot(mainSnapshot, event);
                 } else {
-                    dispatcher.post(() -> {
-                        if (!enterActiveSink()) {
-                            return;
-                        }
-                        try {
-                            deliverSnapshot(mainSnapshot, event);
-                        } finally {
-                            exitActiveSink();
-                        }
-                    });
+                    try {
+                        dispatcher.post(() -> {
+                            if (!enterActiveSink()) {
+                                return;
+                            }
+                            try {
+                                deliverSnapshot(mainSnapshot, event);
+                            } finally {
+                                exitActiveSink();
+                            }
+                        });
+                    } catch (Throwable ignored) {
+                        // Isolate dispatcher failures from callers and native callbacks.
+                    }
                 }
             }
         } finally {
             exitActiveSink();
+        }
+    }
+
+    void onNativeSinkDestroyed(long lifetimeToken) {
+        boolean shouldReconcile = false;
+        synchronized (lock) {
+            if (inFlightAdd != null && inFlightAdd.token == lifetimeToken) {
+                inFlightAdd.destroyed = true;
+                return;
+            }
+            if (attachment == null || attachment.token != lifetimeToken) {
+                return;
+            }
+            attachment.destroyed = true;
+            if (transitioning && completionOwner != CompletionOwner.DESTROY_CALLBACK) {
+                return;
+            }
+            attachment = null;
+            finishLocked(transitionToken);
+            shouldReconcile = true;
+        }
+        if (shouldReconcile) {
+            reconcile(true);
+        }
+    }
+
+    private void editSubscription(QrcodeLogCallback callback, boolean mainThread, boolean add) {
+        if (callback == null) {
+            return;
+        }
+        synchronized (lock) {
+            if (closed) {
+                return;
+            }
+            Subscription[] current = mainThread ? mainThreadSubs : directSubs;
+            Subscription[] next = add ? addSubscription(current, callback) : removeSubscription(current, callback);
+            if (next == current) {
+                return;
+            }
+            if (mainThread) {
+                mainThreadSubs = next;
+            } else {
+                directSubs = next;
+            }
+        }
+        scheduleReconcile();
+    }
+
+    private void clearSubscriptions(boolean mainThread) {
+        synchronized (lock) {
+            if (closed) {
+                return;
+            }
+            Subscription[] current = mainThread ? mainThreadSubs : directSubs;
+            if (current.length == 0) {
+                return;
+            }
+            for (Subscription sub : current) {
+                sub.active = false;
+            }
+            if (mainThread) {
+                mainThreadSubs = EMPTY_SUBSCRIPTIONS;
+            } else {
+                directSubs = EMPTY_SUBSCRIPTIONS;
+            }
+        }
+        scheduleReconcile();
+    }
+
+    private static void enterNativeLogCallback() {
+        int[] depth = NATIVE_CALLBACK_DEPTH.get();
+        if (depth == null) {
+            NATIVE_CALLBACK_DEPTH.set(new int[]{1});
+        } else {
+            depth[0]++;
+        }
+    }
+
+    private static void exitNativeLogCallback() {
+        int[] depth = NATIVE_CALLBACK_DEPTH.get();
+        if (depth == null || --depth[0] > 0) {
+            return;
+        }
+        NATIVE_CALLBACK_DEPTH.remove();
+        ArrayList<ManagedLogSink> pending = PENDING_RECONCILES.get();
+        if (pending == null) {
+            return;
+        }
+        try {
+            while (!pending.isEmpty()) {
+                ManagedLogSink sink = pending.remove(pending.size() - 1);
+                sink.reconcile(true);
+            }
+        } finally {
+            PENDING_RECONCILES.remove();
         }
     }
 
@@ -235,12 +377,14 @@ final class ManagedLogSink {
 
     private static void exitActiveSink() {
         ArrayList<ManagedLogSink> active = ACTIVE_SINKS.get();
+        if (active == null || active.isEmpty()) {
+            ACTIVE_SINKS.remove();
+            return;
+        }
         active.remove(active.size() - 1);
-    }
-
-    private static boolean isDispatchingOnCurrentThread() {
-        ArrayList<ManagedLogSink> active = ACTIVE_SINKS.get();
-        return active != null && !active.isEmpty();
+        if (active.isEmpty()) {
+            ACTIVE_SINKS.remove();
+        }
     }
 
     private static void deliverSnapshot(Subscription[] snapshot, QrcodeLogEvent event) {
@@ -297,115 +441,149 @@ final class ManagedLogSink {
         return next;
     }
 
-    private static Subscription[] clearSubscriptions(Subscription[] current) {
-        for (Subscription sub : current) {
-            sub.active = false;
+    private int scheduleReconcile() {
+        int[] depth = NATIVE_CALLBACK_DEPTH.get();
+        if (depth == null || depth[0] == 0) {
+            return reconcile(false);
         }
-        return EMPTY_SUBSCRIPTIONS;
-    }
-
-    private void updateDesiredEnabledLocked() {
-        boolean enabled = directSubs.length > 0 || mainThreadSubs.length > 0;
-        if (enabled != desiredEnabled) {
-            desiredEnabled = enabled;
-            ++desiredGeneration;
+        ArrayList<ManagedLogSink> pending = PENDING_RECONCILES.get();
+        if (pending == null) {
+            pending = new ArrayList<>(2);
+            PENDING_RECONCILES.set(pending);
         }
+        if (!pending.contains(this)) {
+            pending.add(this);
+        }
+        return 0;
     }
 
-    private boolean isInSyncLocked() {
-        return desiredLevel >= 0
-                && desiredLevel <= 4
-                && actualEnabled == desiredEnabled
-                && (!actualEnabled || actualLevel == desiredLevel);
+    private Change nextChangeLocked() {
+        if (directSubs.length == 0 && mainThreadSubs.length == 0) {
+            return attachment == null ? null : Change.REMOVE;
+        }
+        if (attachment == null) {
+            return Change.ADD;
+        }
+        return actualLevel != desiredLevel ? Change.UPDATE : null;
     }
 
-    private void scheduleReconcile() {
-        if (isDispatchingOnCurrentThread()) {
-            boolean shouldPost = false;
-            synchronized (lock) {
-                if (!reconciling && isInSyncLocked()) {
-                    lastError = 0;
-                    return;
+    // Only one transition may run at a time. Never wait inside native user code:
+    // an external remover may already be waiting for that very callback.
+    private int reconcile(boolean callbackOrigin) {
+        boolean interrupted = false;
+        try {
+            while (true) {
+                final Change change;
+                final int level;
+                final long token;
+                long id;
+                SinkAttachment currentAttachment;
+                synchronized (lock) {
+                    while (transitioning) {
+                        if (callbackOrigin) {
+                            return 0;
+                        }
+                        try {
+                            lock.wait();
+                        } catch (InterruptedException ignored) {
+                            interrupted = true;
+                        }
+                    }
+                    change = nextChangeLocked();
+                    if (change == null) {
+                        break;
+                    }
+                    level = desiredLevel;
+                    currentAttachment = attachment;
+                    id = currentAttachment != null ? currentAttachment.sinkId : 0L;
+                    token = ++transitionToken;
+                    transitioning = true;
+                    completionOwner = CompletionOwner.INITIATOR;
+                    if (change == Change.ADD) {
+                        currentAttachment = new SinkAttachment(++nextLifetimeToken);
+                        inFlightAdd = currentAttachment;
+                    }
                 }
-                if (!reconcilePosted) {
-                    reconcilePosted = true;
-                    shouldPost = true;
-                }
-            }
-            if (shouldPost) {
-                boolean posted = false;
+
+                int error = QrcodeResults.QrcodeErrorCode.ERROR_INTERNAL.getValue();
                 try {
-                    posted = dispatcher.post(this::reconcile);
+                    if (change == Change.ADD) {
+                        long[] outSinkId = new long[1];
+                        error = backend.addSink(this, currentAttachment.token, level, outSinkId);
+                        id = outSinkId[0];
+                    } else if (change == Change.UPDATE) {
+                        error = backend.setSinkLevel(id, level);
+                    } else {
+                        error = backend.removeSink(id);
+                    }
+                } catch (OutOfMemoryError ignored) {
+                    error = QrcodeResults.QrcodeErrorCode.ERROR_OUT_OF_MEMORY.getValue();
+                } catch (RuntimeException ignored) {
+                    error = QrcodeResults.QrcodeErrorCode.ERROR_INTERNAL.getValue();
                 } finally {
-                    if (!posted) {
-                        synchronized (lock) {
-                            reconcilePosted = false;
+                    synchronized (lock) {
+                        if (change == Change.ADD) {
+                            inFlightAdd = null;
+                        }
+                        if (error == 0 && change == Change.REMOVE && !currentAttachment.destroyed) {
+                            // Callback-origin removal may return before destroy_user_data runs.
+                            completionOwner = CompletionOwner.DESTROY_CALLBACK;
+                        } else {
+                            if (error == 0) {
+                                if (change == Change.REMOVE
+                                        || (change == Change.ADD && currentAttachment.destroyed)) {
+                                    attachment = null;
+                                } else {
+                                    currentAttachment.sinkId = id;
+                                    attachment = currentAttachment;
+                                }
+                                if (change == Change.ADD) {
+                                    notifyOnIdle = true;
+                                }
+                                actualLevel = level;
+                            } else if (change == Change.REMOVE && currentAttachment.destroyed) {
+                                attachment = null;
+                            }
+                            finishLocked(token);
                         }
                     }
                 }
-            }
-            return;
-        }
-        reconcile();
-    }
-
-    private void reconcile() {
-        boolean interrupted = false;
-        synchronized (lock) {
-            reconcilePosted = false;
-            while (reconciling) {
-                try {
-                    lock.wait();
-                } catch (InterruptedException ignored) {
-                    interrupted = true;
+                if (error != 0) {
+                    notifyIfIdle();
+                    return error;
                 }
             }
-            if (isInSyncLocked()) {
-                lastError = 0;
-                if (interrupted) {
-                    Thread.currentThread().interrupt();
-                }
-                return;
-            }
-            reconciling = true;
-        }
-        try {
-            while (true) {
-                final boolean enabled;
-                final int level;
-                final long generation;
-                synchronized (lock) {
-                    if (desiredLevel < 0 || desiredLevel > 4) {
-                        break;
-                    }
-                    if (isInSyncLocked()) {
-                        lastError = 0;
-                        break;
-                    }
-                    enabled = desiredEnabled;
-                    level = desiredLevel;
-                    generation = desiredGeneration;
-                }
-                int error = backend.configure(enabled, level);
-                synchronized (lock) {
-                    lastError = error;
-                    if (error == 0) {
-                        actualEnabled = enabled;
-                        actualLevel = level;
-                    }
-                    if (generation == desiredGeneration || error != 0) {
-                        break;
-                    }
-                }
-            }
+            notifyIfIdle();
+            return 0;
         } finally {
-            synchronized (lock) {
-                reconciling = false;
-                lock.notifyAll();
-            }
             if (interrupted) {
                 Thread.currentThread().interrupt();
             }
         }
+    }
+
+    private void notifyIfIdle() {
+        if (onQuiesced == null) {
+            return;
+        }
+        synchronized (lock) {
+            if (!notifyOnIdle || transitioning || attachment != null) {
+                return;
+            }
+            notifyOnIdle = false;
+        }
+        try {
+            onQuiesced.run();
+        } catch (RuntimeException ignored) {
+            // Do not leak runtime exceptions from quiescence hooks.
+        }
+    }
+
+    private void finishLocked(long token) {
+        if (transitionToken != token) {
+            return;
+        }
+        transitioning = false;
+        lock.notifyAll();
     }
 }

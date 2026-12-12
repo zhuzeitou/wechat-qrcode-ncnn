@@ -7,9 +7,21 @@ fun interface QrcodeLogCallback {
 
 /** Runtime logging. A native sink is installed only while listeners are present. */
 object QrcodeLog {
-    internal val runtimeSink = ManagedLogSink(
-        SinkBackend { enabled, level -> NativeLib.configureLogSink(enabled, level) }, AndroidMainThread
-    )
+    private object RuntimeSinkBackend : SinkBackend {
+        override fun addSink(
+            sink: ManagedLogSink,
+            lifetimeToken: Long,
+            minLevel: Int,
+            outSinkId: LongArray
+        ): Int = NativeLib.addLogSink(0L, sink, lifetimeToken, minLevel, outSinkId)
+
+        override fun removeSink(sinkId: Long): Int = NativeLib.removeLogSink(0L, sinkId)
+
+        override fun setSinkLevel(sinkId: Long, minLevel: Int): Int =
+            NativeLib.setLogSinkLevel(0L, sinkId, minLevel)
+    }
+
+    internal val runtimeSink = ManagedLogSink(RuntimeSinkBackend, AndroidMainThread)
 
     fun add(callback: QrcodeLogCallback) = runtimeSink.add(callback)
     fun remove(callback: QrcodeLogCallback) = runtimeSink.remove(callback)
@@ -21,5 +33,5 @@ object QrcodeLog {
 
     internal fun logManaged(
         level: LogLevel, errorCode: QrcodeResults.QrcodeErrorCode, operation: String, message: String
-    ) = runtimeSink.dispatch(QrcodeLogEvent(level, errorCode, operation, message, 0, 0))
+    ) = runtimeSink.dispatch(QrcodeLogEvent(level, errorCode, operation, message, 0L, 0L))
 }
