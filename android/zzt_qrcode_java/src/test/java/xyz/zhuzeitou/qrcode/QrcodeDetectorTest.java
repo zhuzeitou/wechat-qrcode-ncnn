@@ -1,6 +1,7 @@
 package xyz.zhuzeitou.qrcode;
 
 import android.graphics.Bitmap;
+import xyz.zhuzeitou.qrcode.QrcodeDetector.PixelFormat;
 
 import org.junit.Test;
 
@@ -205,6 +206,24 @@ public class QrcodeDetectorTest {
         assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
                 detector.detectQRCodeSync(new byte[]{1}, null, 1, 1).errorCode);
         assertEquals(0, bridge.decodeCallCount.get());
+    }
+
+    @Test
+    public void rawPixelFormatsMatchNativeAbi() {
+        PixelFormat[] byNativeValue = {
+                PixelFormat.GRAY, PixelFormat.RGB, PixelFormat.BGR, PixelFormat.RGBA,
+                PixelFormat.BGRA, PixelFormat.ARGB, PixelFormat.ABGR
+        };
+        FakeNativeBridge bridge = new FakeNativeBridge();
+        try (QrcodeDetector detector = new QrcodeDetector(bridge)) {
+            byte[] pixels = new byte[4];
+            for (int code = 0; code < byNativeValue.length; ++code) {
+                PixelFormat format = byNativeValue[code];
+                assertEquals(code, format.nativeValue());
+                detector.detectQRCodeSync(pixels, format, 1, 1);
+                assertEquals(code, bridge.pixelFormat);
+            }
+        }
     }
 
     @Test

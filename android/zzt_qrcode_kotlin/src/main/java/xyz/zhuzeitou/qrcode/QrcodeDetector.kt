@@ -29,27 +29,27 @@ class QrcodeDetector internal constructor(
     /**
      * Pixel format definition.
      */
-    enum class PixelFormat {
+    enum class PixelFormat(internal val nativeValue: Int) {
         /** Single channel Gray */
-        GRAY,
+        GRAY(0),
 
         /** 3 channels RGB */
-        RGB,
+        RGB(1),
 
         /** 3 channels BGR */
-        BGR,
+        BGR(2),
 
         /** 4 channels RGBA */
-        RGBA,
+        RGBA(3),
 
         /** 4 channels BGRA */
-        BGRA,
+        BGRA(4),
 
         /** 4 channels ARGB */
-        ARGB,
+        ARGB(5),
 
         /** 4 channels ABGR */
-        ABGR,
+        ABGR(6),
     }
 
     /**
@@ -252,7 +252,7 @@ class QrcodeDetector internal constructor(
                     result = bridge.detectAndDecodePixels(
                         handle,
                         pixels,
-                        format.ordinal,
+                        format.nativeValue,
                         width,
                         height,
                         stride
@@ -275,7 +275,7 @@ class QrcodeDetector internal constructor(
                     result = bridge.detectAndDecodePixels(
                         handle,
                         pixels,
-                        PixelFormat.BGRA.ordinal,
+                        PixelFormat.BGRA.nativeValue,
                         width,
                         height,
                         0
@@ -350,7 +350,7 @@ class QrcodeDetector internal constructor(
             return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT)
         }
         return runNativeDecode("detectQRCodeSync(pixels)") { handle ->
-            bridge.detectAndDecodePixels(handle, pixels, format.ordinal, width, height, stride)
+            bridge.detectAndDecodePixels(handle, pixels, format.nativeValue, width, height, stride)
         }
     }
 

@@ -13,6 +13,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import xyz.zhuzeitou.qrcode.QrcodeDetector.PixelFormat
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
@@ -176,6 +177,28 @@ class QrcodeDetectorTest {
             detector.detectQRCodeSync(null, QrcodeDetector.PixelFormat.GRAY, 1, 1).errorCode
         )
         assertEquals(0, bridge.decodeCallCount.get())
+    }
+
+    @Test
+    fun rawPixelFormatsMatchNativeAbi() {
+        val byNativeValue = listOf(
+            PixelFormat.GRAY, PixelFormat.RGB, PixelFormat.BGR, PixelFormat.RGBA,
+            PixelFormat.BGRA, PixelFormat.ARGB, PixelFormat.ABGR
+        )
+        val bridge = FakeNativeBridge()
+        var received = -1
+        bridge.onDetectPixelsByte = { _, _, format, _, _, _ ->
+            received = format
+            bridge.nextResultHandle.incrementAndGet()
+        }
+        QrcodeDetector(bridge).use { detector ->
+            val pixels = ByteArray(4)
+            byNativeValue.forEachIndexed { code, format ->
+                assertEquals(code, format.nativeValue)
+                detector.detectQRCodeSync(pixels, format, 1, 1)
+                assertEquals(code, received)
+            }
+        }
     }
 
     @Test

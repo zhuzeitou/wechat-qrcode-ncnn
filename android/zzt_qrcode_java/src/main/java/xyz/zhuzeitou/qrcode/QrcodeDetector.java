@@ -26,31 +26,41 @@ public class QrcodeDetector implements AutoCloseable {
         /**
          * Single channel Gray
          */
-        GRAY,
+        GRAY(0),
         /**
          * 3 channels RGB
          */
-        RGB,
+        RGB(1),
         /**
          * 3 channels BGR
          */
-        BGR,
+        BGR(2),
         /**
          * 4 channels RGBA
          */
-        RGBA,
+        RGBA(3),
         /**
          * 4 channels BGRA
          */
-        BGRA,
+        BGRA(4),
         /**
          * 4 channels ARGB
          */
-        ARGB,
+        ARGB(5),
         /**
          * 4 channels ABGR
          */
-        ABGR,
+        ABGR(6);
+
+        private final int nativeValue;
+
+        PixelFormat(int nativeValue) {
+            this.nativeValue = nativeValue;
+        }
+
+        int nativeValue() {
+            return nativeValue;
+        }
     }
 
     /**
@@ -236,7 +246,7 @@ public class QrcodeDetector implements AutoCloseable {
                 image.copyPixelsToBuffer(ByteBuffer.wrap(pixels));
                 PixelFormat format = config == Bitmap.Config.ALPHA_8 ? PixelFormat.GRAY : PixelFormat.RGBA;
                 int stride = Math.max(0, image.getRowBytes());
-                result = bridge.detectAndDecodePixels(handle, pixels, format.ordinal(), width, height, stride);
+                result = bridge.detectAndDecodePixels(handle, pixels, format.nativeValue(), width, height, stride);
             } else {
                 long pixelCount = (long) width * (long) height;
                 if (pixelCount > Integer.MAX_VALUE) {
@@ -245,7 +255,7 @@ public class QrcodeDetector implements AutoCloseable {
                 }
                 int[] pixels = new int[(int) pixelCount];
                 image.getPixels(pixels, 0, width, 0, 0, width, height);
-                result = bridge.detectAndDecodePixels(handle, pixels, PixelFormat.BGRA.ordinal(), width, height, 0);
+                result = bridge.detectAndDecodePixels(handle, pixels, PixelFormat.BGRA.nativeValue(), width, height, 0);
             }
             int error = bridge.getLastError();
             return QrcodeResults.parseResult(result, error, bridge);
@@ -302,7 +312,7 @@ public class QrcodeDetector implements AutoCloseable {
             return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT);
         }
         return runNativeDecode("detectQRCodeSync(pixels)",
-                handle -> bridge.detectAndDecodePixels(handle, pixels, format.ordinal(), width, height, stride));
+                handle -> bridge.detectAndDecodePixels(handle, pixels, format.nativeValue(), width, height, stride));
     }
 
     /**
