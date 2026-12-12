@@ -203,6 +203,59 @@ jobs:
             echo "✅ All required .meta files found"
           fi
 
+          python3 - "$PLUGINS_DIR" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          # Relative binary path: (player target, CPU, optional editor OS).
+          plugins = {
+              "Windows/x86/zzt_qrcode.dll": ("Win", "x86", None),
+              "Windows/x86_64/zzt_qrcode.dll": ("Win64", "x86_64", "Windows"),
+              "Linux/x86_64/libzzt_qrcode.so": ("Linux64", "x86_64", "Linux"),
+              "macOS/arm64/libzzt_qrcode.dylib": ("OSXUniversal", "ARM64", "OSX"),
+              "macOS/x86_64/libzzt_qrcode.dylib": ("OSXUniversal", "x86_64", "OSX"),
+              "Android/armeabi-v7a/libzzt_qrcode.so": ("Android", "ARMv7", None),
+              "Android/arm64-v8a/libzzt_qrcode.so": ("Android", "ARM64", None),
+              "Android/x86/libzzt_qrcode.so": ("Android", "X86", None),
+              "Android/x86_64/libzzt_qrcode.so": ("Android", "X86_64", None),
+              "iOS/zzt_qrcode.xcframework": ("iOS", "AnyCPU", None),
+          }
+          targets = {"Editor"} | {target for target, _, _ in plugins.values()}
+          owners = {}
+          for binary, (target, cpu, editor) in plugins.items():
+              meta = Path(sys.argv[1], binary + ".meta")
+              expected = {target: (None, cpu)}
+              if editor:
+                  expected["Editor"] = (editor, cpu)
+
+              # Unity serializes platformData as first/second pairs. The two
+              # global entries are ": Any" (exclusions) and "Any:" (fallback).
+              data = meta.read_text(encoding="utf-8-sig").split("platformData:", 1)[1]
+              enabled = {}
+              exclusions = {}
+              for block in re.split(r"(?m)^  - first:\s*\n", data)[1:]:
+                  key, settings = block.split("second:", 1)
+                  platform = key.split(":", 1)[1].strip()
+                  fields = dict(re.findall(r"(?m)^ +([\w ]+): +(\w+)", settings))
+                  if platform == "Any":
+                      exclusions = {k[8:]: v for k, v in fields.items() if k.startswith("Exclude ")}
+                  if fields["enabled"] == "0":
+                      continue
+                  config = fields.get("OS"), fields.get("CPU")
+                  slot = (Path(binary).name, platform, *config)
+                  if slot in owners:
+                      sys.exit(f"Plugin collision: {meta} and {owners[slot]} ({slot})")
+                  owners[slot] = meta
+                  enabled[platform] = config
+
+              if enabled != expected:
+                  sys.exit(f"{meta}: enabled {enabled}, expected {expected}")
+              if exclusions != {p: str(int(p not in expected)) for p in targets}:
+                  sys.exit(f"{meta}: inconsistent platform exclusions: {exclusions}")
+          print(f"Validated platform settings for {len(plugins)} plugins")
+          PY
+
       - name: Upload Unity Package
         uses: actions/upload-artifact@v6
         with:
