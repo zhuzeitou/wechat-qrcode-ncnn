@@ -18,16 +18,23 @@
 namespace cv {
 namespace wechat_qrcode {
 int SuperScale::init() {
+    return init(sr_param_bin, sizeof(sr_param_bin), sr_bin, sizeof(sr_bin));
+}
+
+int SuperScale::init(const unsigned char* param_mem, size_t param_size,
+                     const unsigned char* model_mem, size_t model_size) {
     net_loaded_ = false;
     srnet_.opt.num_threads = 1;
-    const unsigned char* param_mem = sr_param_bin;
-    ncnn::DataReaderFromMemory param_dr(param_mem, sizeof(sr_param_bin));
+    if (!param_mem || !param_size || !model_mem || !model_size) {
+        srnet_.clear();
+        return -1;
+    }
+    ncnn::DataReaderFromMemory param_dr(param_mem, param_size);
     if (srnet_.load_param_bin(param_dr) != 0) {
         srnet_.clear();
         return -1;
     }
-    const unsigned char* model_mem = sr_bin;
-    ncnn::DataReaderFromMemory model_dr(model_mem, sizeof(sr_bin));
+    ncnn::DataReaderFromMemory model_dr(model_mem, model_size);
     if (srnet_.load_model(model_dr) != 0) {
         srnet_.clear();
         return -1;

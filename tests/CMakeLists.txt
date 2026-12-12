@@ -12,6 +12,24 @@ target_link_libraries(qrcode_validation_test PRIVATE zzt_qrcode Threads::Threads
 
 add_test(NAME qrcode_validation_test COMMAND qrcode_validation_test)
 
+# Compile a private core variant so failure injection is never part of the shipped library.
+set(core_dir "${CMAKE_CURRENT_SOURCE_DIR}/../core")
+file(GLOB_RECURSE wechat_sources "${core_dir}/src/wechat_qrcode/src/*.cpp")
+add_executable(qrcode_model_fallback_test model_fallback_test.cpp
+        "${core_dir}/src/qrcode.cpp" "${core_dir}/src/logger.cpp" "${core_dir}/src/qrcode_result.cpp"
+        ${wechat_sources})
+target_compile_features(qrcode_model_fallback_test PRIVATE cxx_std_17)
+target_include_directories(qrcode_model_fallback_test PRIVATE
+        "${core_dir}/include" "${core_dir}/src" "${core_dir}/src/wechat_qrcode/include"
+        "${core_dir}/src/wechat_qrcode/src")
+target_compile_definitions(qrcode_model_fallback_test PRIVATE
+        ZZT_QRCODE_EXPORT DETECT_USE_OPT_MODEL SR_USE_OPT_MODEL ZZT_QRCODE_ENABLE_MODEL_FALLBACK_TEST)
+target_link_libraries(qrcode_model_fallback_test PRIVATE ncnn Threads::Threads)
+if ((WIN32 AND NOT MSVC) OR APPLE)
+    target_link_libraries(qrcode_model_fallback_test PRIVATE iconv)
+endif ()
+add_test(NAME qrcode_model_fallback_test COMMAND qrcode_model_fallback_test)
+
 set_target_properties(qrcodetest qrcode_validation_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:zzt_qrcode>
     MACOSX_BUNDLE OFF

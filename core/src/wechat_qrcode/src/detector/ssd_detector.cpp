@@ -137,15 +137,22 @@ ncnn::Mat resizeBicubicGrayU8ToF32(const unsigned char* src,
 }  // namespace
 
 int SSDDetector::init() {
+    return init(detect_param_bin, sizeof(detect_param_bin), detect_bin, sizeof(detect_bin));
+}
+
+int SSDDetector::init(const unsigned char* param_mem, size_t param_size,
+                      const unsigned char* model_mem, size_t model_size) {
     net_.opt.num_threads = 1;
-    const unsigned char* param_mem = detect_param_bin;
-    ncnn::DataReaderFromMemory param_dr(param_mem, sizeof(detect_param_bin));
+    if (!param_mem || !param_size || !model_mem || !model_size) {
+        net_.clear();
+        return -1;
+    }
+    ncnn::DataReaderFromMemory param_dr(param_mem, param_size);
     if (net_.load_param_bin(param_dr) != 0) {
         net_.clear();
         return -1;
     }
-    const unsigned char* model_mem = detect_bin;
-    ncnn::DataReaderFromMemory model_dr(model_mem, sizeof(detect_bin));
+    ncnn::DataReaderFromMemory model_dr(model_mem, model_size);
     if (net_.load_model(model_dr) != 0) {
         net_.clear();
         return -1;

@@ -11,6 +11,26 @@
 #include "detector/ssd_detector.hpp"
 #include "scale/super_scale.hpp"
 #include "zxing/result.hpp"
+
+#ifdef ZZT_QRCODE_ENABLE_MODEL_FALLBACK_TEST
+static unsigned int model_init_fail_mask;
+
+void zzt_qrcode_test_set_model_init_fail_mask(unsigned int mask) {
+    model_init_fail_mask = mask;
+}
+#endif
+
+template <typename Model>
+static bool initialize_model(Model& model, [[maybe_unused]] unsigned int bit) {
+#ifdef ZZT_QRCODE_ENABLE_MODEL_FALLBACK_TEST
+    if (model_init_fail_mask & bit) {
+        static constexpr unsigned char corrupt[4] = {};
+        return model.init(corrupt, sizeof(corrupt), corrupt, sizeof(corrupt)) == 0;
+    }
+#endif
+    return model.init() == 0;
+}
+
 namespace cv {
 namespace wechat_qrcode {
 class WeChatQRCode::Impl {
@@ -51,12 +71,8 @@ WeChatQRCode::WeChatQRCode() {
     // initialize detector model
     {
         p->detector_ = make_shared<SSDDetector>();
-        if (p->detector_->init() == 0) {
-            p->use_nn_detector_ = true;
-        } else {
-            p->use_nn_detector_ = false;
-            p->detector_.reset();
-        }
+        p->use_nn_detector_ = initialize_model(*p->detector_, 1);
+        if (!p->use_nn_detector_) p->detector_.reset();
     }
 
     // initialize super_resolution_model
@@ -64,8 +80,16 @@ WeChatQRCode::WeChatQRCode() {
     // so, we initialize it first.
     {
         p->super_resolution_model_ = make_shared<SuperScale>();
-        p->use_nn_sr_ = (p->super_resolution_model_->init() == 0);
+        p->use_nn_sr_ = initialize_model(*p->super_resolution_model_, 2);
     }
+}
+
+bool WeChatQRCode::isNNDetectorLoaded() const {
+    return p && p->use_nn_detector_;
+}
+
+bool WeChatQRCode::isNNSuperResolutionLoaded() const {
+    return p && p->use_nn_sr_;
 }
 
 vector<string> WeChatQRCode::detectAndDecode(cv::Mat &img, std::vector<cv::Mat> &points) {

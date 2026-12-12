@@ -19,6 +19,7 @@ public:
     SuperScale(){};
     ~SuperScale(){};
     int init();
+    int init(const unsigned char* param_mem, size_t param_size, const unsigned char* model_mem, size_t model_size);
     Mat processImageScale(const Mat &src, float scale, const bool &use_sr, int sr_max_size = 160);
 
 private:

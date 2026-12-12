@@ -20,6 +20,7 @@ public:
     SSDDetector(){};
     ~SSDDetector(){};
     int init();
+    int init(const unsigned char* param_mem, size_t param_size, const unsigned char* model_mem, size_t model_size);
     std::vector<Mat> forward(Mat img, const int target_width, const int target_height);
 
 private:

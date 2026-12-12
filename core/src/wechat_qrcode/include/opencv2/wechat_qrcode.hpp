@@ -9,6 +9,10 @@
 #define __OPENCV_WECHAT_QRCODE_HPP__
 #include "simpleocv.h"
 
+#ifdef ZZT_QRCODE_ENABLE_MODEL_FALLBACK_TEST
+void zzt_qrcode_test_set_model_init_fail_mask(unsigned int mask);
+#endif
+
 /** @defgroup wechat_qrcode WeChat QR code detector for detecting and parsing QR code.
  */
 namespace cv {
@@ -56,6 +60,9 @@ public:
     void setScaleFactor(float _scalingFactor);
 
     float getScaleFactor();
+
+    bool isNNDetectorLoaded() const;
+    bool isNNSuperResolutionLoaded() const;
 
 protected:
     class Impl;

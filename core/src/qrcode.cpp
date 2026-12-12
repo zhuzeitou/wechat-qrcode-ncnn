@@ -295,6 +295,18 @@ static zzt_qrcode_error_t create_detector(
         auto [handle, detector_ptr] = WeChatQRCode::create_handle_with_ptr(route);
         *out_detector = handle;
         const auto context = context_from_detector(detector_ptr);
+        if (!detector_ptr->isNNDetectorLoaded()) {
+            safe_dispatch_log(context, op, ZZT_QRCODE_LOG_LEVEL_WARN, ZZT_QRCODE_OK, [&] {
+                return std::string("Warning in ") + op +
+                       ": SSD detector model initialization failed; falling back to full-image decoding";
+            });
+        }
+        if (!detector_ptr->isNNSuperResolutionLoaded()) {
+            safe_dispatch_log(context, op, ZZT_QRCODE_LOG_LEVEL_WARN, ZZT_QRCODE_OK, [&] {
+                return std::string("Warning in ") + op +
+                       ": super-resolution model initialization failed; falling back to bicubic scaling";
+            });
+        }
         safe_dispatch_log(context, op, ZZT_QRCODE_LOG_LEVEL_INFO, ZZT_QRCODE_OK,
                           [&] { return std::string(op) + ": detector created"; });
         return ZZT_QRCODE_OK;
