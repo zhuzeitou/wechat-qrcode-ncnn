@@ -4,6 +4,61 @@ using System.Text;
 
 namespace ZZT.QRCode.Native
 {
+    internal interface INativeBridge
+    {
+        Bridge.NativeDetector CreateDetector();
+        int ReleaseDetector(Bridge.NativeDetector detector);
+        int DetectAndDecodeData(Bridge.NativeDetector detector, ReadOnlySpan<byte> data, out Bridge.NativeResult result);
+        int DetectAndDecodePath(Bridge.NativeDetector detector, string path, out Bridge.NativeResult result);
+        int DetectAndDecodePixels(Bridge.NativeDetector detector, ReadOnlySpan<byte> pixels, int format,
+            int width, int height, int stride, out Bridge.NativeResult result);
+        int ReleaseResult(Bridge.NativeResult result);
+        int GetResultSize(Bridge.NativeResult result, ref int size);
+        int GetResultText(Bridge.NativeResult result, int index, byte[] buf, ref int bufLen);
+        int GetResultPoints(Bridge.NativeResult result, int index, float[] pts, ref int ptsLen);
+    }
+
+    internal sealed class DefaultNativeBridge : INativeBridge
+    {
+        internal static readonly DefaultNativeBridge Instance = new();
+
+        public Bridge.NativeDetector CreateDetector() => Bridge.CreateDetector();
+        public int ReleaseDetector(Bridge.NativeDetector detector) => Bridge.ReleaseDetector(detector);
+
+        public int DetectAndDecodeData(Bridge.NativeDetector detector, ReadOnlySpan<byte> data,
+            out Bridge.NativeResult result)
+        {
+            if (data.IsEmpty)
+            {
+                result = default;
+                return (int)QrcodeResults.ErrorCode.ErrorInvalidArgument;
+            }
+            return Bridge.DetectAndDecode(detector, in MemoryMarshal.GetReference(data), data.Length, out result);
+        }
+
+        public int DetectAndDecodePath(Bridge.NativeDetector detector, string path, out Bridge.NativeResult result)
+            => Bridge.DetectAndDecode(detector, path, out result);
+
+        public int DetectAndDecodePixels(Bridge.NativeDetector detector, ReadOnlySpan<byte> pixels, int format,
+            int width, int height, int stride, out Bridge.NativeResult result)
+        {
+            if (pixels.IsEmpty)
+            {
+                result = default;
+                return (int)QrcodeResults.ErrorCode.ErrorInvalidArgument;
+            }
+            return Bridge.DetectAndDecode(detector, in MemoryMarshal.GetReference(pixels),
+                format, width, height, stride, out result);
+        }
+
+        public int ReleaseResult(Bridge.NativeResult result) => Bridge.ReleaseResult(result);
+        public int GetResultSize(Bridge.NativeResult result, ref int size) => Bridge.GetResultSize(result, ref size);
+        public int GetResultText(Bridge.NativeResult result, int index, byte[] buf, ref int bufLen)
+            => Bridge.GetResultText(result, index, buf, ref bufLen);
+        public int GetResultPoints(Bridge.NativeResult result, int index, float[] pts, ref int ptsLen)
+            => Bridge.GetResultPoints(result, index, pts, ref ptsLen);
+    }
+
     internal class Bridge
     {
 #if UNITY_IOS && !UNITY_EDITOR
@@ -21,6 +76,7 @@ namespace ZZT.QRCode.Native
                 _nativePtr = nativePtr;
             }
 
+            internal IntPtr RawHandle => _nativePtr;
             internal bool IsNull => _nativePtr == IntPtr.Zero;
 
             public static NativeDetector Null => new() { _nativePtr = IntPtr.Zero };
@@ -35,6 +91,7 @@ namespace ZZT.QRCode.Native
                 _nativePtr = nativePtr;
             }
 
+            internal IntPtr RawHandle => _nativePtr;
             internal bool IsNull => _nativePtr == IntPtr.Zero;
         }
 

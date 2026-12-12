@@ -111,6 +111,9 @@ namespace ZZT.QRCode
         }
 
         internal static QrcodeResults Parse(Bridge.NativeResult resultPtr, int err)
+            => Parse(resultPtr, err, DefaultNativeBridge.Instance);
+
+        internal static QrcodeResults Parse(Bridge.NativeResult resultPtr, int err, INativeBridge bridge)
         {
             if (err != 0)
             {
@@ -118,7 +121,7 @@ namespace ZZT.QRCode
             }
 
             int resultSize = 0;
-            err = Bridge.GetResultSize(resultPtr, ref resultSize);
+            err = bridge.GetResultSize(resultPtr, ref resultSize);
             if (err != 0 || resultSize <= 0)
             {
                 return FromErrorCode((ErrorCode)err);
@@ -131,7 +134,7 @@ namespace ZZT.QRCode
                 string text = string.Empty;
                 {
                     int bufSize = 0;
-                    err = Bridge.GetResultText(resultPtr, i, null, ref bufSize);
+                    err = bridge.GetResultText(resultPtr, i, null, ref bufSize);
                     if (err != 0)
                     {
                         return FromErrorCode((ErrorCode)err);
@@ -143,7 +146,7 @@ namespace ZZT.QRCode
                         try
                         {
                             bufSize = textBuf.Length;
-                            err = Bridge.GetResultText(resultPtr, i, textBuf, ref bufSize);
+                            err = bridge.GetResultText(resultPtr, i, textBuf, ref bufSize);
                             if (err != 0)
                             {
                                 return FromErrorCode((ErrorCode)err);
@@ -165,7 +168,7 @@ namespace ZZT.QRCode
                 ResultPoint[] resultPoints = Array.Empty<ResultPoint>();
                 {
                     int count = 0;
-                    err = Bridge.GetResultPoints(resultPtr, i, null, ref count);
+                    err = bridge.GetResultPoints(resultPtr, i, null, ref count);
                     if (err != 0)
                     {
                         return FromErrorCode((ErrorCode)err);
@@ -177,7 +180,7 @@ namespace ZZT.QRCode
                         try
                         {
                             count = points.Length;
-                            err = Bridge.GetResultPoints(resultPtr, i, points, ref count);
+                            err = bridge.GetResultPoints(resultPtr, i, points, ref count);
                             if (err != 0)
                             {
                                 return FromErrorCode((ErrorCode)err);
