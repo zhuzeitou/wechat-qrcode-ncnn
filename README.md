@@ -148,7 +148,12 @@ lipo -create \
 
 ### iOS (XCFramework / Framework)
 
-For iOS, we recommend building an **XCFramework** specifically for multi-architecture support (Device + Simulator). However, you can also use a standard **.framework** if you only need a single architecture (e.g., only for the device).
+Build an **XCFramework** on macOS with Xcode for device and simulator support.
+For a device-only `.framework`, stop after step 1. Use the same version and
+build number for all three slices. The CMake defaults are
+`-DZZT_QRCODE_IOS_VERSION=1.0.0 -DZZT_QRCODE_IOS_BUILD=1`. For a prerelease
+such as `1.0.0-rc.1`, keep the framework version numeric (`1.0.0`) and pass
+the full version to the distribution tools below.
 
 ```bash
 # 1. Build for iOS Device (arm64)
@@ -172,19 +177,14 @@ cmake -B build-ios-sim-x64 -G Ninja -DCMAKE_BUILD_TYPE=Release \
 cmake --build build-ios-sim-x64 -j 4
 cmake --install build-ios-sim-x64 --prefix ./install_ios/sim-x64
 
-# 4. Create Universal Simulator Framework (Merge sim slices)
-mkdir -p ./install_ios/universal
-cp -r ./install_ios/sim-arm64/zzt_qrcode.framework ./install_ios/universal/
-lipo -create \
-    ./install_ios/sim-arm64/zzt_qrcode.framework/zzt_qrcode \
-    ./install_ios/sim-x64/zzt_qrcode.framework/zzt_qrcode \
-    -output ./install_ios/universal/zzt_qrcode.framework/zzt_qrcode
-
-# 5. Create the final XCFramework
-xcodebuild -create-xcframework \
-    -framework ./install_ios/os64/zzt_qrcode.framework \
-    -framework ./install_ios/universal/zzt_qrcode.framework \
-    -output ./install_ios/zzt_qrcode.xcframework
+# 4. Merge simulator slices, build the XCFramework and checksum its ZIP.
+# Use fresh output paths; the packaging script refuses to overwrite artifacts.
+bash ios/Distribution/Scripts/package-xcframework.sh \
+    --os64-framework install_ios/os64/zzt_qrcode.framework \
+    --sim-arm64-framework install_ios/sim-arm64/zzt_qrcode.framework \
+    --sim-x86-64-framework install_ios/sim-x64/zzt_qrcode.framework \
+    --xcframework-dir install_ios --archive-dir install_ios/distribution \
+    --expected-version 1.0.0 --expected-build 1
 ```
 
 **Swift Package (iOS 13+, Swift tools 5.9+):** Copy the built XCFramework into
@@ -204,6 +204,42 @@ from `xcrun simctl list devices available` and set `SIM_UDID` to its identifier:
 cd ios
 xcodebuild test -scheme ZZTQRCode -destination "platform=iOS Simulator,id=$SIM_UDID"
 ```
+
+**SwiftPM distribution preview (maintainers):** Local development still uses
+`ios/Package.swift`. Remote Git URL installation is not available yet. To
+preview a release, run these commands from the repository root after step 4
+with Python 3.9+ and Swift tools 5.9+:
+
+```bash
+scripts=ios/Distribution/Scripts
+dist=install_ios/distribution
+archive="$dist/zzt_qrcode.xcframework.zip"
+python3 "$scripts/prepare-distribution.py" --dry-run \
+    --sdk-version 1.0.0-rc.1 --framework-build-version 1 \
+    --archive-zip "$archive" --checksum-file "$archive.sha256" --output-dir "$dist"
+python3 "$scripts/verify-distribution.py" --distribution-dir "$dist" \
+    --expected-sdk-version 1.0.0-rc.1 --expected-build-version 1 \
+    --require-swift-dump --stage-candidate install_ios/wechat-qrcode-ncnn-swift
+```
+
+`distribution/package/` contains the generated remote manifest and Swift
+sources. The staged candidate uses the **same ZIP** extracted locally, so it
+can be tested without a public release. Keep the ZIP intact: repacking can
+invalidate the SHA-256 in `Package.swift` and `release-metadata.json`.
+
+In GitHub Actions, run [iOS SwiftPM Release](.github/workflows/release-ios-swift.yml)
+with `dry_run: true` and a version such as `1.0.0-rc.1`. Download
+`ios-swiftpm-distribution-preview` for the package, ZIP, checksum, notices
+and metadata. `ios-xcframework-preview` contains just the XCFramework.
+The workflow rejects `dry_run: false` and cannot publish releases, create
+tags or push to a distribution repository.
+
+When redistributing the SDK, retain [LICENSE](LICENSE) and
+[THIRD_PARTY_NOTICES](ios/Distribution/THIRD_PARTY_NOTICES). The notices cover
+WeChat QRCode and its models, ZXing, ncnn (BSD-3-Clause), its zlib-licensed
+math headers, and `stb_image`/`stb_image_write`. Each slice includes
+`zzt_qrcode.framework/PrivacyInfo.xcprivacy`. Recognition runs on device;
+your app is responsible for how it uses or shares images and decoded data.
 
 ### Android
 
@@ -814,7 +850,7 @@ The project is organized into the following directories:
 *   **`android-jni/`**: Android-specific JNI C wrapper that bridges the core library to Java/Kotlin.
 *   **`android/`**: Android Gradle project with platform wrappers (`zzt_qrcode_kotlin`, `zzt_qrcode_java`).
     *   **`zzt_qrcode_native/`**: CMake sub-project for native library management (source build or prebuilt import).
-*   **`ios/`**: Local `ZZTQRCode` Swift package and XCTest suite.
+*   **`ios/`**: Local `ZZTQRCode` Swift package, XCTest suite, `Distribution/` packaging tools and shared `IntegrationTests/ConsumerSmoke/` consumer.
 *   **`tests/`**: Test programs for the core library.
 *   **`unity/`**: Unity Package with C# wrappers and native plugin folders.
 
@@ -827,7 +863,7 @@ The project is organized into the following directories:
 *   [x] **iOS**: XCFramework and local Swift package for synchronous and async detection from files, encoded data and raw pixels.
 *   [x] **iOS image adapters**: `CGImage`, oriented `UIImage` with `CIImage` fallback, and `CVPixelBuffer` (BGRA, Gray8, NV12 luma; borrow, copy and snapshots).
 *   [x] **Swift logging**: Structured events, runtime and per-detector loggers, and MainActor delivery.
-*   [ ] **SwiftPM distribution**: Remote installation of versioned release packages.
+*   [ ] **SwiftPM distribution**: Publish versioned releases and verify remote Git URL installation (Phase 3C-2B). Packaging, notices, artifact verification and read-only release previews are available.
 
 ## Acknowledgements
 
