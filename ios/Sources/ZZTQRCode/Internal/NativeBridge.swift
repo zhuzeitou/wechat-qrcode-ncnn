@@ -1,0 +1,99 @@
+import zzt_qrcode
+
+// Registry tokens, never dereferenced in Swift. Detector leases and the result
+// parser own their respective releases.
+struct NativeDetectorHandle: Hashable, @unchecked Sendable {
+    let rawValue: OpaquePointer
+}
+
+struct NativeResultHandle: Hashable, @unchecked Sendable {
+    let rawValue: OpaquePointer
+}
+
+typealias NativeDetection = (status: Int32, result: NativeResultHandle?)
+
+protocol NativeBridge: Sendable {
+    func createDetector() -> (status: Int32, handle: NativeDetectorHandle?)
+    func releaseDetector(_ handle: NativeDetectorHandle) -> Int32
+    func detectAndDecodeData(_ handle: NativeDetectorHandle, data: UnsafePointer<UInt8>,
+                             length: Int32) -> NativeDetection
+    func detectAndDecodePath(_ handle: NativeDetectorHandle, path: UnsafePointer<UInt8>) -> NativeDetection
+    func detectAndDecodePixels(_ handle: NativeDetectorHandle, pixels: UnsafePointer<UInt8>,
+                               format: QrcodePixelFormat, width: Int32, height: Int32, stride: Int32) -> NativeDetection
+    func releaseResult(_ handle: NativeResultHandle) -> Int32
+    func getResultSize(_ handle: NativeResultHandle) -> (status: Int32, size: Int32)
+    func getResultText(_ handle: NativeResultHandle, index: Int32,
+                       buffer: UnsafeMutablePointer<UInt8>?, bufferSize: inout Int32) -> Int32
+    func getResultPoints(_ handle: NativeResultHandle, index: Int32,
+                         buffer: UnsafeMutablePointer<Float>?, bufferSize: inout Int32) -> Int32
+}
+
+struct DefaultNativeBridge: NativeBridge {
+    static let shared = DefaultNativeBridge()
+
+    func createDetector() -> (status: Int32, handle: NativeDetectorHandle?) {
+        var raw: OpaquePointer?
+        let status = zzt_qrcode_create_detector_with_options(nil, &raw)
+        return (Int32(status.rawValue), raw.map(NativeDetectorHandle.init))
+    }
+
+    func releaseDetector(_ handle: NativeDetectorHandle) -> Int32 {
+        Int32(zzt_qrcode_release_detector(handle.rawValue).rawValue)
+    }
+
+    func detectAndDecodeData(_ handle: NativeDetectorHandle, data: UnsafePointer<UInt8>,
+                             length: Int32) -> NativeDetection {
+        var raw: OpaquePointer?
+        let status = zzt_qrcode_detect_and_decode_data(handle.rawValue, data, length, &raw)
+        return (Int32(status.rawValue), raw.map(NativeResultHandle.init))
+    }
+
+    func detectAndDecodePath(_ handle: NativeDetectorHandle, path: UnsafePointer<UInt8>) -> NativeDetection {
+        var raw: OpaquePointer?
+        let status = zzt_qrcode_detect_and_decode_path_u8(handle.rawValue, path, &raw)
+        return (Int32(status.rawValue), raw.map(NativeResultHandle.init))
+    }
+
+    func detectAndDecodePixels(_ handle: NativeDetectorHandle, pixels: UnsafePointer<UInt8>,
+                               format: QrcodePixelFormat, width: Int32, height: Int32, stride: Int32) -> NativeDetection {
+        let nativeFormat: zzt_qrcode_pixel_format_t
+        switch format {
+        case .gray: nativeFormat = ZZT_QRCODE_PIXEL_GRAY
+        case .rgb: nativeFormat = ZZT_QRCODE_PIXEL_RGB
+        case .bgr: nativeFormat = ZZT_QRCODE_PIXEL_BGR
+        case .rgba: nativeFormat = ZZT_QRCODE_PIXEL_RGBA
+        case .bgra: nativeFormat = ZZT_QRCODE_PIXEL_BGRA
+        case .argb: nativeFormat = ZZT_QRCODE_PIXEL_ARGB
+        case .abgr: nativeFormat = ZZT_QRCODE_PIXEL_ABGR
+        }
+        var raw: OpaquePointer?
+        let status = zzt_qrcode_detect_and_decode_pixels(handle.rawValue, pixels, nativeFormat,
+                                                        width, height, stride, &raw)
+        return (Int32(status.rawValue), raw.map(NativeResultHandle.init))
+    }
+
+    func releaseResult(_ handle: NativeResultHandle) -> Int32 {
+        Int32(zzt_qrcode_release_result(handle.rawValue).rawValue)
+    }
+
+    func getResultSize(_ handle: NativeResultHandle) -> (status: Int32, size: Int32) {
+        var size: Int32 = 0
+        let status = zzt_qrcode_get_result_size(handle.rawValue, &size)
+        return (Int32(status.rawValue), size)
+    }
+
+    func getResultText(_ handle: NativeResultHandle, index: Int32,
+                       buffer: UnsafeMutablePointer<UInt8>?, bufferSize: inout Int32) -> Int32 {
+        guard let buffer else {
+            return Int32(zzt_qrcode_get_result_text(handle.rawValue, index, nil, &bufferSize).rawValue)
+        }
+        return buffer.withMemoryRebound(to: CChar.self, capacity: Int(max(bufferSize, 0))) {
+            Int32(zzt_qrcode_get_result_text(handle.rawValue, index, $0, &bufferSize).rawValue)
+        }
+    }
+
+    func getResultPoints(_ handle: NativeResultHandle, index: Int32,
+                         buffer: UnsafeMutablePointer<Float>?, bufferSize: inout Int32) -> Int32 {
+        Int32(zzt_qrcode_get_result_points(handle.rawValue, index, buffer, &bufferSize).rawValue)
+    }
+}
