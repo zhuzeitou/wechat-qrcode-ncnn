@@ -242,6 +242,68 @@ internal enum ImageTestFixtures {
 }
 #endif
 
+#if canImport(CoreVideo)
+import CoreVideo
+
+extension ImageTestFixtures {
+    // Ownership moves to Core Video only when creation succeeds.
+    private final class Storage {
+        let bytes: UnsafeMutableRawPointer
+        let onRelease: @Sendable () -> Void
+
+        init(count: Int, onRelease: @escaping @Sendable () -> Void) {
+            bytes = .allocate(byteCount: count, alignment: 64)
+            self.onRelease = onRelease
+        }
+
+        deinit {
+            bytes.deallocate()
+            onRelease()
+        }
+    }
+
+    static func makeCVPixelBuffer(matrix: [String] = TestFixtures.qrV1Hello, format: OSType,
+                                  moduleSize: Int = 8, quietZone: Int = 4, extraStride: Int = 0,
+                                  onRelease: @escaping @Sendable () -> Void = {}) throws -> CVPixelBuffer {
+        let pixelFormat: QrcodePixelFormat = format == kCVPixelFormatType_32BGRA ? .bgra : .gray
+        let qr = TestFixtures.renderPixels(matrix: matrix, format: pixelFormat, moduleSize: moduleSize,
+                                           quietZone: quietZone, extraStride: extraStride)
+        var output: CVPixelBuffer?
+        if extraStride > 0 {
+            let storage = Storage(count: qr.data.count, onRelease: onRelease)
+            qr.data.copyBytes(to: storage.bytes.assumingMemoryBound(to: UInt8.self), count: qr.data.count)
+            let owner = Unmanaged.passRetained(storage)
+            let status = CVPixelBufferCreateWithBytes(nil, qr.width, qr.height, format, storage.bytes, qr.stride,
+                { context, _ in Unmanaged<Storage>.fromOpaque(context!).release() }, owner.toOpaque(), nil, &output)
+            guard status == kCVReturnSuccess, let output else {
+                owner.release()
+                throw QrcodeError.internalError
+            }
+            return output
+        }
+        guard CVPixelBufferCreate(nil, qr.width, qr.height, format, nil, &output) == kCVReturnSuccess,
+              let output, CVPixelBufferLockBaseAddress(output, []) == kCVReturnSuccess else {
+            throw QrcodeError.internalError
+        }
+        defer { CVPixelBufferUnlockBaseAddress(output, []) }
+        guard let base = CVPixelBufferGetBaseAddress(output) else { throw QrcodeError.internalError }
+        let stride = CVPixelBufferGetBytesPerRow(output)
+        for y in 0..<qr.height {
+            qr.data.copyBytes(to: base.advanced(by: y * stride).assumingMemoryBound(to: UInt8.self),
+                              from: (y * qr.stride)..<((y + 1) * qr.stride))
+        }
+        return output
+    }
+
+    static func makeUnsupportedCVPixelBuffer() throws -> CVPixelBuffer {
+        var output: CVPixelBuffer?
+        guard CVPixelBufferCreate(nil, 32, 32, kCVPixelFormatType_32ARGB, nil, &output) == kCVReturnSuccess,
+              let output else { throw QrcodeError.internalError }
+        return output
+    }
+}
+#endif
+
 #if canImport(UIKit)
 import UIKit
 

@@ -1,0 +1,99 @@
+#if canImport(CoreVideo)
+import CoreVideo
+import Foundation
+
+// Keep locking and pointer access together. Tests can inject lock failures without
+// constructing malformed Core Video objects.
+protocol PixelBufferAccessor: Sendable {
+    func lock(_ buffer: CVPixelBuffer, _ flags: CVPixelBufferLockFlags) -> CVReturn
+    func unlock(_ buffer: CVPixelBuffer, _ flags: CVPixelBufferLockFlags)
+    func address(_ buffer: CVPixelBuffer, plane: Int?) -> UnsafeMutableRawPointer?
+    func isPlanar(_ buffer: CVPixelBuffer) -> Bool
+    func planeCount(_ buffer: CVPixelBuffer) -> Int
+    func dataSize(_ buffer: CVPixelBuffer) -> Int
+}
+
+extension PixelBufferAccessor {
+    func lock(_ buffer: CVPixelBuffer, _ flags: CVPixelBufferLockFlags) -> CVReturn {
+        CVPixelBufferLockBaseAddress(buffer, flags)
+    }
+
+    func unlock(_ buffer: CVPixelBuffer, _ flags: CVPixelBufferLockFlags) {
+        CVPixelBufferUnlockBaseAddress(buffer, flags)
+    }
+
+    func address(_ buffer: CVPixelBuffer, plane: Int?) -> UnsafeMutableRawPointer? {
+        if let plane { return CVPixelBufferGetBaseAddressOfPlane(buffer, plane) }
+        return CVPixelBufferGetBaseAddress(buffer)
+    }
+
+    func isPlanar(_ buffer: CVPixelBuffer) -> Bool { CVPixelBufferIsPlanar(buffer) }
+    func planeCount(_ buffer: CVPixelBuffer) -> Int { CVPixelBufferGetPlaneCount(buffer) }
+    func dataSize(_ buffer: CVPixelBuffer) -> Int { CVPixelBufferGetDataSize(buffer) }
+}
+
+struct DefaultPixelBufferAccessor: PixelBufferAccessor {
+    static let shared = DefaultPixelBufferAccessor()
+}
+
+struct PixelBufferDescriptor: Sendable {
+    let layout: PixelLayout
+    let planeIndex: Int?
+}
+
+enum PixelBufferAdapter {
+    static func validate(_ buffer: CVPixelBuffer, accessor: any PixelBufferAccessor) throws -> PixelBufferDescriptor {
+        let format: QrcodePixelFormat
+        switch CVPixelBufferGetPixelFormatType(buffer) {
+        case kCVPixelFormatType_32BGRA: format = .bgra
+        case kCVPixelFormatType_OneComponent8: format = .gray
+        default: throw QrcodeError.invalidArgument
+        }
+        guard !accessor.isPlanar(buffer) else { throw QrcodeError.invalidArgument }
+        let stride = CVPixelBufferGetBytesPerRow(buffer)
+        guard stride > 0 else { throw QrcodeError.invalidArgument }
+        let layout = try PixelLayout(format: format, width: CVPixelBufferGetWidth(buffer),
+                                     height: CVPixelBufferGetHeight(buffer), stride: stride)
+        let size = accessor.dataSize(buffer)
+        guard size == 0 || size >= layout.requiredByteCount else { throw QrcodeError.invalidArgument }
+        return PixelBufferDescriptor(layout: layout, planeIndex: nil)
+    }
+
+    static func withLockedPixels<T>(_ buffer: CVPixelBuffer, descriptor: PixelBufferDescriptor,
+                                    accessor: any PixelBufferAccessor,
+                                    _ body: (UnsafePointer<UInt8>, PixelLayout) throws -> T) throws -> T {
+        guard accessor.lock(buffer, .readOnly) == kCVReturnSuccess else { throw QrcodeError.internalError }
+        defer { accessor.unlock(buffer, .readOnly) }
+        guard let address = accessor.address(buffer, plane: descriptor.planeIndex) else {
+            throw QrcodeError.invalidArgument
+        }
+        return try body(address.assumingMemoryBound(to: UInt8.self), descriptor.layout)
+    }
+}
+
+extension QrcodeDetector {
+    /// Reads the buffer on the detector queue. Coordinates are raw buffer pixels.
+    public func detectSync(pixelBuffer: CVPixelBuffer) throws -> [QrcodeResult] {
+        try detectSync(pixelBuffer: pixelBuffer, accessor: DefaultPixelBufferAccessor.shared)
+    }
+
+    func detectSync(pixelBuffer: CVPixelBuffer, accessor: any PixelBufferAccessor) throws -> [QrcodeResult] {
+        try ensureOpen()
+        let descriptor = try PixelBufferAdapter.validate(pixelBuffer, accessor: accessor)
+        return try executor.runSync {
+            try detectLockedPixelBuffer(pixelBuffer, descriptor: descriptor, accessor: accessor)
+        }
+    }
+
+    // Acquire the detector lease before locking; unlock before parsing or releasing results.
+    func detectLockedPixelBuffer(_ buffer: CVPixelBuffer, descriptor: PixelBufferDescriptor,
+                                 accessor: any PixelBufferAccessor, isCancelled: () -> Bool = { false }) throws -> [QrcodeResult] {
+        try execute(isCancelled: isCancelled) { handle in
+            try PixelBufferAdapter.withLockedPixels(buffer, descriptor: descriptor, accessor: accessor) { pixels, layout in
+                if isCancelled() { throw CancellationError() }
+                return detectPixels(pixels, layout: layout, using: handle)
+            }
+        }
+    }
+}
+#endif

@@ -1,0 +1,140 @@
+#if canImport(CoreVideo)
+import CoreVideo
+import XCTest
+@testable import ZZTQRCode
+
+final class TrackingPixelBufferAccessor: PixelBufferAccessor, @unchecked Sendable {
+    enum Fault { case none, lock, address, truncated, wrongPlanarity, missingPlane }
+    private let fault: Fault
+    private let mutex = NSLock()
+    private var locks = 0
+    private var unlocks = 0
+    private let onUnlock: @Sendable (CVPixelBuffer) -> Void
+    let validated = DispatchSemaphore(value: 0)
+    let unlocked = DispatchSemaphore(value: 0)
+    var lockCount: Int { mutex.synchronized { locks } }
+    var unlockCount: Int { mutex.synchronized { unlocks } }
+
+    init(_ fault: Fault = .none, onUnlock: @escaping @Sendable (CVPixelBuffer) -> Void = { _ in }) {
+        self.fault = fault
+        self.onUnlock = onUnlock
+    }
+
+    func isPlanar(_ buffer: CVPixelBuffer) -> Bool { CVPixelBufferIsPlanar(buffer) != (fault == .wrongPlanarity) }
+    func planeCount(_ buffer: CVPixelBuffer) -> Int { fault == .missingPlane ? 0 : CVPixelBufferGetPlaneCount(buffer) }
+    func dataSize(_ buffer: CVPixelBuffer) -> Int {
+        defer { validated.signal() }
+        return fault == .truncated ? 1 : CVPixelBufferGetDataSize(buffer)
+    }
+    func lock(_ buffer: CVPixelBuffer, _ flags: CVPixelBufferLockFlags) -> CVReturn {
+        XCTAssertEqual(flags, .readOnly)
+        mutex.synchronized { locks += 1 }
+        return fault == .lock ? kCVReturnInvalidArgument : CVPixelBufferLockBaseAddress(buffer, flags)
+    }
+    func unlock(_ buffer: CVPixelBuffer, _ flags: CVPixelBufferLockFlags) {
+        XCTAssertEqual(flags, .readOnly)
+        XCTAssertEqual(CVPixelBufferUnlockBaseAddress(buffer, flags), kCVReturnSuccess)
+        mutex.synchronized { unlocks += 1 }
+        onUnlock(buffer)
+        unlocked.signal()
+    }
+    func address(_ buffer: CVPixelBuffer, plane: Int?) -> UnsafeMutableRawPointer? {
+        XCTAssertEqual(plane, CVPixelBufferIsPlanar(buffer) ? 0 : nil)
+        if fault == .address { return nil }
+        return DefaultPixelBufferAccessor.shared.address(buffer, plane: plane)
+    }
+}
+
+final class PixelBufferTests: XCTestCase {
+    func testPackedAndPaddedRows() throws {
+        let detector = try QrcodeDetector()
+        defer { detector.close() }
+        for format in [kCVPixelFormatType_32BGRA, kCVPixelFormatType_OneComponent8] {
+            let v1 = try ImageTestFixtures.makeCVPixelBuffer(format: format)
+            assertFinderCenters(try detector.detectSync(pixelBuffer: v1))
+            let v2 = try ImageTestFixtures.makeCVPixelBuffer(matrix: TestFixtures.qrV2Test, format: format, extraStride: 64)
+            assertFinderCenters(try detector.detectSync(pixelBuffer: v2), version2: true)
+            let bridge = FakeNativeBridge()
+            let probe = try QrcodeDetector(bridge: bridge)
+            defer { probe.close() }
+            _ = try probe.detectSync(pixelBuffer: v2)
+            guard case let .pixels(actual, _, _, stride, _) = bridge.recordedInputs.first else {
+                return XCTFail("Expected pixel input")
+            }
+            XCTAssertEqual(actual, format == kCVPixelFormatType_32BGRA ? .bgra : .gray)
+            XCTAssertEqual(Int(stride), CVPixelBufferGetBytesPerRow(v2))
+        }
+    }
+
+    func testFailedReadsAndLockPairing() throws {
+        let bridge = FakeNativeBridge(detectStatus: -4)
+        let detector = try QrcodeDetector(bridge: bridge)
+        defer { detector.close() }
+        let buffer = try ImageTestFixtures.makeCVPixelBuffer(format: kCVPixelFormatType_OneComponent8)
+        let bad = try ImageTestFixtures.makeUnsupportedCVPixelBuffer()
+        let cases: [(CVPixelBuffer, TrackingPixelBufferAccessor.Fault, QrcodeError, Int, Int)] = [
+            (bad, .none, .invalidArgument, 0, 0), (buffer, .truncated, .invalidArgument, 0, 0),
+            (buffer, .wrongPlanarity, .invalidArgument, 0, 0), (buffer, .lock, .internalError, 1, 0),
+            (buffer, .address, .invalidArgument, 1, 1), (buffer, .none, .decodeFailed, 1, 1)
+        ]
+        for (input, fault, error, locks, unlocks) in cases {
+            let access = TrackingPixelBufferAccessor(fault)
+            XCTAssertThrowsError(try detector.detectSync(pixelBuffer: input, accessor: access)) {
+                XCTAssertEqual($0 as? QrcodeError, error)
+            }
+            XCTAssertEqual(access.lockCount, locks)
+            XCTAssertEqual(access.unlockCount, unlocks)
+        }
+        XCTAssertEqual(bridge.detectCalls, 1)
+    }
+
+    func testCloseDuringReadDoesNotLockWaitingInput() async throws {
+        let setup = makeBlockedBridge(text: "ACTIVE")
+        let detector = try QrcodeDetector(bridge: setup.bridge)
+        defer { setup.allowExit.signal(); detector.close() }
+        let active = TrackingPixelBufferAccessor { _ in XCTAssertEqual(setup.bridge.getResultSizeCalls, 0) }
+        let waiting = TrackingPixelBufferAccessor()
+        let first = Task.detached {
+            let input = try ImageTestFixtures.makeCVPixelBuffer(format: kCVPixelFormatType_32BGRA)
+            return try detector.detectSync(pixelBuffer: input, accessor: active)
+        }
+        guard await awaitGate(setup.entered, "active read") else { return }
+        let second = Task.detached {
+            let input = try ImageTestFixtures.makeCVPixelBuffer(format: kCVPixelFormatType_OneComponent8)
+            return try detector.detectSync(pixelBuffer: input, accessor: waiting)
+        }
+        guard await awaitGate(waiting.validated, "validated input") else { return }
+        detector.close()
+        XCTAssertEqual(active.unlockCount, 0)
+        XCTAssertEqual(waiting.lockCount, 0)
+        XCTAssertEqual(setup.bridge.releaseDetectorCalls, 0)
+        setup.allowExit.signal()
+        let result = try await first.value
+        XCTAssertEqual(result.map(\.text), ["ACTIVE"])
+        await expectAsyncError(expected: .invalidHandle, "closed while waiting") { try await second.value }
+        XCTAssertEqual(active.unlockCount, 1)
+        XCTAssertEqual(waiting.lockCount, 0)
+        XCTAssertEqual(setup.bridge.releaseDetectorCalls, 1)
+    }
+
+    func testIndependentDetectorsCanReadConcurrently() async throws {
+        let setup = makeBlockedBridge(text: "OK")
+        defer { setup.allowExit.signal(); setup.allowExit.signal() }
+        let tasks = [kCVPixelFormatType_32BGRA, kCVPixelFormatType_OneComponent8].map { format in
+            Task.detached {
+                let detector = try QrcodeDetector(bridge: setup.bridge)
+                defer { detector.close() }
+                let buffer = try ImageTestFixtures.makeCVPixelBuffer(format: format)
+                return try detector.detectSync(pixelBuffer: buffer)
+            }
+        }
+        for _ in tasks { guard await awaitGate(setup.entered, "parallel reads") else { return } }
+        XCTAssertEqual(setup.bridge.activeDetectionCount, 2)
+        setup.allowExit.signal(); setup.allowExit.signal()
+        for task in tasks {
+            let results = try await task.value
+            XCTAssertEqual(results.map(\.text), ["OK"])
+        }
+    }
+}
+#endif
