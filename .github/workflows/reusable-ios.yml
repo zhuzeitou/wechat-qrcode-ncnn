@@ -25,6 +25,8 @@ on:
         value: ${{ jobs.package-xcframework.outputs.framework-version }}
       framework-build-version:
         value: ${{ jobs.package-xcframework.outputs.framework-build-version }}
+      xcframework-checksum:
+        value: ${{ jobs.package-xcframework.outputs.xcframework-checksum }}
 
 env:
   SDK_VERSION: ${{ inputs.sdk-version }}
@@ -93,6 +95,7 @@ jobs:
       sdk-version: ${{ steps.version.outputs.sdk_version }}
       framework-version: ${{ steps.version.outputs.framework_short_version }}
       framework-build-version: ${{ steps.version.outputs.framework_build_version }}
+      xcframework-checksum: ${{ steps.archive.outputs.xcframework_checksum }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -108,49 +111,33 @@ jobs:
           pattern: _tmp-ios-framework-*
           path: frameworks
 
-      - name: Create XCFramework
+      - name: Package and inspect XCFramework
+        id: archive
+        env:
+          FRAMEWORK_VERSION: ${{ steps.version.outputs.framework_short_version }}
         run: |
-          for platform in OS64 SIMULATOR64 SIMULATORARM64; do
-            framework="frameworks/_tmp-ios-framework-$platform/zzt_qrcode.framework"
-            plist="$framework/Info.plist"
-            supported=iPhoneOS
-            if [[ $platform == SIMULATOR* ]]; then supported=iPhoneSimulator; fi
-            test "$(plutil -extract CFBundleSupportedPlatforms.0 raw "$plist")" = "$supported"
-            test "$(plutil -extract MinimumOSVersion raw "$plist")" = 13.0
-            test "$(plutil -extract CFBundleIdentifier raw "$plist")" = xyz.zhuzeitou.qrcode
-            test "$(plutil -extract CFBundleVersion raw "$plist")" = "$BUILD_VERSION"
-            test "$(plutil -extract CFBundleShortVersionString raw "$plist")" = "${{ steps.version.outputs.framework_short_version }}"
-            test -f "$framework/Headers/zzt_qrcode/qrcode.h"
-            test -f "$framework/Modules/module.modulemap"
-            test "$(otool -D "$framework/zzt_qrcode" | tail -n 1)" = '@rpath/zzt_qrcode.framework/zzt_qrcode'
-          done
-
-          # Combine simulator frameworks into one universal framework
-          # Note: The framework directory name must match the binary name inside it (zzt_qrcode)
-          mkdir -p universal
-          cp -r frameworks/_tmp-ios-framework-SIMULATORARM64/zzt_qrcode.framework universal/
-          lipo -create \
-            frameworks/_tmp-ios-framework-SIMULATOR64/zzt_qrcode.framework/zzt_qrcode \
-            frameworks/_tmp-ios-framework-SIMULATORARM64/zzt_qrcode.framework/zzt_qrcode \
-            -output universal/zzt_qrcode.framework/zzt_qrcode
-
-          # Create the final XCFramework with Device and Universal Simulator slices
-          mkdir -p output
-          xcodebuild -create-xcframework \
-            -framework frameworks/_tmp-ios-framework-OS64/zzt_qrcode.framework \
-            -framework universal/zzt_qrcode.framework \
-            -output output/zzt_qrcode.xcframework
-
-          test -f output/zzt_qrcode.xcframework/Info.plist
-          for slice in ios-arm64 ios-arm64_x86_64-simulator; do
-            test -f "output/zzt_qrcode.xcframework/$slice/zzt_qrcode.framework/Modules/module.modulemap"
-          done
+          bash ios/Distribution/Scripts/package-xcframework.sh \
+            --os64-framework frameworks/_tmp-ios-framework-OS64/zzt_qrcode.framework \
+            --sim-arm64-framework frameworks/_tmp-ios-framework-SIMULATORARM64/zzt_qrcode.framework \
+            --sim-x86-64-framework frameworks/_tmp-ios-framework-SIMULATOR64/zzt_qrcode.framework \
+            --xcframework-dir output/xcframework --archive-dir output/distribution \
+            --expected-version "$FRAMEWORK_VERSION" --expected-build "$BUILD_VERSION" \
+            --github-output "$GITHUB_OUTPUT"
 
       - name: Upload XCFramework
         uses: actions/upload-artifact@v6
         with:
           name: ${{ inputs.xcframework-artifact-name }}
-          path: output/
+          path: output/xcframework/
+          if-no-files-found: error
+
+      - name: Upload SwiftPM distribution
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ inputs.distribution-artifact-name }}
+          path: output/distribution/
+          if-no-files-found: error
+          compression-level: 0
 
       - name: Cleanup temporary artifacts
         if: always()
