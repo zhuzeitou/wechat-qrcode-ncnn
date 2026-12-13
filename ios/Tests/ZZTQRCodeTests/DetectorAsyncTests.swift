@@ -1,0 +1,257 @@
+import Dispatch
+import Foundation
+@testable import ZZTQRCode
+import XCTest
+
+private final class AsyncStateBox<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Value
+    init(_ value: Value) { self.value = value }
+    func withValue<T>(_ body: (inout Value) throws -> T) rethrows -> T { try lock.synchronized { try body(&value) } }
+}
+
+@discardableResult
+private func awaitGate(_ semaphore: DispatchSemaphore, timeoutSeconds: Int = 5, _ description: String,
+                       file: StaticString = #filePath, line: UInt = #line) async -> Bool {
+    let timedOut = await withCheckedContinuation { continuation in
+        DispatchQueue.global(qos: .userInitiated).async {
+            continuation.resume(returning: semaphore.wait(timeout: .now() + .seconds(timeoutSeconds)) != .success)
+        }
+    }
+    if timedOut { XCTFail("Timed out waiting for \(description)", file: file, line: line) }
+    return !timedOut
+}
+
+private func expectAsyncError<T>(expected: QrcodeError? = nil, _ description: String,
+                                 file: StaticString = #filePath, line: UInt = #line,
+                                 _ operation: () async throws -> T) async {
+    do {
+        _ = try await operation()
+        XCTFail("Expected \(expected.map { "\($0)" } ?? "CancellationError") for \(description)", file: file, line: line)
+    } catch is CancellationError where expected == nil {
+    } catch let error as QrcodeError where expected == error {
+    } catch { XCTFail("Unexpected error \(error) for \(description)", file: file, line: line) }
+}
+
+private func makeBlockedBridge(text: String) -> (bridge: FakeNativeBridge, entered: DispatchSemaphore, allowExit: DispatchSemaphore) {
+    let entered = DispatchSemaphore(value: 0)
+    let allowExit = DispatchSemaphore(value: 0)
+    let bridge = FakeNativeBridge(rows: [FakeNativeBridge.Row(text: text)]) { _ in
+        entered.signal()
+        XCTAssertEqual(allowExit.wait(timeout: .now() + .seconds(5)), .success)
+    }
+    return (bridge, entered, allowExit)
+}
+
+private func startSignaledTask(_ detector: QrcodeDetector, byte: UInt8) async -> Task<[QrcodeResult], Error>? {
+    let started = DispatchSemaphore(value: 0)
+    let task = Task { started.signal(); return try await detector.detect(data: Data([byte])) }
+    guard await awaitGate(started, "signaled task started") else { return nil }
+    await Task.yield()
+    return task
+}
+
+final class DetectorAsyncTests: XCTestCase {
+    func testAsyncDetectDataFileURLPixelsAndPreEnqueueValidation() async throws {
+        let bridge = FakeNativeBridge(rows: [FakeNativeBridge.Row(text: "ASYNC-OK")])
+        let detector = try QrcodeDetector(bridge: bridge)
+        defer { detector.close() }
+
+        let slice = Data([0xAA, 0x11, 0x22, 0x33, 0xBB])[1..<4]
+        let dataResults = try await detector.detect(data: slice)
+        XCTAssertEqual(dataResults.map(\.text), ["ASYNC-OK"])
+        XCTAssertEqual(bridge.recordedInputs.last, .data(bytes: [0x11, 0x22, 0x33], length: 3))
+
+        let fileURL = URL(fileURLWithPath: "/tmp/zzt-async-ok.png")
+        let fileResults = try await detector.detect(fileURL: fileURL)
+        XCTAssertEqual(fileResults.map(\.text), ["ASYNC-OK"])
+        XCTAssertEqual(bridge.recordedInputs.last, .path(fileURL.path))
+
+        let pixels = Data((0..<25).map { UInt8($0) })
+        let pixelResults = try await detector.detect(pixels: pixels, format: .rgb, width: 3, height: 2, stride: 16)
+        XCTAssertEqual(pixelResults.map(\.text), ["ASYNC-OK"])
+        XCTAssertEqual(bridge.recordedInputs.last, .pixels(format: .rgb, width: 3, height: 2, stride: 16, bytes: Array(pixels)))
+
+        await expectAsyncError(expected: .invalidArgument, "empty data rejected") { try await detector.detect(data: Data()) }
+        detector.close()
+        await expectAsyncError(expected: .invalidHandle, "closed detector rejected") { try await detector.detect(data: Data([1])) }
+        XCTAssertEqual(bridge.detectCalls, 3)
+    }
+
+    func testPendingAsyncWorkDirectCancelBeforeAndAfterAttach() async {
+        let beforeWork = PendingAsyncWork()
+        beforeWork.cancel()
+        XCTAssertTrue(beforeWork.isCancelled)
+        XCTAssertFalse(beforeWork.beginExecution())
+
+        let attachedAfterCancel = AsyncStateBox(true)
+        await expectAsyncError("cancel-before-attach") {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<[QrcodeResult], Error>) in
+                let shouldEnqueue = beforeWork.attachAndShouldEnqueue(continuation)
+                attachedAfterCancel.withValue { $0 = shouldEnqueue }
+            }
+        }
+        XCTAssertFalse(attachedAfterCancel.withValue { $0 })
+        beforeWork.cancel(); beforeWork.finish(with: .success([]))
+
+        let afterWork = PendingAsyncWork()
+        let attachedBeforeCancel = AsyncStateBox(false)
+        await expectAsyncError("cancel-after-attach") {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<[QrcodeResult], Error>) in
+                let shouldEnqueue = afterWork.attachAndShouldEnqueue(continuation)
+                attachedBeforeCancel.withValue { $0 = shouldEnqueue }
+                afterWork.cancel()
+            }
+        }
+        XCTAssertTrue(attachedBeforeCancel.withValue { $0 })
+        XCTAssertTrue(afterWork.isCancelled)
+        XCTAssertFalse(afterWork.beginExecution())
+        afterWork.finish(with: .success([]))
+    }
+
+    func testPreCancelledTaskDoesNotInvokeNativeBridge() async throws {
+        let bridge = FakeNativeBridge(rows: [FakeNativeBridge.Row(text: "NEVER")])
+        let detector = try QrcodeDetector(bridge: bridge)
+        defer { detector.close() }
+
+        let ready = DispatchSemaphore(value: 0)
+        let proceed = DispatchSemaphore(value: 0)
+        let task = Task {
+            ready.signal()
+            _ = await awaitGate(proceed, "pre-cancelled proceed")
+            return try await detector.detect(data: Data([1, 2, 3]))
+        }
+        defer { proceed.signal() }
+
+        guard await awaitGate(ready, "pre-cancelled task ready") else { return }
+        task.cancel(); proceed.signal()
+
+        await expectAsyncError("pre-cancelled task") { try await task.value }
+        XCTAssertEqual(bridge.detectCalls, 0)
+    }
+
+    func testQueuedTaskCancelledWhileFirstBlocked() async throws {
+        let setup = makeBlockedBridge(text: "FIRST")
+        let detector = try QrcodeDetector(bridge: setup.bridge)
+        defer { setup.allowExit.signal(); detector.close() }
+
+        let firstTask = Task { try await detector.detect(data: Data([1])) }
+        guard await awaitGate(setup.entered, "first task entering native") else { return }
+        guard let secondTask = await startSignaledTask(detector, byte: 2) else { return }
+
+        secondTask.cancel()
+        await expectAsyncError("queued task cancelled before first completes") { try await secondTask.value }
+        XCTAssertEqual(setup.bridge.detectCalls, 1)
+
+        setup.allowExit.signal()
+        let firstResults = try await firstTask.value
+        XCTAssertEqual(firstResults.map(\.text), ["FIRST"])
+        XCTAssertEqual(setup.bridge.detectCalls, 1)
+        XCTAssertEqual(setup.bridge.releaseResultCalls, 1)
+        XCTAssertEqual(setup.bridge.activeResultCount, 0)
+    }
+
+    func testInFlightCancelSkipsResultParsingAndReleasesOnce() async throws {
+        let setup = makeBlockedBridge(text: "DISCARDED")
+        let detector = try QrcodeDetector(bridge: setup.bridge)
+        defer { setup.allowExit.signal(); detector.close() }
+
+        let finished = AsyncStateBox(false)
+        let task = Task {
+            defer { finished.withValue { $0 = true } }
+            return try await detector.detect(data: Data([7]))
+        }
+        guard await awaitGate(setup.entered, "in-flight native entry") else { return }
+
+        task.cancel()
+        XCTAssertFalse(finished.withValue { $0 })
+        XCTAssertEqual(setup.bridge.activeDetectionCount, 1)
+        XCTAssertEqual(setup.bridge.releaseDetectorCalls, 0)
+        XCTAssertEqual(setup.bridge.releaseResultCalls, 0)
+
+        setup.allowExit.signal()
+        await expectAsyncError("in-flight cancelled task") { try await task.value }
+
+        XCTAssertEqual(setup.bridge.detectCalls, 1)
+        XCTAssertEqual([setup.bridge.getResultSizeCalls, setup.bridge.getResultTextCalls, setup.bridge.getResultPointsCalls], [0, 0, 0])
+        XCTAssertEqual(setup.bridge.releaseResultCalls, 1)
+        XCTAssertEqual(setup.bridge.activeResultCount, 0)
+        XCTAssertEqual(setup.bridge.invalidResultReleases, 0)
+        XCTAssertEqual(setup.bridge.releaseDetectorCalls, 0)
+
+        detector.close()
+        XCTAssertEqual(setup.bridge.releaseDetectorCalls, 1)
+        XCTAssertEqual(setup.bridge.prematureDetectorReleases, 0)
+    }
+
+    func testCloseWhileQueuedFinishesActiveAndRejectsQueued() async throws {
+        let setup = makeBlockedBridge(text: "ACTIVE-DONE")
+        let detector = try QrcodeDetector(bridge: setup.bridge)
+        defer { setup.allowExit.signal(); detector.close() }
+
+        let firstTask = Task { try await detector.detect(data: Data([1])) }
+        guard await awaitGate(setup.entered, "active task entering native") else { return }
+        guard let secondTask = await startSignaledTask(detector, byte: 2) else { return }
+
+        detector.close()
+        XCTAssertTrue(detector.isClosed); XCTAssertEqual(setup.bridge.releaseDetectorCalls, 0)
+
+        setup.allowExit.signal()
+        let firstResults = try await firstTask.value
+        XCTAssertEqual(firstResults.map(\.text), ["ACTIVE-DONE"])
+        await expectAsyncError(expected: .invalidHandle, "queued task rejected after close") { try await secondTask.value }
+
+        XCTAssertEqual(setup.bridge.detectCalls, 1)
+        XCTAssertEqual(setup.bridge.releaseDetectorCalls, 1)
+        XCTAssertEqual(setup.bridge.activeDetectorCount, 0)
+        XCTAssertEqual(setup.bridge.prematureDetectorReleases, 0)
+        XCTAssertEqual(setup.bridge.invalidDetectorUses, 0)
+    }
+
+    func testSameDetectorSerializesAsyncCalls() async throws {
+        let bridge = FakeNativeBridge(rows: [FakeNativeBridge.Row(text: "SERIAL")])
+        let detector = try QrcodeDetector(bridge: bridge)
+        defer { detector.close() }
+
+        let count = 6
+        let results = try await withThrowingTaskGroup(of: [QrcodeResult].self) { group in
+            for index in 0..<count { group.addTask { try await detector.detect(data: Data([UInt8(index + 1)])) } }
+            var collected: [[QrcodeResult]] = []
+            for try await item in group { collected.append(item) }
+            return collected
+        }
+
+        XCTAssertEqual(results.count, count)
+        for item in results { XCTAssertEqual(item.map(\.text), ["SERIAL"]) }
+        XCTAssertEqual(bridge.detectDataCalls, count)
+        XCTAssertEqual(bridge.maxConcurrentDetections, 1)
+        XCTAssertEqual(bridge.activeDetectionCount, 0)
+    }
+
+    func testSeparateDetectorsRunAsyncCallsConcurrentlyViaBarrier() async throws {
+        let enteredA = DispatchSemaphore(value: 0)
+        let enteredB = DispatchSemaphore(value: 0)
+        let timedOut = AsyncStateBox(false)
+        let bridge = FakeNativeBridge(rows: [FakeNativeBridge.Row(text: "PARALLEL")]) { input in
+            guard case .data(let bytes, _) = input else { return }
+            let peer = (bytes == [1]) ? enteredB : enteredA
+            (bytes == [1] ? enteredA : enteredB).signal()
+            if peer.wait(timeout: .now() + .seconds(5)) != .success { timedOut.withValue { $0 = true } }
+        }
+
+        let detectorA = try QrcodeDetector(bridge: bridge)
+        let detectorB = try QrcodeDetector(bridge: bridge)
+        defer { enteredA.signal(); enteredB.signal(); detectorA.close(); detectorB.close() }
+
+        let taskA = Task { try await detectorA.detect(data: Data([1])) }
+        let taskB = Task { try await detectorB.detect(data: Data([2])) }
+        let resultsA = try await taskA.value; let resultsB = try await taskB.value
+
+        XCTAssertFalse(timedOut.withValue { $0 })
+        XCTAssertEqual(resultsA.map(\.text), ["PARALLEL"])
+        XCTAssertEqual(resultsB.map(\.text), ["PARALLEL"])
+        XCTAssertEqual(bridge.detectDataCalls, 2)
+        XCTAssertEqual(bridge.maxConcurrentDetections, 2)
+        XCTAssertEqual(bridge.activeDetectionCount, 0)
+    }
+}

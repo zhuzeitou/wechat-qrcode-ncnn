@@ -61,10 +61,63 @@ public final class QrcodeDetector: @unchecked Sendable {
         }
     }
 
-    private func execute(_ detect: (NativeDetectorHandle) -> NativeDetection) throws -> [QrcodeResult] {
+    /// Data uses copy-on-write. Keep bytesNoCopy storage valid and unmodified until this call returns.
+    public func detect(data: Data) async throws -> [QrcodeResult] {
+        try Task.checkCancellation()
+        try validateData(data)
+        return try await runAsync { cancelled in
+            try self.execute(isCancelled: cancelled) { self.decode(data, using: $0) }
+        }
+    }
+
+    /// The file is read on the detector queue, not at submission time.
+    public func detect(fileURL: URL) async throws -> [QrcodeResult] {
+        try Task.checkCancellation()
+        let path = try validatedPath(fileURL)
+        return try await runAsync { cancelled in
+            try self.execute(isCancelled: cancelled) { self.bridge.detectAndDecodePath($0, path: path) }
+        }
+    }
+
+    /// Data uses copy-on-write. Keep bytesNoCopy storage valid and unmodified until this call returns.
+    public func detect(pixels: Data, format: QrcodePixelFormat,
+                       width: Int, height: Int, stride: Int = 0) async throws -> [QrcodeResult] {
+        try Task.checkCancellation()
+        try validatePixelBuffer(byteCount: pixels.count, format: format, width: width, height: height, stride: stride)
+        return try await runAsync { cancelled in
+            try pixels.withUnsafeBytes {
+                try self.decodePixels($0, format: format, width: width, height: height,
+                                      stride: stride, isCancelled: cancelled)
+            }
+        }
+    }
+
+    private func runAsync(
+        _ work: @escaping @Sendable (_ isCancelled: @Sendable () -> Bool) throws -> [QrcodeResult]
+    ) async throws -> [QrcodeResult] {
+        let pending = PendingAsyncWork()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                guard pending.attachAndShouldEnqueue(continuation) else { return }
+                executor.enqueue {
+                    guard pending.beginExecution() else { return }
+                    pending.finish(with: Result { try work { pending.isCancelled } })
+                }
+            }
+        } onCancel: {
+            pending.cancel()
+        }
+    }
+
+    private func execute(isCancelled: () -> Bool = { false },
+                         _ detect: (NativeDetectorHandle) -> NativeDetection) throws -> [QrcodeResult] {
         guard let handle = lifetime.tryAcquireLease() else { throw QrcodeError.invalidHandle }
         defer { lifetime.releaseLease() }
         let (status, result) = detect(handle)
+        if isCancelled() {
+            if let result { _ = bridge.releaseResult(result) }
+            throw CancellationError()
+        }
         return try ResultParser.parseAndRelease(status: status, result: result, bridge: bridge)
     }
 
@@ -77,9 +130,10 @@ public final class QrcodeDetector: @unchecked Sendable {
     }
 
     private func decodePixels(_ pixels: UnsafeRawBufferPointer, format: QrcodePixelFormat,
-                              width: Int, height: Int, stride: Int) throws -> [QrcodeResult] {
+                              width: Int, height: Int, stride: Int,
+                              isCancelled: () -> Bool = { false }) throws -> [QrcodeResult] {
         guard let base = pixels.bindMemory(to: UInt8.self).baseAddress else { throw QrcodeError.invalidArgument }
-        return try execute {
+        return try execute(isCancelled: isCancelled) {
             bridge.detectAndDecodePixels($0, pixels: base, format: format, width: Int32(width),
                                          height: Int32(height), stride: Int32(stride))
         }
