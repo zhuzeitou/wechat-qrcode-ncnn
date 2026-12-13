@@ -146,83 +146,27 @@ internal enum ImageTestFixtures {
         transparentBackground: Bool = false,
         extraStride: Int = 0
     ) throws -> CGImage {
-        let dimension = try validateMatrix(matrix)
-        try validateParameters(moduleSize: moduleSize, quietZone: quietZone, extraStride: extraStride)
-        let width = (dimension + 2 * quietZone) * moduleSize
-        let height = width
-        let rowBytes = width * 4
-        let stride = rowBytes + extraStride
-
-        var buffer = [UInt8](repeating: 0, count: stride * height)
-        if !transparentBackground {
-            for row in 0..<height {
-                let rowStart = row * stride
-                for index in rowStart..<(rowStart + rowBytes) {
-                    buffer[index] = 0xFF
+        let qr = TestFixtures.renderPixels(matrix: matrix, format: .rgba, moduleSize: moduleSize,
+                                           quietZone: quietZone, extraStride: extraStride)
+        var pixels = qr.data
+        if transparentBackground {
+            for y in 0..<qr.height {
+                for x in 0..<qr.width {
+                    let start = y * qr.stride + x * 4
+                    if pixels[start] == 255 { pixels.resetBytes(in: start..<(start + 4)) }
                 }
             }
         }
-
-        let rows = matrix.map { Array($0.utf8) }
-        let hash = UInt8(ascii: "#")
-        for pixelY in 0..<height {
-            let moduleY = pixelY / moduleSize - quietZone
-            let rowStart = pixelY * stride
-            for pixelX in 0..<width {
-                let moduleX = pixelX / moduleSize - quietZone
-                guard moduleX >= 0, moduleX < dimension, moduleY >= 0, moduleY < dimension,
-                      rows[moduleY][moduleX] == hash else { continue }
-                let offset = rowStart + pixelX * 4
-                buffer[offset] = 0
-                buffer[offset + 1] = 0
-                buffer[offset + 2] = 0
-                buffer[offset + 3] = 0xFF
-            }
-        }
-
-        return try makeCGImage(
-            fromPixels: Data(buffer),
-            width: width,
-            height: height,
-            bytesPerRow: stride,
-            colorSpace: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        )
+        return try makeCGImage(fromPixels: pixels, width: qr.width, height: qr.height, bytesPerRow: qr.stride,
+                               colorSpace: colorSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
     }
 
-    /// CMYK canvas: dark modules are `(0, 0, 0, 255)`, light modules are `(0, 0, 0, 0)`.
-    static func makeCMYKCGImage(
-        matrix: [String] = TestFixtures.qrV1Hello,
-        moduleSize: Int = 8,
-        quietZone: Int = 4
-    ) throws -> CGImage {
-        let dimension = try validateMatrix(matrix)
-        try validateParameters(moduleSize: moduleSize, quietZone: quietZone, extraStride: 0)
-        let width = (dimension + 2 * quietZone) * moduleSize
-        let height = width
-        let rowBytes = width * 4
-
-        var buffer = [UInt8](repeating: 0, count: rowBytes * height)
-        let rows = matrix.map { Array($0.utf8) }
-        let hash = UInt8(ascii: "#")
-        for pixelY in 0..<height {
-            let moduleY = pixelY / moduleSize - quietZone
-            for pixelX in 0..<width {
-                let moduleX = pixelX / moduleSize - quietZone
-                guard moduleX >= 0, moduleX < dimension, moduleY >= 0, moduleY < dimension,
-                      rows[moduleY][moduleX] == hash else { continue }
-                buffer[pixelY * rowBytes + pixelX * 4 + 3] = 0xFF
-            }
-        }
-
-        return try makeCGImage(
-            fromPixels: Data(buffer),
-            width: width,
-            height: height,
-            bytesPerRow: rowBytes,
-            colorSpace: CGColorSpaceCreateDeviceCMYK(),
-            bitmapInfo: CGImageAlphaInfo.none.rawValue
-        )
+    static func makeCMYKCGImage(matrix: [String] = TestFixtures.qrV1Hello) throws -> CGImage {
+        let qr = TestFixtures.renderPixels(matrix: matrix, format: .gray)
+        var pixels = Data(count: qr.data.count * 4)
+        for i in qr.data.indices { pixels[i * 4 + 3] = 255 - qr.data[i] }
+        return try makeCGImage(fromPixels: pixels, width: qr.width, height: qr.height, bytesPerRow: qr.width * 4,
+                               colorSpace: CGColorSpaceCreateDeviceCMYK(), bitmapInfo: CGImageAlphaInfo.none.rawValue)
     }
 
     /// Non-square canvas with the QR box drawn off-center. `offsetX`/`offsetY` are the
@@ -236,34 +180,13 @@ internal enum ImageTestFixtures {
         moduleSize: Int = 8,
         quietZone: Int = 4
     ) throws -> CGImage {
-        let dimension = try validateMatrix(matrix)
-        try validateParameters(moduleSize: moduleSize, quietZone: quietZone, extraStride: 0)
-        guard canvasWidth > 0, canvasHeight > 0 else { throw QrcodeError.invalidArgument }
-
-        var buffer = [UInt8](repeating: 0xFF, count: canvasWidth * canvasHeight)
-        let rows = matrix.map { Array($0.utf8) }
-        let hash = UInt8(ascii: "#")
-        let boxSize = (dimension + 2 * quietZone) * moduleSize
-        for localY in 0..<boxSize {
-            let y = offsetY + localY
-            guard y >= 0, y < canvasHeight else { continue }
-            let moduleY = localY / moduleSize - quietZone
-            for localX in 0..<boxSize {
-                let x = offsetX + localX
-                guard x >= 0, x < canvasWidth else { continue }
-                let moduleX = localX / moduleSize - quietZone
-                guard moduleX >= 0, moduleX < dimension, moduleY >= 0, moduleY < dimension,
-                      rows[moduleY][moduleX] == hash else { continue }
-                buffer[y * canvasWidth + x] = 0
-            }
+        let qr = TestFixtures.renderPixels(matrix: matrix, format: .gray, moduleSize: moduleSize, quietZone: quietZone)
+        var pixels = Data(repeating: 255, count: canvasWidth * canvasHeight)
+        for y in 0..<qr.height {
+            let start = (y + offsetY) * canvasWidth + offsetX
+            pixels.replaceSubrange(start..<(start + qr.width), with: qr.data[(y * qr.width)..<((y + 1) * qr.width)])
         }
-
-        return try makeGrayImage(
-            data: Data(buffer),
-            width: canvasWidth,
-            height: canvasHeight,
-            stride: canvasWidth
-        )
+        return try makeGrayImage(data: pixels, width: canvasWidth, height: canvasHeight, stride: canvasWidth)
     }
 
     static func makeBlankCGImage(width: Int, height: Int) throws -> CGImage {
@@ -315,6 +238,44 @@ internal enum ImageTestFixtures {
         guard moduleSize > 0, quietZone >= 0, extraStride >= 0 else {
             throw QrcodeError.invalidArgument
         }
+    }
+}
+#endif
+
+#if canImport(UIKit)
+import UIKit
+
+extension ImageTestFixtures {
+    static func makeOrientedUIImage(uprightWidth w: Int = 360, uprightHeight h: Int = 480,
+                                    offsetX: Int = 30, offsetY: Int = 40,
+                                    matrix: [String] = TestFixtures.qrV1Hello,
+                                    orientation: UIImage.Orientation, scale: CGFloat = 1) throws -> UIImage {
+        let swaps = [UIImage.Orientation.left, .right, .leftMirrored, .rightMirrored].contains(orientation)
+        let width = swaps ? h : w
+        let height = swaps ? w : h
+        let qr = TestFixtures.renderPixels(matrix: matrix, format: .gray)
+        var pixels = Data(repeating: 255, count: width * height)
+        // Write upright QR pixels into the corresponding raw sensor locations.
+        for row in 0..<qr.height {
+            for column in 0..<qr.width {
+                let x = offsetX + column, y = offsetY + row
+                let raw: (Int, Int)
+                switch orientation {
+                case .up: raw = (x, y)
+                case .down: raw = (w - 1 - x, h - 1 - y)
+                case .left: raw = (h - 1 - y, x)
+                case .right: raw = (y, w - 1 - x)
+                case .upMirrored: raw = (w - 1 - x, y)
+                case .downMirrored: raw = (x, h - 1 - y)
+                case .leftMirrored: raw = (y, x)
+                case .rightMirrored: raw = (h - 1 - y, w - 1 - x)
+                @unknown default: throw QrcodeError.invalidArgument
+                }
+                pixels[raw.1 * width + raw.0] = qr.data[row * qr.width + column]
+            }
+        }
+        let cg = try makeGrayImage(data: pixels, width: width, height: height, stride: width)
+        return UIImage(cgImage: cg, scale: scale, orientation: orientation)
     }
 }
 #endif

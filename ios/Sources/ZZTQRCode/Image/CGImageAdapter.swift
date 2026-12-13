@@ -5,6 +5,9 @@ import Foundation
 struct CGImageAdapter: Sendable {
     let layout: PixelLayout
     let transform: CGAffineTransform
+}
+
+extension CGImageAdapter {
 
     init(_ image: CGImage) throws {
         guard !image.isMask else { throw QrcodeError.invalidArgument }
