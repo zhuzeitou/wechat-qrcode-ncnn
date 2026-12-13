@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
 from pathlib import Path
 import plistlib
 import re
@@ -36,7 +37,7 @@ def validate_framework_plist(plist_data, *, expected_version, expected_build, ex
     })
 
 
-def validate_otool_load_commands(otool_output, *, expected_platform, expected_min_os):
+def validate_otool_load_commands(otool_output, *, expected_platform, expected_min_os, arch):
     commands = re.split(r'(?m)^\s*cmd\s+', otool_output)[1:]
     versions = []
     for block in commands:
@@ -51,11 +52,18 @@ def validate_otool_load_commands(otool_output, *, expected_platform, expected_mi
     if len(versions) != 1 or versions[0][0] != target:
         raise InspectionError(f'Expected one {target} version command, got {versions}')
     minimum = versions[0][1]
-    def normalized(version):
-        return version + '.0' if version.count('.') == 1 else version
 
-    if not minimum or normalized(minimum) != normalized(expected_min_os):
-        raise InspectionError(f'Expected minos {expected_min_os}, got {minimum}')
+    def normalized(version):
+        return tuple(map(int, version.split('.'))) + ((0,) if version.count('.') == 1 else ())
+
+    expected = normalized(expected_min_os)
+    # Apple Silicon simulators start at iOS 14. The device and Intel slices
+    # still use the deployment target declared by the framework.
+    if target == 'IOSSIMULATOR' and arch == 'arm64':
+        expected = max(expected, (14, 0, 0))
+    if not minimum or normalized(minimum) != expected:
+        required = '.'.join(map(str, expected))
+        raise InspectionError(f'{target} {arch}: expected minos {required}, got {minimum}')
 
 
 def validate_undefined_symbols(nm_output):
@@ -178,7 +186,9 @@ def main():
         command.set_defaults(check=check)
         if name == 'check-symbols':
             continue
-        if name != 'check-otool':
+        if name == 'check-otool':
+            command.add_argument('--arch', choices=('arm64', 'x86_64'), required=True)
+        else:
             command.add_argument('path', type=Path)
             command.add_argument('--expected-version', required=True)
             command.add_argument('--expected-build', required=True)
@@ -190,6 +200,9 @@ def main():
     try:
         check(args.pop('path') if 'path' in args else sys.stdin.read(), **args)
     except (InspectionError, OSError, ValueError, KeyError, zipfile.BadZipFile, plistlib.InvalidFileException) as error:
+        if os.environ.get('GITHUB_ACTIONS') == 'true':
+            message = str(error).replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+            print(f'::error title=Framework inspection::{message}', file=sys.stderr)
         parser.error(str(error))
 
 

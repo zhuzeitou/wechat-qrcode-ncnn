@@ -177,7 +177,8 @@ class FrameworkInspectTests(unittest.TestCase):
         for platform, min_os, output in valid_outputs:
             with self.subTest(platform=platform, output=output.splitlines()[1].strip()):
                 framework_inspect.validate_otool_load_commands(
-                    output, expected_platform=platform, expected_min_os=min_os
+                    output, expected_platform=platform, expected_min_os=min_os,
+                    arch='arm64' if platform == 'iPhoneOS' else 'x86_64'
                 )
 
         rejected_outputs = [
@@ -192,8 +193,27 @@ class FrameworkInspectTests(unittest.TestCase):
             with self.subTest(rejected=output.replace('\n', ' ')):
                 with self.assertRaises(framework_inspect.InspectionError):
                     framework_inspect.validate_otool_load_commands(
-                        output, expected_platform=platform, expected_min_os=min_os
+                        output, expected_platform=platform, expected_min_os=min_os,
+                        arch='arm64' if platform == 'iPhoneOS' else 'x86_64'
                     )
+
+    def test_arm64_simulator_deployment_floor(self) -> None:
+        for arch, target, minimum, valid in [
+            ('arm64', '13.0', '14.0', True),
+            ('arm64', '13.0', '13.0', False),
+            ('arm64', '13.0', '14.1', False),
+            ('arm64', '15.0', '15.0', True),
+            ('arm64', '15.0', '14.0', False),
+            ('x86_64', '13.0', '14.0', False),
+        ]:
+            with self.subTest(arch=arch, target=target, minimum=minimum):
+                result = _run_cli(
+                    INSPECT_CLI, 'check-otool', '--expected-platform', 'iPhoneSimulator',
+                    '--arch', arch, '--expected-min-os', target,
+                    stdin_text=f'cmd LC_BUILD_VERSION\n platform 7\n minos {minimum}\n')
+                self.assertEqual(result.returncode == 0, valid, result.stderr)
+                if not valid:
+                    self.assertIn('expected minos', result.stderr)
 
     def test_undefined_symbols_checker(self) -> None:
         framework_inspect.validate_undefined_symbols('_fopen\n_sysctlbyname\n_iconv\n')
