@@ -75,6 +75,7 @@ final class ManagedLogSink: NativeLogSinkTarget, @unchecked Sendable {
     final class SubscriptionEntry {
         enum Handler: Sendable {
             case direct(@Sendable (QrcodeLogEvent) -> Void)
+            case mainActor(@MainActor @Sendable (QrcodeLogEvent) -> Void)
         }
 
         let id: UInt64
@@ -101,10 +102,12 @@ final class ManagedLogSink: NativeLogSinkTarget, @unchecked Sendable {
     private enum Change { case add, update, remove }
     private enum CompletionOwner { case initiator, destroyCallback }
     private let backend: any ManagedLogSinkBackend
+    private let dispatcher: any MainActorDispatcher
     private let onQuiesced: (@Sendable (Bool) -> Void)?
     // Protects all mutable fields, including entries and lifetime. Never call out under it.
     private let condition = NSCondition()
     private var direct: [SubscriptionEntry] = []
+    private var main: [SubscriptionEntry] = []
     private var closed = false
     private var notifyOnIdle = false
     private var transitioning = false
@@ -116,9 +119,10 @@ final class ManagedLogSink: NativeLogSinkTarget, @unchecked Sendable {
     private var sinkID: NativeLogSinkID = 0
     private var activeLifetime: SinkLifetime?
 
-    init(backend: any ManagedLogSinkBackend, minimumLevel: QrcodeLogLevel = .warn,
-         onQuiesced: (@Sendable (Bool) -> Void)? = nil) {
+    init(backend: any ManagedLogSinkBackend, dispatcher: any MainActorDispatcher = DefaultMainActorDispatcher.shared,
+         minimumLevel: QrcodeLogLevel = .warn, onQuiesced: (@Sendable (Bool) -> Void)? = nil) {
         self.backend = backend
+        self.dispatcher = dispatcher
         self.desiredLevel = minimumLevel
         self.onQuiesced = onQuiesced
     }
@@ -138,12 +142,21 @@ final class ManagedLogSink: NativeLogSinkTarget, @unchecked Sendable {
         try register(.direct(handler))
     }
 
+    func subscribeOnMainActor(
+        _ handler: @escaping @MainActor @Sendable (QrcodeLogEvent) -> Void
+    ) throws -> QrcodeLogSubscription {
+        try register(.mainActor(handler))
+    }
+
     private func register(_ handler: SubscriptionEntry.Handler) throws -> QrcodeLogSubscription {
         let entry = try condition.synchronized {
             guard !closed else { throw QrcodeError.invalidHandle }
             let entry = SubscriptionEntry(id: nextSubscriptionID, handler: handler)
             nextSubscriptionID += 1
-            direct.append(entry)
+            switch handler {
+            case .direct: direct.append(entry)
+            case .mainActor: main.append(entry)
+            }
             return entry
         }
         if let error = QrcodeError(nativeStatus: schedule()) {
@@ -159,8 +172,11 @@ final class ManagedLogSink: NativeLogSinkTarget, @unchecked Sendable {
 
     func unsubscribe(_ entry: SubscriptionEntry) {
         let removed = condition.synchronized { () -> SubscriptionEntry.Handler? in
-            guard entry.active else { return nil }
-            direct.removeAll { $0 === entry }
+            switch entry.handler {
+            case .direct: direct.removeAll { $0 === entry }
+            case .mainActor: main.removeAll { $0 === entry }
+            case nil: return nil
+            }
             return entry.deactivate()
         }
         // Captured objects may themselves cancel subscriptions on deinit.
@@ -173,8 +189,8 @@ final class ManagedLogSink: NativeLogSinkTarget, @unchecked Sendable {
         let removed = condition.synchronized {
             if !closed { notifyOnIdle = true }
             closed = true
-            defer { direct.removeAll() }
-            return direct.compactMap { $0.deactivate() }
+            defer { direct.removeAll(); main.removeAll() }
+            return direct.compactMap { $0.deactivate() } + main.compactMap { $0.deactivate() }
         }
         withExtendedLifetime(removed) {}
         _ = schedule()
@@ -189,7 +205,7 @@ final class ManagedLogSink: NativeLogSinkTarget, @unchecked Sendable {
     }
 
     private func nextChange() -> Change? {
-        if direct.isEmpty { return activeLifetime == nil ? nil : .remove }
+        if direct.isEmpty && main.isEmpty { return activeLifetime == nil ? nil : .remove }
         if activeLifetime == nil { return .add }
         return actualLevel == desiredLevel ? nil : .update
     }
@@ -295,14 +311,31 @@ final class ManagedLogSink: NativeLogSinkTarget, @unchecked Sendable {
     func dispatchManaged(_ event: QrcodeLogEvent) { dispatchEvent(event, lifetimeToken: nil) }
 
     private func dispatchEvent(_ event: QrcodeLogEvent, lifetimeToken: UInt64?) {
-        let entries = condition.synchronized { () -> [SubscriptionEntry] in
-            if let lifetimeToken, activeLifetime?.token != lifetimeToken { return [] }
-            return !closed && event.level >= desiredLevel ? direct : []
+        // Direct delivery can borrow the COW entry list. Queued work must not retain handlers.
+        let (entries, mainIDs) = condition.synchronized { () -> ([SubscriptionEntry], [UInt64]) in
+            guard !closed, event.level >= desiredLevel else { return ([], []) }
+            if let lifetimeToken, activeLifetime?.token != lifetimeToken { return ([], []) }
+            return (direct, main.map(\.id))
         }
-        guard !entries.isEmpty else { return }
+        guard !entries.isEmpty || !mainIDs.isEmpty else { return }
         inSinkScope {
             for entry in entries {
                 if case let .direct(handler) = condition.synchronized({ entry.handler }) { handler(event) }
+            }
+            if !mainIDs.isEmpty {
+                dispatcher.enqueue { [weak self] in
+                    self?.deliverMainActor(subscriptionIDs: mainIDs, event: event)
+                }
+            }
+        }
+    }
+
+    @MainActor
+    private func deliverMainActor(subscriptionIDs: [UInt64], event: QrcodeLogEvent) {
+        inSinkScope {
+            for id in subscriptionIDs {
+                let current = condition.synchronized { main.first { $0.id == id }?.handler }
+                if case let .mainActor(handler) = current { handler(event) }
             }
         }
     }

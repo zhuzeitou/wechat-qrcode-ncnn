@@ -14,4 +14,11 @@ public enum QrcodeLog {
     ) throws -> QrcodeLogSubscription {
         try runtimeSink.subscribe(handler)
     }
+
+    /// Always delivered asynchronously. Cancellation drops queued events for this token.
+    public static func subscribeOnMainActor(
+        _ handler: @escaping @MainActor @Sendable (QrcodeLogEvent) -> Void
+    ) throws -> QrcodeLogSubscription {
+        try runtimeSink.subscribeOnMainActor(handler)
+    }
 }
