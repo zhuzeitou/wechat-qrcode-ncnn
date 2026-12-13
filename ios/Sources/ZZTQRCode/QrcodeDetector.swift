@@ -2,9 +2,9 @@ import Foundation
 
 /// Reuse one detector for serial requests. Independent detectors can run in parallel.
 public final class QrcodeDetector: @unchecked Sendable {
-    private let bridge: any NativeBridge
-    private let lifetime: DetectorLifetime
-    private let executor = DetectorExecutor()
+    let bridge: any NativeBridge
+    let lifetime: DetectorLifetime
+    let executor = DetectorExecutor()
 
     public convenience init() throws {
         try self.init(bridge: DefaultNativeBridge.shared)
@@ -92,16 +92,17 @@ public final class QrcodeDetector: @unchecked Sendable {
         }
     }
 
-    private func runAsync(
-        _ work: @escaping @Sendable (_ isCancelled: @Sendable () -> Bool) throws -> [QrcodeResult]
-    ) async throws -> [QrcodeResult] {
-        let pending = PendingAsyncWork()
+    func runAsync(_ work: @escaping PendingAsyncWork.Operation) async throws -> [QrcodeResult] {
+        let pending = PendingAsyncWork(work)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 guard pending.attachAndShouldEnqueue(continuation) else { return }
                 executor.enqueue {
-                    guard pending.beginExecution() else { return }
-                    pending.finish(with: Result { try work { pending.isCancelled } })
+                    let result: Result<[QrcodeResult], Error>? = {
+                        guard let operation = pending.beginExecution() else { return nil }
+                        return Result { try operation { pending.isCancelled } }
+                    }()
+                    if let result { pending.finish(with: result) }
                 }
             }
         } onCancel: {
@@ -109,11 +110,12 @@ public final class QrcodeDetector: @unchecked Sendable {
         }
     }
 
-    private func execute(isCancelled: () -> Bool = { false },
-                         _ detect: (NativeDetectorHandle) -> NativeDetection) throws -> [QrcodeResult] {
+    func execute(isCancelled: () -> Bool = { false },
+                 _ detect: (NativeDetectorHandle) throws -> NativeDetection) throws -> [QrcodeResult] {
         guard let handle = lifetime.tryAcquireLease() else { throw QrcodeError.invalidHandle }
         defer { lifetime.releaseLease() }
-        let (status, result) = detect(handle)
+        if isCancelled() { throw CancellationError() }
+        let (status, result) = try detect(handle)
         if isCancelled() {
             if let result { _ = bridge.releaseResult(result) }
             throw CancellationError()
@@ -129,7 +131,7 @@ public final class QrcodeDetector: @unchecked Sendable {
         }
     }
 
-    private func decodePixels(_ pixels: UnsafeRawBufferPointer, format: QrcodePixelFormat,
+    func decodePixels(_ pixels: UnsafeRawBufferPointer, format: QrcodePixelFormat,
                               width: Int, height: Int, stride: Int,
                               isCancelled: () -> Bool = { false }) throws -> [QrcodeResult] {
         guard let base = pixels.bindMemory(to: UInt8.self).baseAddress else { throw QrcodeError.invalidArgument }
@@ -139,13 +141,17 @@ public final class QrcodeDetector: @unchecked Sendable {
         }
     }
 
-    private func validateData(_ data: Data) throws {
+    func ensureOpen() throws {
         guard !isClosed else { throw QrcodeError.invalidHandle }
+    }
+
+    private func validateData(_ data: Data) throws {
+        try ensureOpen()
         guard !data.isEmpty, data.count <= Int32.max else { throw QrcodeError.invalidArgument }
     }
 
     private func validatedPath(_ fileURL: URL) throws -> [UInt8] {
-        guard !isClosed else { throw QrcodeError.invalidHandle }
+        try ensureOpen()
         // Foundation can leave %00 escaped in .path, indistinguishable there
         // from a literal "%00" filename. Check the encoded path, not the query.
         guard fileURL.isFileURL,

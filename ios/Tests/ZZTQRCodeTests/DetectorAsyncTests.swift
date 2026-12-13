@@ -3,6 +3,12 @@ import Foundation
 @testable import ZZTQRCode
 import XCTest
 
+private final class ReleaseToken: Sendable {
+    let onRelease: @Sendable () -> Void
+    init(_ onRelease: @escaping @Sendable () -> Void) { self.onRelease = onRelease }
+    deinit { onRelease() }
+}
+
 private final class AsyncStateBox<Value>: @unchecked Sendable {
     private let lock = NSLock()
     private var value: Value
@@ -11,7 +17,7 @@ private final class AsyncStateBox<Value>: @unchecked Sendable {
 }
 
 @discardableResult
-private func awaitGate(_ semaphore: DispatchSemaphore, timeoutSeconds: Int = 5, _ description: String,
+func awaitGate(_ semaphore: DispatchSemaphore, timeoutSeconds: Int = 5, _ description: String,
                        file: StaticString = #filePath, line: UInt = #line) async -> Bool {
     let timedOut = await withCheckedContinuation { continuation in
         DispatchQueue.global(qos: .userInitiated).async {
@@ -22,7 +28,7 @@ private func awaitGate(_ semaphore: DispatchSemaphore, timeoutSeconds: Int = 5, 
     return !timedOut
 }
 
-private func expectAsyncError<T>(expected: QrcodeError? = nil, _ description: String,
+func expectAsyncError<T>(expected: QrcodeError? = nil, _ description: String,
                                  file: StaticString = #filePath, line: UInt = #line,
                                  _ operation: () async throws -> T) async {
     do {
@@ -33,7 +39,7 @@ private func expectAsyncError<T>(expected: QrcodeError? = nil, _ description: St
     } catch { XCTFail("Unexpected error \(error) for \(description)", file: file, line: line) }
 }
 
-private func makeBlockedBridge(text: String) -> (bridge: FakeNativeBridge, entered: DispatchSemaphore, allowExit: DispatchSemaphore) {
+func makeBlockedBridge(text: String) -> (bridge: FakeNativeBridge, entered: DispatchSemaphore, allowExit: DispatchSemaphore) {
     let entered = DispatchSemaphore(value: 0)
     let allowExit = DispatchSemaphore(value: 0)
     let bridge = FakeNativeBridge(rows: [FakeNativeBridge.Row(text: text)]) { _ in
@@ -79,10 +85,18 @@ final class DetectorAsyncTests: XCTestCase {
     }
 
     func testPendingAsyncWorkDirectCancelBeforeAndAfterAttach() async {
-        let beforeWork = PendingAsyncWork()
+        let owner = AsyncStateBox<PendingAsyncWork?>(nil)
+        let released = DispatchSemaphore(value: 0)
+        let beforeWork = PendingAsyncWork { [token = ReleaseToken {
+            XCTAssertTrue(owner.withValue { $0?.isCancelled == true })
+            released.signal()
+        }] _ in
+            withExtendedLifetime(token) { [] }
+        }
+        owner.withValue { $0 = beforeWork }
         beforeWork.cancel()
-        XCTAssertTrue(beforeWork.isCancelled)
-        XCTAssertFalse(beforeWork.beginExecution())
+        XCTAssertEqual(released.wait(timeout: .now()), .success)
+        XCTAssertNil(beforeWork.beginExecution())
 
         let attachedAfterCancel = AsyncStateBox(true)
         await expectAsyncError("cancel-before-attach") {
@@ -94,7 +108,9 @@ final class DetectorAsyncTests: XCTestCase {
         XCTAssertFalse(attachedAfterCancel.withValue { $0 })
         beforeWork.cancel(); beforeWork.finish(with: .success([]))
 
-        let afterWork = PendingAsyncWork()
+        let afterWork = PendingAsyncWork { [token = ReleaseToken { released.signal() }] _ in
+            withExtendedLifetime(token) { [] }
+        }
         let attachedBeforeCancel = AsyncStateBox(false)
         await expectAsyncError("cancel-after-attach") {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<[QrcodeResult], Error>) in
@@ -105,8 +121,53 @@ final class DetectorAsyncTests: XCTestCase {
         }
         XCTAssertTrue(attachedBeforeCancel.withValue { $0 })
         XCTAssertTrue(afterWork.isCancelled)
-        XCTAssertFalse(afterWork.beginExecution())
+        XCTAssertEqual(released.wait(timeout: .now()), .success)
+        XCTAssertNil(afterWork.beginExecution())
         afterWork.finish(with: .success([]))
+    }
+
+    func testQueuedCancellationReleasesCapturedResourceBeforeBlockingTaskCompletes() async throws {
+        let setup = makeBlockedBridge(text: "BUSY")
+        let detector = try QrcodeDetector(bridge: setup.bridge)
+        defer { setup.allowExit.signal(); detector.close() }
+        let first = Task { try await detector.detect(data: Data([1])) }
+        guard await awaitGate(setup.entered, "first native call") else { return }
+
+        let created = DispatchSemaphore(value: 0)
+        let released = DispatchSemaphore(value: 0)
+        let second = Task {
+            let input = ReleaseToken { released.signal() }
+            created.signal()
+            return try await detector.runAsync { _ in
+                XCTFail("Cancelled work executed")
+                return withExtendedLifetime(input) { [] }
+            }
+        }
+        guard await awaitGate(created, "second input") else { return }
+        second.cancel()
+        await expectAsyncError("queued input") { try await second.value }
+        XCTAssertEqual(released.wait(timeout: .now()), .success)
+        XCTAssertEqual(setup.bridge.activeDetectionCount, 1)
+        setup.allowExit.signal()
+        _ = try await first.value
+    }
+
+    func testInFlightCancellationReleasesCapturedResourceBeforeResuming() async throws {
+        let setup = makeBlockedBridge(text: "BUSY")
+        let detector = try QrcodeDetector(bridge: setup.bridge)
+        defer { setup.allowExit.signal(); detector.close() }
+        let released = DispatchSemaphore(value: 0)
+        let task = Task {
+            try await detector.runAsync { [token = ReleaseToken { released.signal() }] _ in
+                try withExtendedLifetime(token) { try detector.detectSync(data: Data([1])) }
+            }
+        }
+        guard await awaitGate(setup.entered, "native read") else { return }
+        task.cancel()
+        XCTAssertEqual(released.wait(timeout: .now()), .timedOut)
+        setup.allowExit.signal()
+        await expectAsyncError("running input") { try await task.value }
+        XCTAssertEqual(released.wait(timeout: .now()), .success)
     }
 
     func testPreCancelledTaskDoesNotInvokeNativeBridge() async throws {
