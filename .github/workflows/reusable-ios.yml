@@ -38,6 +38,7 @@ jobs:
           -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           -DCMAKE_TOOLCHAIN_FILE=core/third_party/ncnn/toolchains/ios.toolchain.cmake
           -DPLATFORM=${{ matrix.platform }}
+          -DDEPLOYMENT_TARGET=13.0
 
       - name: Build
         run: cmake --build build -j$(sysctl -n hw.ncpu)
@@ -64,6 +65,13 @@ jobs:
 
       - name: Create XCFramework
         run: |
+          for platform in OS64 SIMULATOR64 SIMULATORARM64; do
+            framework="frameworks/_tmp-ios-framework-$platform/zzt_qrcode.framework"
+            test -f "$framework/Headers/zzt_qrcode/qrcode.h"
+            test -f "$framework/Modules/module.modulemap"
+            test "$(otool -D "$framework/zzt_qrcode" | tail -n 1)" = '@rpath/zzt_qrcode.framework/zzt_qrcode'
+          done
+
           # Combine simulator frameworks into one universal framework
           # Note: The framework directory name must match the binary name inside it (zzt_qrcode)
           mkdir -p universal
@@ -79,6 +87,11 @@ jobs:
             -framework frameworks/_tmp-ios-framework-OS64/zzt_qrcode.framework \
             -framework universal/zzt_qrcode.framework \
             -output output/zzt_qrcode.xcframework
+
+          test -f output/zzt_qrcode.xcframework/Info.plist
+          for slice in ios-arm64 ios-arm64_x86_64-simulator; do
+            test -f "output/zzt_qrcode.xcframework/$slice/zzt_qrcode.framework/Modules/module.modulemap"
+          done
 
       - name: Upload XCFramework
         uses: actions/upload-artifact@v6

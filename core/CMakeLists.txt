@@ -149,9 +149,13 @@ if (IOS)
             set_source_files_properties("${_header}" PROPERTIES MACOSX_PACKAGE_LOCATION "Headers/${_rel_dir}")
         endif()
     endforeach()
-    target_sources(zzt_qrcode PRIVATE ${zzt_public_headers})
+    set(zzt_ios_modulemap "${CMAKE_CURRENT_SOURCE_DIR}/ios/module.modulemap")
+    set_source_files_properties("${zzt_ios_modulemap}" PROPERTIES MACOSX_PACKAGE_LOCATION "Modules")
+    target_sources(zzt_qrcode PRIVATE ${zzt_public_headers} "${zzt_ios_modulemap}")
     set_target_properties(zzt_qrcode PROPERTIES
             FRAMEWORK TRUE
+            MACOSX_RPATH TRUE
+            INSTALL_NAME_DIR "@rpath"
             MACOSX_FRAMEWORK_IDENTIFIER "xyz.zhuzeitou.qrcode"
             MACOSX_FRAMEWORK_BUNDLE_VERSION "1.0.0"
             MACOSX_FRAMEWORK_SHORT_VERSION_STRING "1.0.0"

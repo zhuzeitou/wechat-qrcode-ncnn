@@ -161,7 +161,7 @@ ZZT_QRCODE_API zzt_qrcode_error_t zzt_qrcode_create_detector_with_options(
  * Create a QR code detector instance.
  * @return Returns the detector handle, or NULL if failed.
  */
-ZZT_QRCODE_API zzt_qrcode_detector_h zzt_qrcode_create_detector();
+ZZT_QRCODE_API zzt_qrcode_detector_h zzt_qrcode_create_detector(void);
 
 /**
  * Release the QR code detector instance.

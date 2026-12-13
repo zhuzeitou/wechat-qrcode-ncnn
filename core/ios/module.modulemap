@@ -1,0 +1,4 @@
+framework module zzt_qrcode {
+    header "zzt_qrcode/qrcode.h"
+    export *
+}
