@@ -148,12 +148,30 @@ lipo -create \
 
 ### iOS (XCFramework / Framework)
 
-Build an **XCFramework** on macOS with Xcode for device and simulator support.
+**Prebuilt Swift SDK (iOS 13+, Xcode 15+, Swift tools 5.9+).** Download
+`ios-swift-sdk` from a successful [GitHub Actions run](https://github.com/zhuzeitou/wechat-qrcode-ncnn/actions/workflows/main-ci.yml)
+and unzip it. No repository checkout or native build is required.
+
+1. Keep the entire `ZZTQRCode/` directory together. It contains `Package.swift`,
+   `Sources/ZZTQRCode/`, `Frameworks/zzt_qrcode.xcframework/`, `LICENSE`,
+   `THIRD_PARTY_NOTICES` and `README.md`. The adjacent `sdk-metadata.json` records
+   the source commit, build and slice checksums; the app doesn't need it.
+2. In Xcode, choose **File → Add Package Dependencies… → Add Local…** and select
+   `ZZTQRCode/`, not the directory containing `sdk-metadata.json`. Link the
+   `ZZTQRCode` product to your app target.
+3. Use `import ZZTQRCode` and follow the [Swift examples](#ios-swift).
+
+For a Swift package, add `.package(path: "../path/to/ZZTQRCode")` to the package
+dependencies and `.product(name: "ZZTQRCode", package: "zztqrcode")` to the
+target dependencies. Adjust the path to the extracted directory.
+
+The separate `ios-xcframework` artifact contains only `zzt_qrcode.xcframework/`
+for Unity, direct C API use and development in this repository.
+
+**Build from source.** Build an XCFramework on macOS with Xcode for device and simulator support.
 For a device-only `.framework`, stop after step 1. Use the same version and
 build number for all three slices. The CMake defaults are
-`-DZZT_QRCODE_IOS_VERSION=1.0.0 -DZZT_QRCODE_IOS_BUILD=1`. For a prerelease
-such as `1.0.0-rc.1`, keep the framework version numeric (`1.0.0`) and pass
-the full version to the distribution tools below.
+`-DZZT_QRCODE_IOS_VERSION=1.0.0 -DZZT_QRCODE_IOS_BUILD=1`.
 
 ```bash
 # 1. Build for iOS Device (arm64)
@@ -177,17 +195,17 @@ cmake -B build-ios-sim-x64 -G Ninja -DCMAKE_BUILD_TYPE=Release \
 cmake --build build-ios-sim-x64 -j 4
 cmake --install build-ios-sim-x64 --prefix ./install_ios/sim-x64
 
-# 4. Merge simulator slices, build the XCFramework and checksum its ZIP.
+# 4. Merge simulator slices, create and inspect the XCFramework.
 # Use fresh output paths; the packaging script refuses to overwrite artifacts.
 bash ios/Distribution/Scripts/package-xcframework.sh \
     --os64-framework install_ios/os64/zzt_qrcode.framework \
     --sim-arm64-framework install_ios/sim-arm64/zzt_qrcode.framework \
     --sim-x86-64-framework install_ios/sim-x64/zzt_qrcode.framework \
-    --xcframework-dir install_ios --archive-dir install_ios/distribution \
+    --xcframework-dir install_ios \
     --expected-version 1.0.0 --expected-build 1
 ```
 
-**Swift Package (iOS 13+, Swift tools 5.9+):** Copy the built XCFramework into
+**Local repository development (`ios/`).** Copy the built XCFramework into
 the package before opening it in Xcode. Alternatively, extract the matching
 `ios-xcframework` CI artifact into `ios/Frameworks/`. The binary is not in Git.
 
@@ -205,34 +223,21 @@ cd ios
 xcodebuild test -scheme ZZTQRCode -destination "platform=iOS Simulator,id=$SIM_UDID"
 ```
 
-**SwiftPM distribution preview (maintainers):** Local development still uses
-`ios/Package.swift`. Remote Git URL installation is not available yet. To
-preview a release, run these commands from the repository root after step 4
-with Python 3.9+ and Swift tools 5.9+:
+**Package the standalone Swift SDK locally.** From the repository root after
+step 4, use Python 3.9+ and Swift tools 5.9+ with an empty output directory:
 
 ```bash
 scripts=ios/Distribution/Scripts
-dist=install_ios/distribution
-archive="$dist/zzt_qrcode.xcframework.zip"
-python3 "$scripts/prepare-distribution.py" --dry-run \
-    --sdk-version 1.0.0-rc.1 --framework-build-version 1 \
-    --archive-zip "$archive" --checksum-file "$archive.sha256" --output-dir "$dist"
-python3 "$scripts/verify-distribution.py" --distribution-dir "$dist" \
-    --expected-sdk-version 1.0.0-rc.1 --expected-build-version 1 \
-    --require-swift-dump --stage-candidate install_ios/wechat-qrcode-ncnn-swift
+python3 "$scripts/prepare-sdk.py" \
+    --xcframework install_ios/zzt_qrcode.xcframework \
+    --output-dir install_ios/swift-sdk \
+    --framework-version 1.0.0 --framework-build-version 1
+python3 "$scripts/verify-sdk.py" --sdk-dir install_ios/swift-sdk \
+    --expected-framework-version 1.0.0 --expected-build-version 1 \
+    --expected-source-commit "$(git rev-parse HEAD)" --require-swift-dump
 ```
 
-`distribution/package/` contains the generated remote manifest and Swift
-sources. The staged candidate uses the **same ZIP** extracted locally, so it
-can be tested without a public release. Keep the ZIP intact: repacking can
-invalidate the SHA-256 in `Package.swift` and `release-metadata.json`.
-
-In GitHub Actions, run [iOS SwiftPM Release](.github/workflows/release-ios-swift.yml)
-with `dry_run: true` and a version such as `1.0.0-rc.1`. Download
-`ios-swiftpm-distribution-preview` for the package, ZIP, checksum, notices
-and metadata. `ios-xcframework-preview` contains just the XCFramework.
-The workflow rejects `dry_run: false` and cannot publish releases, create
-tags or push to a distribution repository.
+Add `install_ios/swift-sdk/ZZTQRCode/` to your app just like the prebuilt package.
 
 When redistributing the SDK, retain [LICENSE](LICENSE) and
 [THIRD_PARTY_NOTICES](ios/Distribution/THIRD_PARTY_NOTICES). The notices cover
@@ -850,7 +855,7 @@ The project is organized into the following directories:
 *   **`android-jni/`**: Android-specific JNI C wrapper that bridges the core library to Java/Kotlin.
 *   **`android/`**: Android Gradle project with platform wrappers (`zzt_qrcode_kotlin`, `zzt_qrcode_java`).
     *   **`zzt_qrcode_native/`**: CMake sub-project for native library management (source build or prebuilt import).
-*   **`ios/`**: Local `ZZTQRCode` Swift package, XCTest suite, `Distribution/` packaging tools and shared `IntegrationTests/ConsumerSmoke/` consumer.
+*   **`ios/`**: Local `ZZTQRCode` Swift package, XCTest suite, `Distribution/` XCFramework and SDK packaging tools, and `IntegrationTests/ConsumerSmoke/` external consumer.
 *   **`tests/`**: Test programs for the core library.
 *   **`unity/`**: Unity Package with C# wrappers and native plugin folders.
 
@@ -863,7 +868,7 @@ The project is organized into the following directories:
 *   [x] **iOS**: XCFramework and local Swift package for synchronous and async detection from files, encoded data and raw pixels.
 *   [x] **iOS image adapters**: `CGImage`, oriented `UIImage` with `CIImage` fallback, and `CVPixelBuffer` (BGRA, Gray8, NV12 luma; borrow, copy and snapshots).
 *   [x] **Swift logging**: Structured events, runtime and per-detector loggers, and MainActor delivery.
-*   [ ] **SwiftPM distribution**: Publish versioned releases and verify remote Git URL installation (Phase 3C-2B). Packaging, notices, artifact verification and read-only release previews are available.
+*   [x] **iOS Swift SDK packaging**: Standalone `ios-swift-sdk` CI artifact (`ZZTQRCode/` local Swift package with XCFramework, third-party notices and `PrivacyInfo.xcprivacy`), verified by external consumer tests.
 
 ## Acknowledgements
 
