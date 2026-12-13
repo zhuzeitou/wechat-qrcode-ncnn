@@ -20,6 +20,7 @@ import org.junit.Assert.fail
 import org.junit.Test
 import xyz.zhuzeitou.qrcode.QrcodeDetector.InputOwnership
 import xyz.zhuzeitou.qrcode.QrcodeDetector.PixelFormat
+import java.nio.ByteBuffer
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
@@ -59,6 +60,11 @@ class QrcodeDetectorTest {
             { _, _, _, _, _, _ -> nextResultHandle.incrementAndGet() }
         var onDetectPixelsInt: (Long, IntArray, Int, Int, Int, Int) -> Long =
             { _, _, _, _, _, _ -> nextResultHandle.incrementAndGet() }
+        var onDetectPixelsBuffer: (Long, ByteBuffer, Int, Int, Int, Int, Int, Int) -> Long =
+            { _, _, _, _, _, _, _, _ -> nextResultHandle.incrementAndGet() }
+        var onDetectBitmap: (Long, Bitmap) -> Long =
+            { _, _ -> nextResultHandle.incrementAndGet() }
+        var nativeBitmapSupported = false
 
         var lastErrorCode: Int = initialErrorCode
         var onGetResultSize: (Long) -> Int = { 0 }
@@ -109,6 +115,29 @@ class QrcodeDetectorTest {
             decodeCallCount.incrementAndGet()
             return onDetectPixelsInt(nativeDetector, pixels, format, width, height, stride)
         }
+
+        override fun detectAndDecodePixels(
+            nativeDetector: Long,
+            pixels: ByteBuffer,
+            format: Int,
+            width: Int,
+            height: Int,
+            stride: Int,
+            offset: Int,
+            length: Int
+        ): Long {
+            decodeCallCount.incrementAndGet()
+            return onDetectPixelsBuffer(
+                nativeDetector, pixels, format, width, height, stride, offset, length
+            )
+        }
+
+        override fun detectAndDecodeBitmap(nativeDetector: Long, bitmap: Bitmap): Long {
+            decodeCallCount.incrementAndGet()
+            return onDetectBitmap(nativeDetector, bitmap)
+        }
+
+        override fun isNativeBitmapSupported(): Boolean = nativeBitmapSupported
 
         override fun releaseResult(nativeResult: Long) {
             releasedResults.add(nativeResult)
@@ -336,7 +365,11 @@ class QrcodeDetectorTest {
         )
         assertEquals(
             QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
-            detector.detectQRCodeSync(null, QrcodeDetector.PixelFormat.GRAY, 1, 1).errorCode
+            detector.detectQRCodeSync(null as ByteArray?, QrcodeDetector.PixelFormat.GRAY, 1, 1).errorCode
+        )
+        assertEquals(
+            QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+            detector.detectQRCodeSync(null as ByteBuffer?, QrcodeDetector.PixelFormat.GRAY, 1, 1).errorCode
         )
         assertEquals(0, bridge.decodeCallCount.get())
     }
@@ -386,11 +419,360 @@ class QrcodeDetectorTest {
             assertEquals(QrcodeResults.QrcodeErrorCode.OK, it.detectQRCode(pixels, gray, 12, 2, 64).errorCode)
             it.detectQRCode(pixels, gray, 12, 2)
             assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
-                it.detectQRCodeSync(null, gray, 12, 2, 64).errorCode)
+                it.detectQRCodeSync(null as ByteArray?, gray, 12, 2, 64).errorCode)
         }
         assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE,
             detector.detectQRCodeSync(pixels, gray, 12, 2, 64).errorCode)
         assertEquals(listOf(64, 0, 64, 0, 64, 0), strides)
+    }
+
+    @Test
+    fun directByteBufferSyncPassesOffsetAndRemainingAndPreservesBounds() {
+        val bridge = FakeNativeBridge()
+        var format = -1
+        var width = -1
+        var height = -1
+        var stride = -1
+        var offset = -1
+        var length = -1
+        bridge.onDetectPixelsBuffer = { _, _, f, w, h, s, o, l ->
+            format = f
+            width = w
+            height = h
+            stride = s
+            offset = o
+            length = l
+            bridge.nextResultHandle.incrementAndGet()
+        }
+
+        val buffer = ByteBuffer.allocateDirect(128)
+        buffer.position(9)
+        buffer.limit(109)
+        QrcodeDetector(bridge, Executor { it.run() }).use { detector ->
+            assertEquals(
+                QrcodeResults.QrcodeErrorCode.OK,
+                detector.detectQRCodeSync(buffer, PixelFormat.RGBA, 10, 2).errorCode
+            )
+        }
+
+        assertEquals(9, buffer.position())
+        assertEquals(109, buffer.limit())
+        assertEquals(PixelFormat.RGBA.nativeValue, format)
+        assertEquals(10, width)
+        assertEquals(2, height)
+        assertEquals(0, stride)
+        assertEquals(9, offset)
+        assertEquals(100, length)
+    }
+
+    @Test
+    fun directByteBufferAsyncAndSuspendBorrowPassOffsetAndPreserveBounds() = runBlocking {
+        val bridge = FakeNativeBridge()
+        val seen = CopyOnWriteArrayList<IntArray>()
+        bridge.onDetectPixelsBuffer = { _, _, format, _, _, stride, offset, length ->
+            seen.add(intArrayOf(format, stride, offset, length))
+            bridge.nextResultHandle.incrementAndGet()
+        }
+        val dispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+        try {
+            val detector = QrcodeDetector(bridge, Executor { it.run() }, dispatcher)
+            val buffer = ByteBuffer.allocateDirect(96)
+            buffer.position(3)
+            buffer.limit(91)
+
+            val asyncResult = awaitCallback { callback ->
+                detector.detectQRCode(buffer, PixelFormat.GRAY, 4, 2, 8, callback)
+            }
+            assertEquals(QrcodeResults.QrcodeErrorCode.OK, asyncResult.errorCode)
+            assertEquals(3, buffer.position())
+            assertEquals(91, buffer.limit())
+
+            assertEquals(
+                QrcodeResults.QrcodeErrorCode.OK,
+                detector.detectQRCode(buffer, PixelFormat.GRAY, 4, 2, 8).errorCode
+            )
+            assertEquals(3, buffer.position())
+            assertEquals(91, buffer.limit())
+
+            assertEquals(2, seen.size)
+            seen.forEach { call ->
+                assertEquals(PixelFormat.GRAY.nativeValue, call[0])
+                assertEquals(8, call[1])
+                assertEquals(3, call[2])
+                assertEquals(88, call[3])
+            }
+            detector.close()
+        } finally {
+            dispatcher.close()
+        }
+    }
+
+    @Test
+    fun directByteBufferBorrowFreezesSubmissionBoundsBeforeWorkerRuns() {
+        withBlockedExecutor { executor, dispatcher, releaseBlocker ->
+            val bridge = FakeNativeBridge()
+            val seen = CopyOnWriteArrayList<IntArray>()
+            bridge.onDetectPixelsBuffer = { _, _, _, _, _, stride, offset, length ->
+                seen.add(intArrayOf(stride, offset, length))
+                bridge.nextResultHandle.incrementAndGet()
+            }
+
+            val detector = QrcodeDetector(bridge, executor, dispatcher)
+            val buffer = ByteBuffer.allocateDirect(96)
+            buffer.position(5)
+            buffer.limit(85)
+
+            val done = CountDownLatch(1)
+            detector.detectQRCode(buffer, PixelFormat.GRAY, 4, 2, 8) { done.countDown() }
+            // Reusing the caller's bounds must not shift the already-submitted zero-copy view.
+            buffer.position(40)
+            buffer.limit(48)
+            releaseBlocker.countDown()
+
+            assertTrue(done.await(5, TimeUnit.SECONDS))
+            assertEquals(1, seen.size)
+            assertEquals(8, seen.single()[0])
+            assertEquals(5, seen.single()[1])
+            assertEquals(80, seen.single()[2])
+            assertEquals(40, buffer.position())
+            assertEquals(48, buffer.limit())
+            detector.close()
+        }
+    }
+
+    @Test
+    fun heapByteBufferRejectedWithoutNativeCallForSyncAsyncAndSuspend() = runBlocking {
+        val bridge = FakeNativeBridge()
+        val dispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+        try {
+            val detector = QrcodeDetector(bridge, Executor { it.run() }, dispatcher)
+            val heap = ByteBuffer.allocate(64)
+            heap.position(2)
+            heap.limit(50)
+
+            assertEquals(
+                QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                detector.detectQRCodeSync(heap, PixelFormat.GRAY, 4, 2).errorCode
+            )
+            assertEquals(
+                QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                awaitCallback { callback ->
+                    detector.detectQRCode(heap, PixelFormat.GRAY, 4, 2, callback)
+                }.errorCode
+            )
+            assertEquals(
+                QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                awaitCallback { callback ->
+                    detector.detectQRCode(
+                        heap, PixelFormat.GRAY, 4, 2, 0, InputOwnership.COPY, callback
+                    )
+                }.errorCode
+            )
+            assertEquals(
+                QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                detector.detectQRCode(heap, PixelFormat.GRAY, 4, 2, 0, InputOwnership.COPY).errorCode
+            )
+            assertEquals(
+                QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                detector.detectQRCode(heap, PixelFormat.GRAY, 4, 2).errorCode
+            )
+
+            assertEquals(2, heap.position())
+            assertEquals(50, heap.limit())
+            assertEquals(0, bridge.decodeCallCount.get())
+            assertTrue(
+                bridge.logs.any {
+                    it.level == LogLevel.WARN && it.operation == "detectQRCodeSync(ByteBuffer)"
+                }
+            )
+            detector.close()
+        } finally {
+            dispatcher.close()
+        }
+    }
+
+    @Test
+    fun directByteBufferLayoutValidationRejectsBeforeNative() {
+        val bridge = FakeNativeBridge()
+        QrcodeDetector(bridge, Executor { it.run() }).use { detector ->
+            val buffer = ByteBuffer.allocateDirect(32)
+            buffer.position(2)
+            buffer.limit(30)
+
+            val cases = listOf(
+                Triple(0, 1, 0),
+                Triple(1, 0, 0),
+                Triple(1, 1, -1),
+                Triple(8, 4, 0),
+                Triple(8, 2, 7),
+                Triple(1, Int.MAX_VALUE, 1)
+            )
+            cases.forEach { (width, height, stride) ->
+                assertEquals(
+                    QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                    detector.detectQRCodeSync(
+                        buffer, PixelFormat.GRAY, width, height, stride
+                    ).errorCode
+                )
+            }
+            assertEquals(
+                QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                detector.detectQRCodeSync(buffer, null, 1, 1).errorCode
+            )
+
+            assertEquals(2, buffer.position())
+            assertEquals(30, buffer.limit())
+            assertEquals(0, bridge.decodeCallCount.get())
+        }
+    }
+
+    @Test
+    fun directByteBufferCopySnapshotsPackedRowsBeforeMutation() {
+        withBlockedExecutor { executor, dispatcher, releaseBlocker ->
+            val bridge = FakeNativeBridge()
+            val seen = CopyOnWriteArrayList<ByteArray>()
+            val seenStrides = CopyOnWriteArrayList<Int>()
+            val seenFormats = CopyOnWriteArrayList<Int>()
+            bridge.onDetectPixelsByte = { _, pixels, format, _, _, stride ->
+                seen.add(pixels.copyOf())
+                seenFormats.add(format)
+                seenStrides.add(stride)
+                bridge.nextResultHandle.incrementAndGet()
+            }
+
+            val detector = QrcodeDetector(bridge, executor, dispatcher)
+            val buffer = ByteBuffer.allocateDirect(64)
+            for (i in 0 until buffer.capacity()) buffer.put(i, (i + 1).toByte())
+            buffer.position(5)
+            buffer.limit(37)
+
+            val done = CountDownLatch(1)
+            detector.detectQRCode(buffer, PixelFormat.RGBA, 3, 2, 20, InputOwnership.COPY) {
+                done.countDown()
+            }
+            for (i in buffer.position() until buffer.limit()) buffer.put(i, 0)
+            releaseBlocker.countDown()
+
+            assertTrue(done.await(5, TimeUnit.SECONDS))
+            assertEquals(1, seen.size)
+            assertEquals(PixelFormat.RGBA.nativeValue, seenFormats.single())
+            assertEquals(0, seenStrides.single())
+            val expected = ByteArray(24)
+            for (y in 0 until 2) {
+                for (x in 0 until 12) {
+                    expected[y * 12 + x] = (5 + y * 20 + x + 1).toByte()
+                }
+            }
+            assertArrayEquals(expected, seen.single())
+            assertEquals(5, buffer.position())
+            assertEquals(37, buffer.limit())
+            detector.close()
+        }
+    }
+
+    @Test
+    fun closedDetectorRejectsDirectBufferCopyBeforeSnapshot() = runBlocking {
+        val bridge = FakeNativeBridge()
+        val detector = QrcodeDetector(bridge, Executor { it.run() })
+        assertFalse(detector.isClosed)
+        detector.close()
+        assertTrue(detector.isClosed)
+
+        val buffer = ByteBuffer.allocateDirect(32)
+        assertEquals(
+            QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE,
+            detector.detectQRCode(buffer, PixelFormat.GRAY, 2, 2, 0, InputOwnership.COPY).errorCode
+        )
+        assertEquals(
+            QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE,
+            detector.detectQRCodeSync(buffer, PixelFormat.GRAY, 2, 2).errorCode
+        )
+        assertEquals(0, bridge.decodeCallCount.get())
+    }
+
+    @Test
+    fun bitmapRoutingUsesNativePixelLockOnlyWhenSupported() {
+        val bridge = FakeNativeBridge()
+        var nativeCalls = 0
+        var copyCalls = 0
+        var intFallbackCalls = 0
+        var copied = ByteArray(0)
+        var copiedFormat = -1
+        var copiedWidth = -1
+        var copiedHeight = -1
+        var copiedStride = -1
+        bridge.onDetectPixelsByte = { _, pixels, format, width, height, stride ->
+            copied = pixels.copyOf()
+            copiedFormat = format
+            copiedWidth = width
+            copiedHeight = height
+            copiedStride = stride
+            bridge.nextResultHandle.incrementAndGet()
+        }
+
+        bridge.nativeBitmapSupported = true
+        var result = decodeBitmapRouted(
+            bridge = bridge,
+            handle = 101L,
+            width = 3,
+            height = 2,
+            byteCount = 24,
+            rowStride = 12,
+            nativeFormat = PixelFormat.RGBA,
+            decodeNativeBitmap = { nativeCalls++; 71L },
+            copyPixelsToBuffer = { copyCalls++ },
+            decodeIntArray = { intFallbackCalls++; 72L }
+        )
+        assertEquals(71L, result)
+        assertEquals(1, nativeCalls)
+        assertEquals(0, copyCalls)
+        assertEquals(0, intFallbackCalls)
+        assertEquals(0, bridge.decodeCallCount.get())
+
+        bridge.nativeBitmapSupported = false
+        result = decodeBitmapRouted(
+            bridge = bridge,
+            handle = 202L,
+            width = 3,
+            height = 2,
+            byteCount = 24,
+            rowStride = 12,
+            nativeFormat = PixelFormat.RGBA,
+            decodeNativeBitmap = { nativeCalls++; 73L },
+            copyPixelsToBuffer = { pixels ->
+                copyCalls++
+                pixels[0] = 42
+            },
+            decodeIntArray = { intFallbackCalls++; 74L }
+        )
+        assertEquals(1001L, result)
+        assertEquals(1, copyCalls)
+        assertEquals(1, nativeCalls)
+        assertEquals(0, intFallbackCalls)
+        assertEquals(24, copied.size)
+        assertEquals(42, copied[0].toInt())
+        assertEquals(PixelFormat.RGBA.nativeValue, copiedFormat)
+        assertEquals(3, copiedWidth)
+        assertEquals(2, copiedHeight)
+        assertEquals(12, copiedStride)
+
+        // null nativeFormat models RGB_565 and other IntArray fallback configs.
+        result = decodeBitmapRouted(
+            bridge = bridge,
+            handle = 303L,
+            width = 3,
+            height = 2,
+            byteCount = 0,
+            rowStride = 0,
+            nativeFormat = null,
+            decodeNativeBitmap = { nativeCalls++; 75L },
+            copyPixelsToBuffer = { copyCalls++ },
+            decodeIntArray = { intFallbackCalls++; 76L }
+        )
+        assertEquals(76L, result)
+        assertEquals(1, intFallbackCalls)
+        assertEquals(1, copyCalls)
+        assertEquals(1, nativeCalls)
     }
 
     @Test

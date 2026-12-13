@@ -1,5 +1,8 @@
 package xyz.zhuzeitou.qrcode
 
+import android.graphics.Bitmap
+import java.nio.ByteBuffer
+
 internal object NativeLib {
     init {
         System.loadLibrary("zzt_qrcode_jni")
@@ -12,6 +15,18 @@ internal object NativeLib {
     @JvmStatic external fun detectAndDecodeData(nativeDetector: Long, data: ByteArray): Long
     @JvmStatic external fun detectAndDecodePixels(nativeDetector: Long, pixels: ByteArray, format: Int, width: Int, height: Int, stride: Int): Long
     @JvmStatic external fun detectAndDecodePixels(nativeDetector: Long, pixels: IntArray, format: Int, width: Int, height: Int, stride: Int): Long
+    @JvmStatic external fun detectAndDecodePixels(
+        nativeDetector: Long,
+        pixels: ByteBuffer,
+        format: Int,
+        width: Int,
+        height: Int,
+        stride: Int,
+        offset: Int,
+        length: Int
+    ): Long
+    @JvmStatic external fun detectAndDecodeBitmap(nativeDetector: Long, bitmap: Bitmap): Long
+    @JvmStatic external fun isNativeBitmapSupported(): Boolean
     @JvmStatic external fun releaseResult(nativeResult: Long)
     @JvmStatic external fun getResultSize(nativeResult: Long): Int
     @JvmStatic external fun getResultText(nativeResult: Long, index: Int): String?

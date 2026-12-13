@@ -4,6 +4,9 @@
 #include <string.h>
 #include <threads.h>
 #include <limits.h>
+#ifdef __ANDROID__
+#include <android/bitmap.h>
+#endif
 
 #include "zzt_qrcode/qrcode.h"
 
@@ -323,6 +326,77 @@ jlong zzt_qrcode_detect_and_decode_pixels_int_jni(JNIEnv *env, jclass clazz, jlo
     (*env)->ReleaseIntArrayElements(env, data, pixels, JNI_ABORT);
 
     return handle_to_jlong(result);
+}
+
+static jlong detect_pixels_buffer(JNIEnv *env, jclass clazz, jlong detector, jobject buffer,
+                                  jint format, jint width, jint height, jint stride, jint offset, jint length) {
+    (void) clazz;
+    last_error = ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
+    if (!buffer || offset < 0 || length <= 0) return 0;
+    const jlong capacity = (*env)->GetDirectBufferCapacity(env, buffer);
+    if (capacity < offset || length > capacity - offset) return 0;
+    const unsigned char *base = (*env)->GetDirectBufferAddress(env, buffer);
+    if (!base) return 0;
+
+    // JNI gives the start of this view (including slice offsets), not its current position.
+    return handle_to_jlong(zzt_qrcode_detect_and_decode_pixels_jni(
+            jlong_to_detector(detector), base + offset, (uint64_t) length, format, width, height, stride));
+}
+
+static jboolean is_native_bitmap_supported(JNIEnv *env, jclass clazz) {
+    (void) env;
+    (void) clazz;
+#ifdef __ANDROID__
+    return JNI_TRUE;
+#else
+    return JNI_FALSE;
+#endif
+}
+
+static jlong detect_bitmap(JNIEnv *env, jclass clazz, jlong detector, jobject bitmap) {
+    (void) clazz;
+    last_error = ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
+#ifdef __ANDROID__
+    AndroidBitmapInfo info;
+    if (!bitmap || AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS) return 0;
+    if (!info.width || !info.height || info.width > INT_MAX || info.height > INT_MAX ||
+        info.stride > INT_MAX) return 0;
+    zzt_qrcode_pixel_format_t format;
+    switch (info.format) {
+        case ANDROID_BITMAP_FORMAT_RGBA_8888: format = ZZT_QRCODE_PIXEL_RGBA; break;
+        case ANDROID_BITMAP_FORMAT_A_8: format = ZZT_QRCODE_PIXEL_GRAY; break;
+        default: return 0;
+    }
+    const uint64_t row = (uint64_t) info.width * (format == ZZT_QRCODE_PIXEL_GRAY ? 1 : 4);
+    const uint64_t length = (uint64_t) info.stride * (info.height - 1) + row;
+    if (info.stride < row || length > SIZE_MAX) return 0;
+    zzt_qrcode_detector_h handle = jlong_to_detector(detector);
+    if (!handle) {
+        last_error = ZZT_QRCODE_ERROR_INVALID_HANDLE;
+        return 0;
+    }
+
+    void *pixels = NULL;
+    if (AndroidBitmap_lockPixels(env, bitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS) return 0;
+    zzt_qrcode_result_h result = NULL;
+    if (pixels) {
+        result = zzt_qrcode_detect_and_decode_pixels_jni(handle, pixels, length, format,
+                (int) info.width, (int) info.height, (int) info.stride);
+    }
+    const zzt_qrcode_error_t status = last_error;
+    if (AndroidBitmap_unlockPixels(env, bitmap) != ANDROID_BITMAP_RESULT_SUCCESS) {
+        if (result) zzt_qrcode_release_result(result);
+        last_error = ZZT_QRCODE_ERROR_INTERNAL;
+        return 0;
+    }
+    last_error = status;
+    return handle_to_jlong(result);
+#else
+    (void) env;
+    (void) detector;
+    (void) bitmap;
+    return 0;
+#endif
 }
 
 void zzt_qrcode_release_result_jni(JNIEnv *env, jclass clazz, jlong native_result) {
@@ -657,6 +731,9 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
             {"detectAndDecodeData", "(J[B)J", (void *) zzt_qrcode_detect_and_decode_data_jni},
             {"detectAndDecodePixels", "(J[BIIII)J", (void *) zzt_qrcode_detect_and_decode_pixels_byte_jni},
             {"detectAndDecodePixels", "(J[IIIII)J", (void *) zzt_qrcode_detect_and_decode_pixels_int_jni},
+            {"detectAndDecodePixels", "(JLjava/nio/ByteBuffer;IIIIII)J", (void *) detect_pixels_buffer},
+            {"isNativeBitmapSupported", "()Z", (void *) is_native_bitmap_supported},
+            {"detectAndDecodeBitmap", "(JLandroid/graphics/Bitmap;)J", (void *) detect_bitmap},
             {"releaseResult", "(J)V", (void *) zzt_qrcode_release_result_jni},
             {"getResultSize", "(J)I", (void *) zzt_qrcode_get_result_size_jni},
             {"getResultText", "(JI)Ljava/lang/String;", (void *) zzt_qrcode_get_result_text_jni},

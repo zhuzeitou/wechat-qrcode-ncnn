@@ -145,6 +145,104 @@ class QrcodeDetector internal constructor(
         }
     }
 
+    /** True once [close] has released the native handle. Package-internal for frame processors. */
+    internal val isClosed: Boolean
+        get() = nativeDetector.get() == 0L
+
+    /**
+     * Validates a direct [ByteBuffer] for zero-copy pixel input.
+     *
+     * Returns `null` when [pixels] starts at its current position and contains every active row
+     * for the supplied layout. Row padding is allowed when [stride] is greater than the packed
+     * row width. The buffer bounds are only read, never modified.
+     */
+    internal fun validateDirectPixelBuffer(
+        pixels: ByteBuffer,
+        format: PixelFormat,
+        width: Int,
+        height: Int,
+        stride: Int
+    ): QrcodeResults.QrcodeErrorCode? {
+        if (!pixels.isDirect) return QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT
+        if (width <= 0 || height <= 0 || stride < 0) {
+            return QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT
+        }
+        val rowBytes = width.toLong() * format.bytesPerPixel
+        val rowStep = if (stride == 0) rowBytes else stride.toLong()
+        if (rowStep < rowBytes) return QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT
+        val remaining = pixels.remaining()
+        if (remaining <= 0 || rowBytes > remaining) {
+            return QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT
+        }
+        // Division form avoids overflow for hostile width/height combinations.
+        if (height > 1 && rowStep > (remaining - rowBytes) / (height - 1)) {
+            return QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT
+        }
+        return null
+    }
+
+    /**
+     * Copies the active rows of a direct buffer into a tightly packed array, dropping row
+     * padding. Returns `null` when the layout is invalid; the source bounds are never modified.
+     * Package-internal so frame processors can reuse the exact same snapshot semantics.
+     */
+    internal fun snapshotDirectPixelBuffer(
+        pixels: ByteBuffer,
+        format: PixelFormat,
+        width: Int,
+        height: Int,
+        stride: Int
+    ): ByteArray? {
+        if (validateDirectPixelBuffer(pixels, format, width, height, stride) != null) return null
+        val rowBytes = width.toLong() * format.bytesPerPixel
+        val rowStep = if (stride == 0) rowBytes else stride.toLong()
+        val packed = ByteArray((rowBytes * height).toInt())
+        val duplicate = pixels.duplicate()
+        val start = duplicate.position()
+        if (rowStep == rowBytes) {
+            duplicate.limit(start + packed.size)
+            duplicate.get(packed)
+        } else {
+            val row = rowBytes.toInt()
+            val end = duplicate.limit()
+            var source = start
+            for (y in 0 until height) {
+                // Restore the original limit before moving past the previous row's slice.
+                duplicate.limit(end)
+                duplicate.position(source)
+                duplicate.limit(source + row)
+                duplicate.get(packed, y * row, row)
+                source += rowStep.toInt()
+            }
+        }
+        return packed
+    }
+
+    private fun invalidDirectBuffer(
+        operation: String,
+        error: QrcodeResults.QrcodeErrorCode,
+        pixels: ByteBuffer? = null
+    ): QrcodeResults {
+        val detail = if (pixels != null && !pixels.isDirect) {
+            "non-direct ByteBuffer would require a hidden copy; allocate a direct buffer"
+        } else {
+            "invalid ByteBuffer pixel layout"
+        }
+        logRoute.log(bridge, LogLevel.WARN, error, operation, "$operation: $detail")
+        return QrcodeResults.fromError(error)
+    }
+
+    private fun closedDetector(operation: String): QrcodeResults {
+        logRoute.log(
+            bridge,
+            LogLevel.WARN,
+            QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE,
+            operation,
+            "$operation: detector already closed"
+        )
+        return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE)
+    }
+
     private inline fun runNativeDecode(
         operation: String,
         decode: (Long) -> Long
@@ -369,53 +467,53 @@ class QrcodeDetector internal constructor(
 
         var result = 0L
         try {
-            when (config) {
-                Bitmap.Config.ALPHA_8, Bitmap.Config.ARGB_8888 -> {
-                    val byteCount = image.byteCount
-                    if (byteCount <= 0) {
-                        logRoute.log(
-                            bridge,
-                            LogLevel.WARN,
-                            QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
-                            "detectQRCodeSync(Bitmap)",
-                            "detectQRCodeSync(Bitmap): invalid bitmap byteCount ($byteCount)"
-                        )
-                        return QrcodeResults.fromError(
-                            QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT
-                        )
-                    }
-                    val pixels = ByteArray(byteCount)
+            val nativeFormat = when (config) {
+                Bitmap.Config.ALPHA_8 -> PixelFormat.GRAY
+                Bitmap.Config.ARGB_8888 -> PixelFormat.RGBA
+                else -> null
+            }
+            val byteCount = if (nativeFormat != null) image.byteCount else 0
+            if (nativeFormat != null && byteCount <= 0) {
+                logRoute.log(
+                    bridge,
+                    LogLevel.WARN,
+                    QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                    "detectQRCodeSync(Bitmap)",
+                    "detectQRCodeSync(Bitmap): invalid bitmap byteCount ($byteCount)"
+                )
+                return QrcodeResults.fromError(
+                    QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT
+                )
+            }
+            val pixelCount = if (nativeFormat == null) width.toLong() * height.toLong() else 0L
+            if (nativeFormat == null && pixelCount > Int.MAX_VALUE) {
+                logRoute.log(
+                    bridge,
+                    LogLevel.WARN,
+                    QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                    "detectQRCodeSync(Bitmap)",
+                    "detectQRCodeSync(Bitmap): bitmap pixel count overflow (${width}x${height})"
+                )
+                return QrcodeResults.fromError(
+                    QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT
+                )
+            }
+            result = decodeBitmapRouted(
+                bridge = bridge,
+                handle = handle,
+                width = width,
+                height = height,
+                byteCount = byteCount,
+                rowStride = if (nativeFormat != null) image.rowBytes.coerceAtLeast(0) else 0,
+                nativeFormat = nativeFormat,
+                decodeNativeBitmap = { bridge.detectAndDecodeBitmap(handle, image) },
+                copyPixelsToBuffer = { pixels ->
                     image.copyPixelsToBuffer(ByteBuffer.wrap(pixels))
-                    val format =
-                        if (config == Bitmap.Config.ALPHA_8) PixelFormat.GRAY else PixelFormat.RGBA
-                    val stride = image.rowBytes.coerceAtLeast(0)
-                    result = bridge.detectAndDecodePixels(
-                        handle,
-                        pixels,
-                        format.nativeValue,
-                        width,
-                        height,
-                        stride
-                    )
-                }
-
-                else -> {
-                    val pixelCount = width.toLong() * height.toLong()
-                    if (pixelCount > Int.MAX_VALUE) {
-                        logRoute.log(
-                            bridge,
-                            LogLevel.WARN,
-                            QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
-                            "detectQRCodeSync(Bitmap)",
-                            "detectQRCodeSync(Bitmap): bitmap pixel count overflow (${width}x${height})"
-                        )
-                        return QrcodeResults.fromError(
-                            QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT
-                        )
-                    }
+                },
+                decodeIntArray = {
                     val pixels = IntArray(pixelCount.toInt())
                     image.getPixels(pixels, 0, width, 0, 0, width, height)
-                    result = bridge.detectAndDecodePixels(
+                    bridge.detectAndDecodePixels(
                         handle,
                         pixels,
                         PixelFormat.BGRA.nativeValue,
@@ -424,7 +522,7 @@ class QrcodeDetector internal constructor(
                         0
                     )
                 }
-            }
+            )
             val error = bridge.getLastError()
             return QrcodeResults.parseResult(result, error, bridge, logRoute)
         } catch (e: IllegalStateException) {
@@ -585,6 +683,156 @@ class QrcodeDetector internal constructor(
         }
     }
 
+    /**
+     * Detects and decodes a QR code from direct buffer pixels synchronously.
+     *
+     * [pixels] is read starting at its current position; its position and limit are never
+     * modified, and a direct buffer is passed to the native core without copying. A null buffer or
+     * format, and every heap buffer, is rejected with
+     * [QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT] to avoid a hidden copy. [stride] is
+     * the byte distance between row starts, or 0 for packed rows; row padding is allowed when the
+     * stride exceeds the packed row width.
+     */
+    fun detectQRCodeSync(
+        pixels: ByteBuffer?, format: PixelFormat?, width: Int, height: Int
+    ): QrcodeResults = detectQRCodeSync(pixels, format, width, height, 0)
+
+    /** Synchronous zero-copy direct-buffer decode; see the 4-argument overload. */
+    fun detectQRCodeSync(
+        pixels: ByteBuffer?, format: PixelFormat?, width: Int, height: Int, stride: Int
+    ): QrcodeResults {
+        val buffer = pixels
+            ?: return invalidDirectBuffer("detectQRCodeSync(ByteBuffer)", QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT)
+        val pixelFormat = format
+            ?: return invalidDirectBuffer("detectQRCodeSync(ByteBuffer)", QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT, buffer)
+        val invalid = validateDirectPixelBuffer(buffer, pixelFormat, width, height, stride)
+        if (invalid != null) {
+            return invalidDirectBuffer("detectQRCodeSync(ByteBuffer)", invalid, buffer)
+        }
+        return runNativeDecode("detectQRCodeSync(ByteBuffer)") { handle ->
+            bridge.detectAndDecodePixels(
+                handle,
+                buffer,
+                pixelFormat.nativeValue,
+                width,
+                height,
+                stride,
+                buffer.position(),
+                buffer.remaining()
+            )
+        }
+    }
+
+    /**
+     * Detects and decodes a QR code from direct buffer pixels asynchronously using
+     * [InputOwnership.BORROW] and packed rows.
+     */
+    fun detectQRCode(
+        pixels: ByteBuffer?, format: PixelFormat?, width: Int, height: Int, callback: QrcodeCallback?
+    ) = detectQRCode(pixels, format, width, height, 0, callback)
+
+    /** Asynchronous direct-buffer decode; [stride] is the byte distance between row starts. */
+    fun detectQRCode(
+        pixels: ByteBuffer?, format: PixelFormat?, width: Int, height: Int, stride: Int,
+        callback: QrcodeCallback?
+    ) = detectQRCode(pixels, format, width, height, stride, InputOwnership.BORROW, callback)
+
+    /**
+     * Asynchronous direct-buffer decode.
+     *
+     * [InputOwnership.BORROW] keeps the pixel content unchanged until the callback, but the
+     * position and limit are captured at submission through a duplicate view (no pixel copy) and
+     * are never modified. [InputOwnership.COPY] validates and snapshots the active rows on the
+     * calling thread, dropping row padding, so the caller may reuse or mutate [pixels]
+     * immediately after this returns.
+     */
+    fun detectQRCode(
+        pixels: ByteBuffer?, format: PixelFormat?, width: Int, height: Int, stride: Int,
+        ownership: InputOwnership, callback: QrcodeCallback?
+    ) {
+        val buffer = pixels
+            ?: return deliverError(
+                callback,
+                invalidDirectBuffer("detectQRCode(ByteBuffer)", QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT)
+            )
+        val pixelFormat = format
+            ?: return deliverError(
+                callback,
+                invalidDirectBuffer("detectQRCode(ByteBuffer)", QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT, buffer)
+            )
+        // Freeze the submission bounds without copying pixels: later changes to the caller's
+        // position/limit cannot widen or shift the asynchronous read.
+        val frozen = if (ownership == InputOwnership.COPY) buffer else buffer.duplicate()
+        val invalid = validateDirectPixelBuffer(frozen, pixelFormat, width, height, stride)
+        if (invalid != null) {
+            return deliverError(callback, invalidDirectBuffer("detectQRCode(ByteBuffer)", invalid, frozen))
+        }
+        if (ownership != InputOwnership.COPY) {
+            executor.execute {
+                callback?.onResult(detectQRCodeSync(frozen, pixelFormat, width, height, stride))
+            }
+            return
+        }
+        if (isClosed) {
+            return deliverError(callback, closedDetector("detectQRCode(ByteBuffer)"))
+        }
+        val snapshot = snapshotDirectPixelBuffer(buffer, pixelFormat, width, height, stride)
+            ?: return deliverError(
+                callback,
+                invalidDirectBuffer("detectQRCode(ByteBuffer)", QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT, buffer)
+            )
+        executor.execute {
+            callback?.onResult(detectQRCodeSync(snapshot, pixelFormat, width, height, 0))
+        }
+    }
+
+    /**
+     * Detects and decodes a QR code from direct buffer pixels using coroutines with
+     * [InputOwnership.BORROW] and packed rows.
+     */
+    suspend fun detectQRCode(
+        pixels: ByteBuffer?, format: PixelFormat?, width: Int, height: Int
+    ): QrcodeResults = detectQRCode(pixels, format, width, height, 0)
+
+    /** Coroutine direct-buffer decode; [stride] is the byte distance between row starts. */
+    suspend fun detectQRCode(
+        pixels: ByteBuffer?, format: PixelFormat?, width: Int, height: Int, stride: Int
+    ): QrcodeResults = detectQRCode(pixels, format, width, height, stride, InputOwnership.BORROW)
+
+    /**
+     * Coroutine direct-buffer decode. [InputOwnership.BORROW] captures the buffer bounds at
+     * submission through a duplicate view (no pixel copy) before the first dispatcher switch.
+     * [InputOwnership.COPY] validates and snapshots the active rows before that switch, so the
+     * caller may reuse [pixels] immediately.
+     */
+    suspend fun detectQRCode(
+        pixels: ByteBuffer?, format: PixelFormat?, width: Int, height: Int, stride: Int,
+        ownership: InputOwnership
+    ): QrcodeResults {
+        currentCoroutineContext().ensureActive()
+        val buffer = pixels
+            ?: return invalidDirectBuffer("detectQRCode(ByteBuffer)", QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT)
+        val pixelFormat = format
+            ?: return invalidDirectBuffer("detectQRCode(ByteBuffer)", QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT, buffer)
+        // Freeze the submission bounds without copying pixels before suspending.
+        val frozen = if (ownership == InputOwnership.COPY) buffer else buffer.duplicate()
+        val invalid = validateDirectPixelBuffer(frozen, pixelFormat, width, height, stride)
+        if (invalid != null) {
+            return invalidDirectBuffer("detectQRCode(ByteBuffer)", invalid, frozen)
+        }
+        if (ownership != InputOwnership.COPY) {
+            return withContext(dispatcher) {
+                detectQRCodeSync(frozen, pixelFormat, width, height, stride)
+            }
+        }
+        if (isClosed) return closedDetector("detectQRCode(ByteBuffer)")
+        val snapshot = snapshotDirectPixelBuffer(buffer, pixelFormat, width, height, stride)
+            ?: return invalidDirectBuffer("detectQRCode(ByteBuffer)", QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT, buffer)
+        return withContext(dispatcher) {
+            detectQRCodeSync(snapshot, pixelFormat, width, height, 0)
+        }
+    }
+
     companion object {
         private val workerId = AtomicInteger(1)
         private val threadPool: ExecutorService = Executors.newFixedThreadPool(
@@ -596,4 +844,30 @@ class QrcodeDetector internal constructor(
         }
         private val defaultDispatcher: CoroutineDispatcher = threadPool.asCoroutineDispatcher()
     }
+}
+
+/**
+ * Routes an eligible bitmap pixel decode through the native pixel lock when supported, else falls
+ * back to the existing copied ByteArray path. [nativeFormat] is null for formats handled by the
+ * IntArray path. Extracted so JVM unit tests can cover routing without a real [Bitmap].
+ */
+internal inline fun decodeBitmapRouted(
+    bridge: NativeBridge,
+    handle: Long,
+    width: Int,
+    height: Int,
+    byteCount: Int,
+    rowStride: Int,
+    nativeFormat: QrcodeDetector.PixelFormat?,
+    decodeNativeBitmap: () -> Long,
+    copyPixelsToBuffer: (ByteArray) -> Unit,
+    decodeIntArray: () -> Long
+): Long {
+    if (nativeFormat == null) return decodeIntArray()
+    if (bridge.isNativeBitmapSupported()) return decodeNativeBitmap()
+    val pixels = ByteArray(byteCount)
+    copyPixelsToBuffer(pixels)
+    return bridge.detectAndDecodePixels(
+        handle, pixels, nativeFormat.nativeValue, width, height, rowStride
+    )
 }

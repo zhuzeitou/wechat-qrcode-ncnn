@@ -1,5 +1,9 @@
 package xyz.zhuzeitou.qrcode;
 
+import android.graphics.Bitmap;
+
+import java.nio.ByteBuffer;
+
 interface NativeBridge {
     long createDetector();
     long createDetectorWithOptions(long loggerHandle, int logFlags);
@@ -8,6 +12,9 @@ interface NativeBridge {
     long detectAndDecodeData(long nativeDetector, byte[] data);
     long detectAndDecodePixels(long nativeDetector, byte[] pixels, int format, int width, int height, int stride);
     long detectAndDecodePixels(long nativeDetector, int[] pixels, int format, int width, int height, int stride);
+    long detectAndDecodePixels(long nativeDetector, ByteBuffer pixels, int format, int width, int height, int stride, int offset, int length);
+    long detectAndDecodeBitmap(long nativeDetector, Bitmap bitmap);
+    boolean isNativeBitmapSupported();
     void releaseResult(long nativeResult);
     int getResultSize(long nativeResult);
     String getResultText(long nativeResult, int index);
@@ -54,6 +61,21 @@ interface NativeBridge {
         @Override
         public long detectAndDecodePixels(long nativeDetector, int[] pixels, int format, int width, int height, int stride) {
             return NativeLib.detectAndDecodePixels(nativeDetector, pixels, format, width, height, stride);
+        }
+
+        @Override
+        public long detectAndDecodePixels(long nativeDetector, ByteBuffer pixels, int format, int width, int height, int stride, int offset, int length) {
+            return NativeLib.detectAndDecodePixels(nativeDetector, pixels, format, width, height, stride, offset, length);
+        }
+
+        @Override
+        public long detectAndDecodeBitmap(long nativeDetector, Bitmap bitmap) {
+            return NativeLib.detectAndDecodeBitmap(nativeDetector, bitmap);
+        }
+
+        @Override
+        public boolean isNativeBitmapSupported() {
+            return NativeLib.isNativeBitmapSupported();
         }
 
         @Override

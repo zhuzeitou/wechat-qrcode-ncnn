@@ -262,6 +262,129 @@ public class QrcodeDetector implements AutoCloseable {
         return (int) (minRowBytes * (long) height);
     }
 
+    /**
+     * Immutable layout of a direct {@link ByteBuffer} pixel view, resolved at submission time
+     * without reading or mutating the caller's position/limit beyond the initial snapshot.
+     * <p>
+     * Package-internal so the frame processor can reuse the exact same validation and
+     * offset/length derivation as {@link QrcodeDetector}.
+     */
+    static final class DirectPixelBufferLayout {
+        final int offset;
+        final int length;
+        final int rowBytes;
+        final int effectiveStride;
+
+        DirectPixelBufferLayout(int offset, int length, int rowBytes, int effectiveStride) {
+            this.offset = offset;
+            this.length = length;
+            this.rowBytes = rowBytes;
+            this.effectiveStride = effectiveStride;
+        }
+    }
+
+    /**
+     * Validates a direct {@link ByteBuffer} pixel view and resolves its native offset/length.
+     * <p>
+     * Heap buffers are rejected so that no hidden copy is performed. The caller's
+     * {@code position()} and {@code limit()} are never modified.
+     *
+     * @return the resolved layout, or {@code null} when the buffer/format/dimensions/stride are
+     *         invalid or the buffer does not expose enough readable bytes.
+     */
+    static DirectPixelBufferLayout validateDirectPixelBuffer(
+            ByteBuffer pixels,
+            PixelFormat format,
+            int width,
+            int height,
+            int stride
+    ) {
+        if (pixels == null || !pixels.isDirect() || format == null || width <= 0 || height <= 0 || stride < 0) {
+            return null;
+        }
+        long minRowBytes = (long) width * format.bytesPerPixel();
+        if (minRowBytes > Integer.MAX_VALUE) {
+            return null;
+        }
+        if (stride > 0 && (long) stride < minRowBytes) {
+            return null;
+        }
+        long effectiveStride = stride == 0 ? minRowBytes : (long) stride;
+        long requiredBytes = effectiveStride * (long) (height - 1) + minRowBytes;
+        if (requiredBytes > Integer.MAX_VALUE) {
+            return null;
+        }
+        int remaining = pixels.remaining();
+        if (remaining <= 0 || remaining < requiredBytes) {
+            return null;
+        }
+        return new DirectPixelBufferLayout(pixels.position(), remaining, (int) minRowBytes, (int) effectiveStride);
+    }
+
+    /**
+     * Copies the active rows of a direct {@link ByteBuffer} pixel view into a tightly packed byte
+     * array, stripping stride padding. Returns {@code null} when the view is invalid.
+     * <p>
+     * Package-internal so the frame processor can snapshot {@code InputOwnership.COPY} frames
+     * identically to {@link QrcodeDetector}.
+     */
+    static byte[] snapshotDirectPixelBuffer(
+            ByteBuffer pixels,
+            PixelFormat format,
+            int width,
+            int height,
+            int stride
+    ) {
+        DirectPixelBufferLayout layout = validateDirectPixelBuffer(pixels, format, width, height, stride);
+        if (layout == null) {
+            return null;
+        }
+        byte[] snapshot = new byte[layout.rowBytes * height];
+        ByteBuffer view = pixels.duplicate();
+        if (layout.effectiveStride == layout.rowBytes) {
+            view.position(layout.offset);
+            view.get(snapshot);
+        } else {
+            for (int row = 0; row < height; row++) {
+                view.position(layout.offset + row * layout.effectiveStride);
+                view.get(snapshot, row * layout.rowBytes, layout.rowBytes);
+            }
+        }
+        return snapshot;
+    }
+
+    /**
+     * Package-internal closed-state check shared with the frame processor.
+     */
+    boolean isClosed() {
+        return nativeDetector.get() == 0L;
+    }
+
+    /**
+     * Routing decision for {@link #detectQRCodeSync(Bitmap)}. Extracted so the CPU-visible vs
+     * native-lock choice is unit-testable without constructing an Android {@link Bitmap}.
+     */
+    enum BitmapDecodeMode {
+        NATIVE_BITMAP,
+        PIXEL_COPY,
+        INT_ARGB
+    }
+
+    static BitmapDecodeMode selectBitmapDecodeMode(Bitmap.Config config, boolean nativeBitmapSupported) {
+        if (config == Bitmap.Config.ALPHA_8 || config == Bitmap.Config.ARGB_8888) {
+            return nativeBitmapSupported ? BitmapDecodeMode.NATIVE_BITMAP : BitmapDecodeMode.PIXEL_COPY;
+        }
+        return BitmapDecodeMode.INT_ARGB;
+    }
+
+    private void logInvalidDirectBuffer(String operation, ByteBuffer pixels) {
+        String detail = pixels != null && !pixels.isDirect()
+                ? "heap ByteBuffer is not supported; allocate a direct buffer"
+                : "invalid direct pixel buffer layout";
+        logRoute.log(bridge, LogLevel.WARN, QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                operation, operation + ": " + detail);
+    }
+
     private byte[] copyEncodedImageOrDispatchError(byte[] image, QrcodeCallback callback) {
         if (image == null || image.length == 0) {
             dispatchError(callback, QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT);
@@ -444,7 +567,11 @@ public class QrcodeDetector implements AutoCloseable {
 
         long result = 0L;
         try {
-            if (config == Bitmap.Config.ALPHA_8 || config == Bitmap.Config.ARGB_8888) {
+            BitmapDecodeMode decodeMode = selectBitmapDecodeMode(config, bridge.isNativeBitmapSupported());
+            if (decodeMode == BitmapDecodeMode.NATIVE_BITMAP) {
+                // Native path locks the Bitmap pixels in place: zero copy, no Java heap allocation.
+                result = bridge.detectAndDecodeBitmap(handle, image);
+            } else if (decodeMode == BitmapDecodeMode.PIXEL_COPY) {
                 int byteCount = image.getByteCount();
                 if (byteCount <= 0) {
                     logRoute.log(bridge, LogLevel.WARN, QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
@@ -597,5 +724,138 @@ public class QrcodeDetector implements AutoCloseable {
         if (snapshot != null) {
             executeAsync(callback, () -> detectQRCodeSync(snapshot, format, width, height, 0));
         }
+    }
+
+    /**
+     * Detects and decodes a QR code from a direct {@link ByteBuffer} synchronously.
+     * <p>
+     * The buffer must be direct (see {@link ByteBuffer#allocateDirect(int)}); heap buffers are
+     * rejected with {@link QrcodeResults.QrcodeErrorCode#ERROR_INVALID_ARGUMENT} instead of being
+     * silently copied. The caller's {@code position()} and {@code limit()} are never modified.
+     *
+     * @param pixels The direct pixel buffer; readable bytes start at {@code pixels.position()}.
+     * @param format The pixel format.
+     * @param width  The image width.
+     * @param height The image height.
+     * @return The detection results.
+     */
+    public QrcodeResults detectQRCodeSync(ByteBuffer pixels, PixelFormat format, int width, int height) {
+        return detectQRCodeSync(pixels, format, width, height, 0);
+    }
+
+    /**
+     * Decodes raw pixels from a direct {@link ByteBuffer} with an optional gap between rows.
+     * <p>
+     * Zero-copy: the native decoder reads the buffer in place. The buffer must be direct, expose at
+     * least {@code max(stride, width * bytesPerPixel)} bytes per row for {@code height} rows, and
+     * must not be mutated concurrently. The caller's {@code position()} and {@code limit()} are
+     * never modified.
+     *
+     * @param pixels The direct pixel buffer; readable bytes start at {@code pixels.position()}.
+     * @param format The pixel format.
+     * @param width  The image width.
+     * @param height The image height.
+     * @param stride Distance in bytes between row starts, or 0 for tightly packed rows.
+     * @return The detection results.
+     */
+    public QrcodeResults detectQRCodeSync(ByteBuffer pixels, PixelFormat format, int width, int height, int stride) {
+        DirectPixelBufferLayout layout = validateDirectPixelBuffer(pixels, format, width, height, stride);
+        if (layout == null) {
+            logInvalidDirectBuffer("detectQRCodeSync(ByteBuffer)", pixels);
+            return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT);
+        }
+        return runNativeDecode("detectQRCodeSync(ByteBuffer)",
+                handle -> bridge.detectAndDecodePixels(handle, pixels, format.nativeValue(), width, height, stride,
+                        layout.offset, layout.length));
+    }
+
+    /**
+     * Detects and decodes a QR code from a direct {@link ByteBuffer} asynchronously using
+     * {@link InputOwnership#BORROW}.
+     * <p>
+     * The buffer's position/limit are snapshotted at submission; the caller must keep the pixel
+     * bytes unchanged until {@code callback} is invoked.
+     *
+     * @param pixels   The direct pixel buffer.
+     * @param format   The pixel format.
+     * @param width    The image width.
+     * @param height   The image height.
+     * @param callback The callback to receive the results.
+     */
+    public void detectQRCode(ByteBuffer pixels, PixelFormat format, int width, int height, QrcodeCallback callback) {
+        detectQRCode(pixels, format, width, height, 0, InputOwnership.BORROW, callback);
+    }
+
+    /**
+     * Detects and decodes a QR code from a direct {@link ByteBuffer} asynchronously using
+     * {@link InputOwnership#BORROW}.
+     * <p>
+     * The buffer's position/limit are snapshotted at submission; the caller must keep the pixel
+     * bytes unchanged until {@code callback} is invoked.
+     *
+     * @param pixels   The direct pixel buffer.
+     * @param format   The pixel format.
+     * @param width    The image width.
+     * @param height   The image height.
+     * @param stride   Distance in bytes between row starts, or 0 for tightly packed rows.
+     * @param callback The callback to receive the results.
+     */
+    public void detectQRCode(ByteBuffer pixels, PixelFormat format, int width, int height, int stride,
+                             QrcodeCallback callback) {
+        detectQRCode(pixels, format, width, height, stride, InputOwnership.BORROW, callback);
+    }
+
+    /**
+     * Decodes raw pixels from a direct {@link ByteBuffer} asynchronously with the specified buffer
+     * ownership policy.
+     * <p>
+     * {@code ownership == COPY} validates directness, layout, and the closed-handle state on the
+     * calling thread before allocating, then snapshots the active rows into a tightly packed byte
+     * array (stride padding stripped); the original buffer may be mutated immediately after this
+     * method returns. {@code ownership == BORROW} captures the buffer's position/limit at
+     * submission and reads the buffer in place on the worker thread; the caller must keep the
+     * pixel bytes unchanged until {@code callback} is invoked. In both modes the caller's
+     * {@code position()} and {@code limit()} are never modified.
+     *
+     * @param pixels    The direct pixel buffer; heap buffers are rejected.
+     * @param format    The pixel format.
+     * @param width     The image width.
+     * @param height    The image height.
+     * @param stride    Distance in bytes between row starts, or 0 for tightly packed rows.
+     * @param ownership Buffer ownership policy ({@link InputOwnership#BORROW} or {@link InputOwnership#COPY}).
+     * @param callback  The callback to receive the results.
+     */
+    public void detectQRCode(ByteBuffer pixels, PixelFormat format, int width, int height, int stride,
+                             InputOwnership ownership, QrcodeCallback callback) {
+        if (ownership == null) {
+            dispatchError(callback, QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT);
+            return;
+        }
+        DirectPixelBufferLayout layout = validateDirectPixelBuffer(pixels, format, width, height, stride);
+        if (layout == null) {
+            logInvalidDirectBuffer("detectQRCode(ByteBuffer)", pixels);
+            dispatchError(callback, QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT);
+            return;
+        }
+        if (nativeDetector.get() == 0L) {
+            logRoute.log(bridge, LogLevel.WARN, QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE, "detectQRCode",
+                    "detectQRCode(ByteBuffer): detector handle is invalid or already closed");
+            dispatchError(callback, QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE);
+            return;
+        }
+        if (ownership == InputOwnership.BORROW) {
+            // Freeze the view (position/limit) at submission without copying pixel bytes.
+            ByteBuffer frozenView = pixels.duplicate();
+            executeAsync(callback, () -> runNativeDecode("detectQRCode(ByteBuffer)",
+                    handle -> bridge.detectAndDecodePixels(handle, frozenView, format.nativeValue(), width, height,
+                            stride, layout.offset, layout.length)));
+            return;
+        }
+        byte[] snapshot = snapshotDirectPixelBuffer(pixels, format, width, height, stride);
+        if (snapshot == null) {
+            dispatchError(callback, QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT);
+            return;
+        }
+        executeAsync(callback, () -> detectQRCodeSync(snapshot, format, width, height, 0));
     }
 }

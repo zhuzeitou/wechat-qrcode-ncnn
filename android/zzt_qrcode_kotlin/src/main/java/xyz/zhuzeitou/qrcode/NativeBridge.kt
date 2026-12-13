@@ -1,5 +1,8 @@
 package xyz.zhuzeitou.qrcode
 
+import android.graphics.Bitmap
+import java.nio.ByteBuffer
+
 internal interface NativeBridge {
     fun createDetector(): Long
     fun createDetectorWithOptions(loggerHandle: Long, logFlags: Int): Long
@@ -22,6 +25,18 @@ internal interface NativeBridge {
         height: Int,
         stride: Int
     ): Long
+    fun detectAndDecodePixels(
+        nativeDetector: Long,
+        pixels: ByteBuffer,
+        format: Int,
+        width: Int,
+        height: Int,
+        stride: Int,
+        offset: Int,
+        length: Int
+    ): Long
+    fun detectAndDecodeBitmap(nativeDetector: Long, bitmap: Bitmap): Long
+    fun isNativeBitmapSupported(): Boolean
     fun releaseResult(nativeResult: Long)
     fun getResultSize(nativeResult: Long): Int
     fun getResultText(nativeResult: Long, index: Int): String?
@@ -71,6 +86,21 @@ internal object DefaultNativeBridge : NativeBridge {
         height: Int,
         stride: Int
     ): Long = NativeLib.detectAndDecodePixels(nativeDetector, pixels, format, width, height, stride)
+    override fun detectAndDecodePixels(
+        nativeDetector: Long,
+        pixels: ByteBuffer,
+        format: Int,
+        width: Int,
+        height: Int,
+        stride: Int,
+        offset: Int,
+        length: Int
+    ): Long = NativeLib.detectAndDecodePixels(
+        nativeDetector, pixels, format, width, height, stride, offset, length
+    )
+    override fun detectAndDecodeBitmap(nativeDetector: Long, bitmap: Bitmap): Long =
+        NativeLib.detectAndDecodeBitmap(nativeDetector, bitmap)
+    override fun isNativeBitmapSupported(): Boolean = NativeLib.isNativeBitmapSupported()
     override fun releaseResult(nativeResult: Long) = NativeLib.releaseResult(nativeResult)
     override fun getResultSize(nativeResult: Long): Int = NativeLib.getResultSize(nativeResult)
     override fun getResultText(nativeResult: Long, index: Int): String? =

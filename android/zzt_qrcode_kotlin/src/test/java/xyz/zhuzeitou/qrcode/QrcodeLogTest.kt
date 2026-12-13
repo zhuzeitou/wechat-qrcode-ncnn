@@ -1,5 +1,6 @@
 package xyz.zhuzeitou.qrcode
 
+import android.graphics.Bitmap
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -7,6 +8,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 import java.lang.reflect.Modifier
+import java.nio.ByteBuffer
 import java.util.ArrayDeque
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
@@ -257,6 +259,20 @@ class QrcodeLogTest {
         override fun detectAndDecodePixels(
             nativeDetector: Long, pixels: IntArray, format: Int, width: Int, height: Int, stride: Int
         ): Long = throw AssertionError("unexpected detectAndDecodePixels(IntArray)")
+        override fun detectAndDecodePixels(
+            nativeDetector: Long,
+            pixels: ByteBuffer,
+            format: Int,
+            width: Int,
+            height: Int,
+            stride: Int,
+            offset: Int,
+            length: Int
+        ): Long = throw AssertionError("unexpected detectAndDecodePixels(ByteBuffer)")
+        override fun detectAndDecodeBitmap(nativeDetector: Long, bitmap: Bitmap): Long =
+            throw AssertionError("unexpected detectAndDecodeBitmap")
+        override fun isNativeBitmapSupported(): Boolean =
+            throw AssertionError("unexpected isNativeBitmapSupported")
         override fun releaseResult(nativeResult: Long): Unit =
             throw AssertionError("unexpected releaseResult")
         override fun getResultSize(nativeResult: Long): Int =
@@ -281,7 +297,7 @@ class QrcodeLogTest {
     ) = QrcodeLogEvent(level, errorCode, operation, message, detectorId, resultId)
 
     @Test
-    fun nativeLibHasExact17NativeMethodsAnd2StaticCallbacksWithoutMangling() {
+    fun nativeLibHasExact20NativeMethodsAnd2StaticCallbacksWithoutMangling() {
         val clazz = Class.forName("xyz.zhuzeitou.qrcode.NativeLib", false, QrcodeLogTest::class.java.classLoader)
         val nonSynthetic = clazz.declaredMethods.filter { !it.isSynthetic }
         assertTrue(
@@ -305,6 +321,20 @@ class QrcodeLogTest {
                 listOf(java.lang.Long.TYPE, IntArray::class.java, Integer.TYPE, Integer.TYPE, Integer.TYPE, Integer.TYPE),
                 java.lang.Long.TYPE
             ),
+            MethodSignature(
+                "detectAndDecodePixels",
+                listOf(
+                    java.lang.Long.TYPE, ByteBuffer::class.java,
+                    Integer.TYPE, Integer.TYPE, Integer.TYPE, Integer.TYPE, Integer.TYPE, Integer.TYPE
+                ),
+                java.lang.Long.TYPE
+            ),
+            MethodSignature(
+                "detectAndDecodeBitmap",
+                listOf(java.lang.Long.TYPE, Bitmap::class.java),
+                java.lang.Long.TYPE
+            ),
+            MethodSignature("isNativeBitmapSupported", emptyList(), java.lang.Boolean.TYPE),
             MethodSignature("releaseResult", listOf(java.lang.Long.TYPE), Void.TYPE),
             MethodSignature("getResultSize", listOf(java.lang.Long.TYPE), Integer.TYPE),
             MethodSignature("getResultText", listOf(java.lang.Long.TYPE, Integer.TYPE), String::class.java),
@@ -322,7 +352,7 @@ class QrcodeLogTest {
         )
 
         val nativeMethods = nonSynthetic.filter { Modifier.isNative(it.modifiers) }
-        assertEquals(17, nativeMethods.size)
+        assertEquals(20, nativeMethods.size)
         nativeMethods.forEach { assertTrue("${it.name} must be static", Modifier.isStatic(it.modifiers)) }
         val actualNative = nativeMethods.map {
             MethodSignature(it.name, it.parameterTypes.toList(), it.returnType)

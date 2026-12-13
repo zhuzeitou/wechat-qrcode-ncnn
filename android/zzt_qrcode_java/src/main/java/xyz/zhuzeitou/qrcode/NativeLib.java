@@ -1,5 +1,9 @@
 package xyz.zhuzeitou.qrcode;
 
+import android.graphics.Bitmap;
+
+import java.nio.ByteBuffer;
+
 public class NativeLib {
     static {
         System.loadLibrary("zzt_qrcode_jni");
@@ -39,6 +43,9 @@ public class NativeLib {
     public static native long detectAndDecodeData(long nativeDetector, byte[] data);
     public static native long detectAndDecodePixels(long nativeDetector, byte[] pixels, int format, int width, int height, int stride);
     public static native long detectAndDecodePixels(long nativeDetector, int[] pixels, int format, int width, int height, int stride);
+    public static native long detectAndDecodePixels(long nativeDetector, ByteBuffer pixels, int format, int width, int height, int stride, int offset, int length);
+    public static native long detectAndDecodeBitmap(long nativeDetector, Bitmap bitmap);
+    public static native boolean isNativeBitmapSupported();
     public static native void releaseResult(long nativeResult);
     public static native int getResultSize(long nativeResult);
     public static native String getResultText(long nativeResult, int index);

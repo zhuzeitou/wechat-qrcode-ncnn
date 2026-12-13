@@ -1,9 +1,12 @@
 package xyz.zhuzeitou.qrcode;
 
+import android.graphics.Bitmap;
+
 import org.junit.Test;
 
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.nio.ByteBuffer;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -279,6 +282,22 @@ public class QrcodeLogTest {
         }
 
         @Override
+        public long detectAndDecodePixels(long nativeDetector, java.nio.ByteBuffer pixels, int format, int width,
+                                          int height, int stride, int offset, int length) {
+            throw new AssertionError("Unexpected detectAndDecodePixels(ByteBuffer)");
+        }
+
+        @Override
+        public long detectAndDecodeBitmap(long nativeDetector, android.graphics.Bitmap bitmap) {
+            throw new AssertionError("Unexpected detectAndDecodeBitmap");
+        }
+
+        @Override
+        public boolean isNativeBitmapSupported() {
+            return false;
+        }
+
+        @Override
         public void releaseResult(long nativeResult) {
             throw new AssertionError("Unexpected releaseResult");
         }
@@ -422,7 +441,7 @@ public class QrcodeLogTest {
     }
 
     @Test
-    public void nativeLibReflectionMatches17Plus2Contract() throws Exception {
+    public void nativeLibReflectionMatches20Plus2Contract() throws Exception {
         Class<?> cls = Class.forName("xyz.zhuzeitou.qrcode.NativeLib", false, QrcodeLogTest.class.getClassLoader());
         int nativeCount = 0;
         for (Method m : cls.getDeclaredMethods()) {
@@ -430,7 +449,7 @@ public class QrcodeLogTest {
                 nativeCount++;
             }
         }
-        assertEquals(17, nativeCount);
+        assertEquals(20, nativeCount);
 
         assertStaticMethod(cls, true, long.class, "createDetector");
         assertStaticMethod(cls, true, void.class, "releaseDetector", long.class);
@@ -438,6 +457,9 @@ public class QrcodeLogTest {
         assertStaticMethod(cls, true, long.class, "detectAndDecodeData", long.class, byte[].class);
         assertStaticMethod(cls, true, long.class, "detectAndDecodePixels", long.class, byte[].class, int.class, int.class, int.class, int.class);
         assertStaticMethod(cls, true, long.class, "detectAndDecodePixels", long.class, int[].class, int.class, int.class, int.class, int.class);
+        assertStaticMethod(cls, true, long.class, "detectAndDecodePixels", long.class, ByteBuffer.class, int.class, int.class, int.class, int.class, int.class, int.class);
+        assertStaticMethod(cls, true, long.class, "detectAndDecodeBitmap", long.class, Bitmap.class);
+        assertStaticMethod(cls, true, boolean.class, "isNativeBitmapSupported");
         assertStaticMethod(cls, true, void.class, "releaseResult", long.class);
         assertStaticMethod(cls, true, int.class, "getResultSize", long.class);
         assertStaticMethod(cls, true, String.class, "getResultText", long.class, int.class);

@@ -1,3 +1,4 @@
+import android.graphics.Bitmap;
 import android.os.Handler;
 import android.os.Looper;
 import xyz.zhuzeitou.qrcode.LogLevel;
@@ -12,7 +13,10 @@ import xyz.zhuzeitou.qrcode.QrcodeLogger;
 import xyz.zhuzeitou.qrcode.QrcodeResults;
 import xyz.zhuzeitou.qrcode.QrcodeResults.QrcodeErrorCode;
 
+import java.nio.Buffer;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -54,6 +58,7 @@ public final class AndroidJniIntegrationTest {
 
     private static final int HELLO_SIDE = (QR_V1_HELLO.length + 2 * QR_QUIET_ZONE) * QR_MODULE_SIZE;
     private static final byte[] HELLO_GRAY_PIXELS = renderGrayQrPixels(QR_V1_HELLO, QR_MODULE_SIZE, QR_QUIET_ZONE);
+    private static final byte[] HELLO_RGBA_PIXELS = renderRgbaQrPixels(QR_V1_HELLO, QR_MODULE_SIZE, QR_QUIET_ZONE);
 
     @FunctionalInterface
     private interface TestAction {
@@ -72,6 +77,9 @@ public final class AndroidJniIntegrationTest {
         runTest("postCloseBehaviorAndManagedRoute", AndroidJniIntegrationTest::testPostCloseBehaviorAndManagedRoute);
         runTest("reentrantCallbacksAndConcurrentClose", AndroidJniIntegrationTest::testReentrantCallbacksAndConcurrentClose);
         runTest("lastErrorNonPollution", AndroidJniIntegrationTest::testLastErrorNonPollution);
+        runTest("byteBufferZeroCopyPixels", AndroidJniIntegrationTest::testByteBufferZeroCopyPixels);
+        runTest("byteBufferValidationAndOwnership", AndroidJniIntegrationTest::testByteBufferValidationAndOwnership);
+        runTest("hostBitmapFallback", AndroidJniIntegrationTest::testHostBitmapFallback);
         runTest("mainThreadHandlerCancellation", AndroidJniIntegrationTest::testMainThreadHandlerCancellation);
 
         System.out.println("All AndroidJniIntegrationTest scenarios passed.");
@@ -799,6 +807,215 @@ public final class AndroidJniIntegrationTest {
         }
     }
 
+    private static void testByteBufferZeroCopyPixels() {
+        try (QrcodeDetector detector = new QrcodeDetector()) {
+            ByteBuffer gray = directBuffer(HELLO_GRAY_PIXELS);
+            byte[] grayBefore = snapshot(gray);
+            assertHello(detector.detectQRCodeSync(gray, QrcodeDetector.PixelFormat.GRAY,
+                    HELLO_SIDE, HELLO_SIDE), "contiguous GRAY ByteBuffer");
+            assertBufferUnchanged(gray, grayBefore, 0, HELLO_GRAY_PIXELS.length,
+                    "contiguous GRAY ByteBuffer");
+
+            int grayStride = HELLO_SIDE + 64;
+            ByteBuffer padded = directPadded(HELLO_GRAY_PIXELS, HELLO_SIDE, HELLO_SIDE, 1, grayStride);
+            byte[] paddedBefore = snapshot(padded);
+            assertHello(detector.detectQRCodeSync(padded, QrcodeDetector.PixelFormat.GRAY,
+                    HELLO_SIDE, HELLO_SIDE, grayStride), "padded GRAY ByteBuffer");
+            assertBufferUnchanged(padded, paddedBefore, 0, grayStride * HELLO_SIDE, "padded GRAY ByteBuffer");
+
+            ByteBuffer rgba = directBuffer(HELLO_RGBA_PIXELS);
+            byte[] rgbaBefore = snapshot(rgba);
+            assertHello(detector.detectQRCodeSync(rgba, QrcodeDetector.PixelFormat.RGBA,
+                    HELLO_SIDE, HELLO_SIDE), "RGBA ByteBuffer");
+            assertBufferUnchanged(rgba, rgbaBefore, 0, HELLO_RGBA_PIXELS.length, "RGBA ByteBuffer");
+
+            int prefix = 37;
+            ByteBuffer window = ByteBuffer.allocateDirect(prefix + HELLO_GRAY_PIXELS.length + 11);
+            fill(window, (byte) 0xA5);
+            window.position(prefix);
+            window.put(HELLO_GRAY_PIXELS);
+            window.limit(prefix + HELLO_GRAY_PIXELS.length);
+            window.position(prefix);
+            byte[] windowBefore = snapshot(window);
+            assertHello(detector.detectQRCodeSync(window, QrcodeDetector.PixelFormat.GRAY,
+                    HELLO_SIDE, HELLO_SIDE), "offset/limit GRAY ByteBuffer");
+            assertBufferUnchanged(window, windowBefore, prefix, prefix + HELLO_GRAY_PIXELS.length,
+                    "offset/limit GRAY ByteBuffer");
+
+            ByteBuffer base = ByteBuffer.allocateDirect(prefix + HELLO_GRAY_PIXELS.length + 5);
+            fill(base, (byte) 0x5A);
+            base.position(prefix);
+            base.put(HELLO_GRAY_PIXELS);
+            base.limit(prefix + HELLO_GRAY_PIXELS.length);
+            base.position(prefix);
+            byte[] baseBefore = snapshot(base);
+            ByteBuffer slice = base.slice();
+            byte[] sliceBefore = snapshot(slice);
+            assertHello(detector.detectQRCodeSync(slice, QrcodeDetector.PixelFormat.GRAY,
+                    HELLO_SIDE, HELLO_SIDE), "sliced GRAY ByteBuffer");
+            assertBufferUnchanged(slice, sliceBefore, 0, slice.capacity(), "sliced GRAY ByteBuffer");
+            assertBufferUnchanged(base, baseBefore, prefix, prefix + HELLO_GRAY_PIXELS.length,
+                    "sliced GRAY ByteBuffer backing");
+
+            ByteBuffer readOnly = directBuffer(HELLO_GRAY_PIXELS).asReadOnlyBuffer();
+            byte[] readOnlyBefore = snapshot(readOnly);
+            assertHello(detector.detectQRCodeSync(readOnly, QrcodeDetector.PixelFormat.GRAY,
+                    HELLO_SIDE, HELLO_SIDE), "read-only GRAY ByteBuffer");
+            assertBufferUnchanged(readOnly, readOnlyBefore, 0, HELLO_GRAY_PIXELS.length,
+                    "read-only GRAY ByteBuffer");
+        }
+    }
+
+    private static void testByteBufferValidationAndOwnership() throws Exception {
+        try (QrcodeDetector detector = new QrcodeDetector()) {
+            assertError(QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                    detector.detectQRCodeSync((ByteBuffer) null, QrcodeDetector.PixelFormat.GRAY,
+                            HELLO_SIDE, HELLO_SIDE), "null ByteBuffer");
+            assertError(QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                    detector.detectQRCodeSync(directBuffer(HELLO_GRAY_PIXELS), null,
+                            HELLO_SIDE, HELLO_SIDE), "null PixelFormat");
+
+            ByteBuffer heap = ByteBuffer.allocate(HELLO_GRAY_PIXELS.length);
+            heap.put(HELLO_GRAY_PIXELS);
+            heap.flip();
+            byte[] heapBefore = snapshot(heap);
+            assertError(QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                    detector.detectQRCodeSync(heap, QrcodeDetector.PixelFormat.GRAY,
+                            HELLO_SIDE, HELLO_SIDE), "heap ByteBuffer");
+            assertBufferUnchanged(heap, heapBefore, 0, HELLO_GRAY_PIXELS.length, "heap ByteBuffer");
+
+            ByteBuffer truncated = ByteBuffer.allocateDirect(HELLO_GRAY_PIXELS.length - 1);
+            assertError(QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                    detector.detectQRCodeSync(truncated, QrcodeDetector.PixelFormat.GRAY,
+                            HELLO_SIDE, HELLO_SIDE), "truncated ByteBuffer");
+
+            ByteBuffer exhausted = ByteBuffer.allocateDirect(HELLO_GRAY_PIXELS.length);
+            exhausted.position(exhausted.capacity());
+            assertError(QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                    detector.detectQRCodeSync(exhausted, QrcodeDetector.PixelFormat.GRAY,
+                            HELLO_SIDE, HELLO_SIDE), "exhausted ByteBuffer");
+
+            ByteBuffer gray = directBuffer(HELLO_GRAY_PIXELS);
+            byte[] grayBefore = snapshot(gray);
+            assertError(QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                    detector.detectQRCodeSync(gray, QrcodeDetector.PixelFormat.GRAY,
+                            HELLO_SIDE, HELLO_SIDE, HELLO_SIDE - 1), "stride below row bytes");
+            assertError(QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                    detector.detectQRCodeSync(gray, QrcodeDetector.PixelFormat.GRAY,
+                            HELLO_SIDE, HELLO_SIDE, -8), "negative stride");
+            assertError(QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                    detector.detectQRCodeSync(gray, QrcodeDetector.PixelFormat.GRAY,
+                            0, HELLO_SIDE), "zero width");
+            assertError(QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                    detector.detectQRCodeSync(gray, QrcodeDetector.PixelFormat.GRAY,
+                            HELLO_SIDE, -1), "negative height");
+            assertError(QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                    detector.detectQRCodeSync(gray, QrcodeDetector.PixelFormat.GRAY,
+                            HELLO_SIDE, HELLO_SIDE, HELLO_SIDE + 64), "stride exceeds packed buffer");
+            assertBufferUnchanged(gray, grayBefore, 0, HELLO_GRAY_PIXELS.length,
+                    "validated GRAY ByteBuffer");
+        }
+
+        QrcodeDetector closed = new QrcodeDetector();
+        closed.close();
+        ByteBuffer closedBuffer = directBuffer(HELLO_GRAY_PIXELS);
+        byte[] closedBefore = snapshot(closedBuffer);
+        assertError(QrcodeErrorCode.ERROR_INVALID_HANDLE,
+                closed.detectQRCodeSync(closedBuffer, QrcodeDetector.PixelFormat.GRAY,
+                        HELLO_SIDE, HELLO_SIDE), "closed detector ByteBuffer");
+        assertBufferUnchanged(closedBuffer, closedBefore, 0, HELLO_GRAY_PIXELS.length,
+                "closed detector ByteBuffer");
+
+        QrcodeDetector detector = new QrcodeDetector();
+        try {
+            int stride = HELLO_SIDE + 64;
+            ByteBuffer source = directPadded(HELLO_GRAY_PIXELS, HELLO_SIDE, HELLO_SIDE, 1, stride);
+            CountDownLatch latch = new CountDownLatch(1);
+            AtomicReference<QrcodeResults> copied = new AtomicReference<>();
+            detector.detectQRCode(source, QrcodeDetector.PixelFormat.GRAY, HELLO_SIDE, HELLO_SIDE,
+                    stride, QrcodeDetector.InputOwnership.COPY, results -> {
+                        copied.set(results);
+                        latch.countDown();
+                    });
+            assertEquals(0, source.position(), "COPY submission position");
+            assertEquals(stride * HELLO_SIDE, source.limit(), "COPY submission limit");
+            fill(source, (byte) 0x00);
+            assertTrue(latch.await(TIMEOUT_SECONDS, TimeUnit.SECONDS), "COPY callback completed");
+            assertHello(copied.get(), "COPY mutation safety");
+
+            int borrowPrefix = 19;
+            ByteBuffer borrowed = ByteBuffer.allocateDirect(borrowPrefix + HELLO_GRAY_PIXELS.length);
+            fill(borrowed, (byte) 0x00);
+            borrowed.position(borrowPrefix);
+            borrowed.put(HELLO_GRAY_PIXELS);
+            borrowed.limit(borrowPrefix + HELLO_GRAY_PIXELS.length);
+            borrowed.position(borrowPrefix);
+            CountDownLatch borrowLatch = new CountDownLatch(1);
+            AtomicReference<QrcodeResults> borrowedResult = new AtomicReference<>();
+            detector.detectQRCode(borrowed, QrcodeDetector.PixelFormat.GRAY, HELLO_SIDE, HELLO_SIDE,
+                    0, QrcodeDetector.InputOwnership.BORROW, results -> {
+                        borrowedResult.set(results);
+                        borrowLatch.countDown();
+                    });
+            assertEquals(borrowPrefix, borrowed.position(), "BORROW submission position");
+            assertEquals(borrowPrefix + HELLO_GRAY_PIXELS.length, borrowed.limit(),
+                    "BORROW submission limit");
+            borrowed.position(0);
+            borrowed.limit(0);
+            assertTrue(borrowLatch.await(TIMEOUT_SECONDS, TimeUnit.SECONDS), "BORROW callback completed");
+            assertHello(borrowedResult.get(), "BORROW frozen view");
+        } finally {
+            detector.close();
+        }
+
+        QrcodeDetector closedCopy = new QrcodeDetector();
+        closedCopy.close();
+        CountDownLatch closedLatch = new CountDownLatch(1);
+        AtomicReference<QrcodeResults> closedResult = new AtomicReference<>();
+        closedCopy.detectQRCode(directBuffer(HELLO_GRAY_PIXELS), QrcodeDetector.PixelFormat.GRAY,
+                HELLO_SIDE, HELLO_SIDE, 0, QrcodeDetector.InputOwnership.COPY, results -> {
+                    closedResult.set(results);
+                    closedLatch.countDown();
+                });
+        assertTrue(closedLatch.await(TIMEOUT_SECONDS, TimeUnit.SECONDS), "closed COPY callback completed");
+        assertError(QrcodeErrorCode.ERROR_INVALID_HANDLE, closedResult.get(), "closed COPY fail-closed");
+    }
+
+    private static void testHostBitmapFallback() {
+        try (QrcodeDetector detector = new QrcodeDetector()) {
+            FakeBitmap alpha = FakeBitmap.alpha8(HELLO_GRAY_PIXELS, HELLO_SIDE, HELLO_SIDE);
+            assertHello(detector.detectQRCodeSync(alpha), "ALPHA_8 bitmap");
+            assertEquals(1, alpha.copyPixelsCalls, "ALPHA_8 copyPixelsToBuffer calls");
+            assertEquals(0, alpha.getPixelsCalls, "ALPHA_8 getPixels calls");
+            assertBytesEqual(HELLO_GRAY_PIXELS, alpha.lastCopiedBytes, "ALPHA_8 copied bytes");
+
+            int argbRowBytes = HELLO_SIDE * 4 + 24;
+            FakeBitmap argb = FakeBitmap.argb8888(HELLO_RGBA_PIXELS, HELLO_SIDE, HELLO_SIDE, argbRowBytes);
+            assertHello(detector.detectQRCodeSync(argb), "ARGB_8888 bitmap");
+            assertEquals(1, argb.copyPixelsCalls, "ARGB_8888 copyPixelsToBuffer calls");
+            assertEquals(0, argb.getPixelsCalls, "ARGB_8888 getPixels calls");
+            assertBytesEqual(argb.bytes, argb.lastCopiedBytes, "ARGB_8888 copied bytes");
+
+            FakeBitmap rgb565 = FakeBitmap.rgb565(HELLO_RGBA_PIXELS, HELLO_SIDE, HELLO_SIDE);
+            assertHello(detector.detectQRCodeSync(rgb565), "RGB_565 bitmap");
+            assertEquals(0, rgb565.copyPixelsCalls, "RGB_565 copyPixelsToBuffer calls");
+            assertEquals(1, rgb565.getPixelsCalls, "RGB_565 getPixels calls");
+            assertIntsEqual(rgb565.argb, rgb565.lastGetPixels, "RGB_565 getPixels values");
+
+            FakeBitmap hardware = FakeBitmap.hardware(HELLO_SIDE, HELLO_SIDE);
+            assertError(QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                    detector.detectQRCodeSync(hardware), "HARDWARE bitmap");
+            assertEquals(0, hardware.copyPixelsCalls, "HARDWARE copyPixelsToBuffer calls");
+            assertEquals(0, hardware.getPixelsCalls, "HARDWARE getPixels calls");
+
+            FakeBitmap recycled = FakeBitmap.recycled();
+            assertError(QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                    detector.detectQRCodeSync(recycled), "recycled bitmap");
+            assertEquals(0, recycled.copyPixelsCalls, "recycled copyPixelsToBuffer calls");
+            assertEquals(0, recycled.getPixelsCalls, "recycled getPixels calls");
+        }
+    }
+
     private static byte[] renderGrayQrPixels(String[] matrix, int moduleSize, int quietZone) {
         int dim = matrix.length;
         int side = (dim + 2 * quietZone) * moduleSize;
@@ -813,6 +1030,209 @@ public final class AndroidJniIntegrationTest {
             }
         }
         return buffer;
+    }
+
+    private static byte[] renderRgbaQrPixels(String[] matrix, int moduleSize, int quietZone) {
+        int dim = matrix.length;
+        int side = (dim + 2 * quietZone) * moduleSize;
+        byte[] buffer = new byte[side * side * 4];
+        for (int y = 0; y < side; y++) {
+            int my = y / moduleSize - quietZone;
+            for (int x = 0; x < side; x++) {
+                int mx = x / moduleSize - quietZone;
+                boolean black = mx >= 0 && mx < dim && my >= 0 && my < dim && matrix[my].charAt(mx) == '#';
+                int index = (y * side + x) * 4;
+                byte value = black ? (byte) 0 : (byte) 0xFF;
+                buffer[index] = value;
+                buffer[index + 1] = value;
+                buffer[index + 2] = value;
+                buffer[index + 3] = (byte) 0xFF;
+            }
+        }
+        return buffer;
+    }
+
+    private static ByteBuffer directBuffer(byte[] packed) {
+        ByteBuffer buffer = ByteBuffer.allocateDirect(packed.length);
+        buffer.put(packed);
+        buffer.clear();
+        return buffer;
+    }
+
+    private static ByteBuffer directPadded(byte[] packed, int width, int height, int bytesPerPixel, int stride) {
+        ByteBuffer buffer = ByteBuffer.allocateDirect(stride * height);
+        int packedRowBytes = width * bytesPerPixel;
+        for (int row = 0; row < height; row++) {
+            buffer.position(row * stride);
+            buffer.put(packed, row * packedRowBytes, packedRowBytes);
+        }
+        buffer.clear();
+        return buffer;
+    }
+
+    private static void fill(ByteBuffer buffer, byte value) {
+        for (int i = 0; i < buffer.capacity(); i++) {
+            buffer.put(i, value);
+        }
+    }
+
+    private static byte[] snapshot(ByteBuffer buffer) {
+        ByteBuffer copy = buffer.duplicate();
+        copy.clear();
+        byte[] bytes = new byte[copy.remaining()];
+        copy.get(bytes);
+        return bytes;
+    }
+
+    private static void assertHello(QrcodeResults results, String message) {
+        assertNotNull(results, message + " results");
+        assertEquals(QrcodeErrorCode.OK, results.errorCode, message + " errorCode");
+        assertNotNull(results.qrcodeResults, message + " result array");
+        assertEquals(1, results.qrcodeResults.length, message + " result count");
+        assertEquals("HELLO", results.qrcodeResults[0].text, message + " text");
+    }
+
+    private static void assertError(QrcodeErrorCode expected, QrcodeResults results, String message) {
+        assertNotNull(results, message + " results");
+        assertEquals(expected, results.errorCode, message + " errorCode");
+    }
+
+    private static void assertBufferUnchanged(ByteBuffer buffer, byte[] expected, int expectedPosition,
+                                              int expectedLimit, String message) {
+        assertEquals(expectedPosition, buffer.position(), message + " position");
+        assertEquals(expectedLimit, buffer.limit(), message + " limit");
+        assertBytesEqual(expected, snapshot(buffer), message + " contents");
+    }
+
+    private static void assertBytesEqual(byte[] expected, byte[] actual, String message) {
+        if (!Arrays.equals(expected, actual)) {
+            throw new AssertionError(message + ": byte arrays differ");
+        }
+    }
+
+    private static void assertIntsEqual(int[] expected, int[] actual, String message) {
+        if (!Arrays.equals(expected, actual)) {
+            throw new AssertionError(message + ": int arrays differ");
+        }
+    }
+
+    private static final class FakeBitmap extends Bitmap {
+        private final Bitmap.Config config;
+        private final int width;
+        private final int height;
+        private final int rowBytes;
+        private final boolean recycled;
+        private final byte[] bytes;
+        private final int[] argb;
+
+        private int copyPixelsCalls;
+        private int getPixelsCalls;
+        private byte[] lastCopiedBytes;
+        private int[] lastGetPixels;
+
+        private FakeBitmap(Bitmap.Config config, int width, int height, int rowBytes, boolean recycled,
+                           byte[] bytes, int[] argb) {
+            this.config = config;
+            this.width = width;
+            this.height = height;
+            this.rowBytes = rowBytes;
+            this.recycled = recycled;
+            this.bytes = bytes;
+            this.argb = argb;
+        }
+
+        private static FakeBitmap alpha8(byte[] gray, int width, int height) {
+            return new FakeBitmap(Bitmap.Config.ALPHA_8, width, height, width, false, gray.clone(), null);
+        }
+
+        private static FakeBitmap argb8888(byte[] rgba, int width, int height, int rowBytes) {
+            byte[] backing = new byte[rowBytes * height];
+            int packedRowBytes = width * 4;
+            for (int row = 0; row < height; row++) {
+                System.arraycopy(rgba, row * packedRowBytes, backing, row * rowBytes, packedRowBytes);
+            }
+            return new FakeBitmap(Bitmap.Config.ARGB_8888, width, height, rowBytes, false, backing, null);
+        }
+
+        private static FakeBitmap rgb565(byte[] rgba, int width, int height) {
+            int[] argb = new int[width * height];
+            for (int i = 0; i < argb.length; i++) {
+                int r5 = ((rgba[i * 4] & 0xFF) >> 3) & 0x1F;
+                int g6 = ((rgba[i * 4 + 1] & 0xFF) >> 2) & 0x3F;
+                int b5 = ((rgba[i * 4 + 2] & 0xFF) >> 3) & 0x1F;
+                argb[i] = 0xFF000000
+                        | (((r5 << 3) | (r5 >> 2)) << 16)
+                        | (((g6 << 2) | (g6 >> 4)) << 8)
+                        | ((b5 << 3) | (b5 >> 2));
+            }
+            return new FakeBitmap(Bitmap.Config.RGB_565, width, height, width * 2, false, null, argb);
+        }
+
+        private static FakeBitmap hardware(int width, int height) {
+            return new FakeBitmap(Bitmap.Config.HARDWARE, width, height, width * 4, false, null, null);
+        }
+
+        private static FakeBitmap recycled() {
+            return new FakeBitmap(Bitmap.Config.ARGB_8888, 1, 1, 4, true, null, null);
+        }
+
+        @Override
+        public boolean isRecycled() {
+            return recycled;
+        }
+
+        @Override
+        public int getWidth() {
+            return width;
+        }
+
+        @Override
+        public int getHeight() {
+            return height;
+        }
+
+        @Override
+        public Bitmap.Config getConfig() {
+            return config;
+        }
+
+        @Override
+        public int getByteCount() {
+            return rowBytes * height;
+        }
+
+        @Override
+        public int getRowBytes() {
+            return rowBytes;
+        }
+
+        @Override
+        public void copyPixelsToBuffer(Buffer dst) {
+            copyPixelsCalls++;
+            if (!(dst instanceof ByteBuffer) || bytes == null) {
+                throw new IllegalStateException("unexpected copyPixelsToBuffer call");
+            }
+            ByteBuffer target = (ByteBuffer) dst;
+            if (target.remaining() < bytes.length) {
+                throw new IllegalArgumentException("destination too small");
+            }
+            target.put(bytes);
+            lastCopiedBytes = bytes.clone();
+        }
+
+        @Override
+        public void getPixels(int[] pixels, int offset, int stride, int x, int y, int width, int height) {
+            getPixelsCalls++;
+            if (argb == null) {
+                throw new IllegalStateException("unexpected getPixels call");
+            }
+            for (int row = 0; row < height; row++) {
+                for (int col = 0; col < width; col++) {
+                    pixels[offset + row * stride + col] = argb[(y + row) * this.width + (x + col)];
+                }
+            }
+            lastGetPixels = argb.clone();
+        }
     }
 
     private static QrcodeLogEvent findEvent(List<QrcodeLogEvent> events, LogLevel level, String operation) {

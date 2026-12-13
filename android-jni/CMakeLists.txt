@@ -3,6 +3,9 @@ set(CMAKE_C_STANDARD 11)
 add_library(zzt_qrcode_jni SHARED qrcode_jni.c)
 
 target_link_libraries(zzt_qrcode_jni PRIVATE zzt_qrcode)
+if (ANDROID)
+    target_link_libraries(zzt_qrcode_jni PRIVATE jnigraphics)
+endif ()
 
 # Only co-locate standalone source builds. Imported libraries are read-only inputs.
 get_target_property(_zzt_qrcode_is_imported zzt_qrcode IMPORTED)
