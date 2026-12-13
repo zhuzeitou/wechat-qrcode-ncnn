@@ -69,7 +69,7 @@ jobs:
           xcodebuild test -scheme ZZTQRCode -destination "platform=iOS Simulator,id=$SIM_UDID" \
             -derivedDataPath "$RUNNER_TEMP/DerivedData-sim" SWIFT_STRICT_CONCURRENCY=complete
 
-      - name: Test an external Swift package consumer
+      - name: Prepare external Swift package consumer
         timeout-minutes: 10
         run: |
           mkdir -p "$RUNNER_TEMP/consumer-smoke"
@@ -136,6 +136,7 @@ jobs:
           cat > Tests/ConsumerSmokeTests/ConsumerTests.swift <<'SWIFT'
           import ConsumerSmoke
           import CoreVideo
+          import UIKit
           import XCTest
           import ZZTQRCode
 
@@ -173,10 +174,36 @@ jobs:
               }
           }
           SWIFT
+
+      - name: Test external consumer on iOS Simulator
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/consumer-smoke"
           xcodebuild test -scheme ConsumerSmoke -destination "platform=iOS Simulator,id=$SIM_UDID" \
-            -derivedDataPath "$RUNNER_TEMP/DerivedData-consumer" SWIFT_STRICT_CONCURRENCY=complete
+            -derivedDataPath "$RUNNER_TEMP/DerivedData-consumer" SWIFT_STRICT_CONCURRENCY=complete \
+            2>&1 | tee "$RUNNER_TEMP/consumer-simulator.log"
+
+      - name: Build external consumer with Swift 6
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/consumer-smoke"
           if swift --version | grep -Eq 'Swift version ([6-9]|[1-9][0-9]+)\.'; then
             xcodebuild build -scheme ConsumerSmoke -destination 'generic/platform=iOS' \
               -derivedDataPath "$RUNNER_TEMP/DerivedData-consumer-swift6" CODE_SIGNING_ALLOWED=NO \
-              SWIFT_VERSION=6 SWIFT_STRICT_CONCURRENCY=complete SWIFT_TREAT_WARNINGS_AS_ERRORS=YES
+              SWIFT_VERSION=6 SWIFT_STRICT_CONCURRENCY=complete SWIFT_TREAT_WARNINGS_AS_ERRORS=YES \
+              2>&1 | tee "$RUNNER_TEMP/consumer-swift6.log"
           fi
+
+      - name: Annotate consumer failures
+        if: failure()
+        run: |
+          for log in "$RUNNER_TEMP"/consumer-*.log; do
+            test -f "$log" || continue
+            awk '/error:|Test Case .*failed|Testing failed|The following build commands failed/ {
+              gsub(/%/, "%25"); gsub(/\r/, "%0D")
+              print "::error title=Swift consumer::" $0
+              if (++count == 8) exit
+            }' "$log"
+          done
