@@ -24,6 +24,7 @@ struct Options {
     std::string scenario = "all", path, json;
     bool data = false, smoke = false, include4k = false;
     int width = 0, height = 0, stride = 0, warmup = 5, iterations = 30, format = -1;
+    int row_order = -1;
 };
 
 Options parse(int argc, char** argv) {
@@ -61,6 +62,11 @@ Options parse(int argc, char** argv) {
             auto it = std::find(std::begin(formats), std::end(formats), s);
             if (it == std::end(formats)) throw std::invalid_argument("unknown format: " + s);
             o.format = static_cast<int>(it - formats);
+        } else if (arg == "--row-order") {
+            auto s = value();
+            if (s == "top-down") o.row_order = ZZT_QRCODE_ROW_ORDER_TOP_DOWN;
+            else if (s == "bottom-up") o.row_order = ZZT_QRCODE_ROW_ORDER_BOTTOM_UP;
+            else throw std::invalid_argument("unknown row order: " + s);
         } else throw std::invalid_argument("unknown option: " + arg);
     }
     if (o.smoke) {
@@ -75,6 +81,7 @@ struct Case {
     int width, height;
     Format format;
     int stride = 0, expected = 1;
+    int row_order = ZZT_QRCODE_ROW_ORDER_TOP_DOWN;
 };
 
 std::vector<Case> scenarios(const Options& o) {
@@ -87,7 +94,10 @@ std::vector<Case> scenarios(const Options& o) {
         {"720p_bgra_packed_single",1280,720,ZZT_QRCODE_PIXEL_BGRA},
         {"1080p_gray_packed_none",1920,1080,gray,0,0}, {"1080p_gray_packed_single",1920,1080,gray},
         {"1080p_gray_padded_single",1920,1080,gray,1984}, {"1080p_rgb_packed_single",1920,1080,ZZT_QRCODE_PIXEL_RGB},
-        {"1080p_rgba_packed_single",1920,1080,rgba}, {"1080p_gray_packed_multi",1920,1080,gray,0,2},
+        {"1080p_rgba_packed_single",1920,1080,rgba},
+        {"1080p_rgba_bottomup_single",1920,1080,rgba,0,1,ZZT_QRCODE_ROW_ORDER_BOTTOM_UP},
+        {"1080p_gray_bottomup_single",1920,1080,gray,0,1,ZZT_QRCODE_ROW_ORDER_BOTTOM_UP},
+        {"1080p_gray_packed_multi",1920,1080,gray,0,2},
         {"1080p_gray_packed_small",1920,1080,gray}, {"1080p_gray_packed_lowcontrast",1920,1080,gray}
     };
     if (o.smoke) return {all[0], all[1]};
@@ -97,7 +107,8 @@ std::vector<Case> scenarios(const Options& o) {
         const auto row = int64_t(o.width) * bytes_per_pixel(format);
         if (std::min(o.width, o.height) < 29 || row > INT_MAX || (o.stride && o.stride < row))
             throw std::invalid_argument("custom canvas requires width and height >= 29 and a valid stride");
-        return {{"custom_"s + formats[format], o.width, o.height, format, o.stride}};
+        const int row_order = o.row_order < 0 ? ZZT_QRCODE_ROW_ORDER_TOP_DOWN : o.row_order;
+        return {{"custom_"s + formats[format], o.width, o.height, format, o.stride, 1, row_order}};
     }
     if (o.include4k) {
         all.push_back({"4k_gray_packed_none",3840,2160,gray,0,0});
@@ -105,7 +116,8 @@ std::vector<Case> scenarios(const Options& o) {
         all.push_back({"4k_rgba_packed_single",3840,2160,rgba});
     }
     all.erase(std::remove_if(all.begin(), all.end(), [&](const Case& c) {
-        return (o.format >= 0 && c.format != o.format) || (o.scenario != "all" && c.name != o.scenario);
+        return (o.format >= 0 && c.format != o.format) || (o.row_order >= 0 && c.row_order != o.row_order) ||
+               (o.scenario != "all" && c.name != o.scenario);
     }), all.end());
     if (all.empty()) throw std::invalid_argument("no matching scenarios");
     return all;
@@ -120,7 +132,8 @@ std::vector<unsigned char> render(const Case& c) {
     auto draw = [&](const char* const* qr, int dim, int cx) {
         int half = (dim + 8) * module / 2;
         render_qr_onto_canvas(pixels, c.width, c.height, step, c.format, qr, dim, cx - half,
-                              c.height / 2 - half, module, 4, false, c.name == "1080p_gray_packed_lowcontrast");
+                              c.height / 2 - half, module, 4, false, c.name == "1080p_gray_packed_lowcontrast",
+                              c.row_order == ZZT_QRCODE_ROW_ORDER_BOTTOM_UP);
     };
     draw(kQrV1Hello, 21, c.width / (c.expected == 2 ? 4 : 2));
     if (c.expected == 2) draw(kQrV2Test, 25, c.width * 3 / 4);
@@ -203,8 +216,11 @@ void benchmark(const Case& c, const Options& o, std::ostream& out) {
     const double init = elapsed(start);
     auto decode = [&]() {
         zzt_qrcode_result_h result = nullptr;
-        if (c.width) check(zzt_qrcode_detect_and_decode_pixels(run.detector, bytes.data(), c.format,
-                                                                c.width, c.height, c.stride, &result));
+        if (c.width && c.row_order == ZZT_QRCODE_ROW_ORDER_BOTTOM_UP)
+            check(zzt_qrcode_detect_and_decode_pixels_ex(run.detector, bytes.data(), c.format, c.width, c.height,
+                                                         c.stride, ZZT_QRCODE_ROW_ORDER_BOTTOM_UP, &result));
+        else if (c.width) check(zzt_qrcode_detect_and_decode_pixels(run.detector, bytes.data(), c.format,
+                                                                    c.width, c.height, c.stride, &result));
         else if (o.data) check(zzt_qrcode_detect_and_decode_data(run.detector, bytes.data(), int(size), &result));
         else check(zzt_qrcode_detect_and_decode_path_u8(run.detector, reinterpret_cast<const char8_t*>(o.path.c_str()), &result));
         int count = 0;
@@ -232,7 +248,9 @@ void benchmark(const Case& c, const Options& o, std::ostream& out) {
     std::sort(samples.begin(), samples.end());
     const double mean = std::accumulate(samples.begin(), samples.end(), 0.0) / samples.size();
     auto percentile = [&](double p) { return samples[size_t(std::ceil(samples.size() * p)) - 1]; };
-    out << std::fixed << std::setprecision(6) << "{\"scenario\":\"" << c.name << "\",\"input_bytes\":" << size
+    out << std::fixed << std::setprecision(6) << "{\"scenario\":\"" << c.name << "\",\"row_order\":\""
+        << (c.row_order == ZZT_QRCODE_ROW_ORDER_BOTTOM_UP ? "bottom-up" : "top-down")
+        << "\",\"input_bytes\":" << size
         << ",\"iterations\":" << o.iterations << ",\"detector_init_ms\":" << init << ",\"cold_first_ms\":" << cold
         << ",\"p50_ms\":" << percentile(.50) << ",\"p95_ms\":" << percentile(.95) << ",\"mean_ms\":" << mean
         << ",\"min_ms\":" << samples.front() << ",\"max_ms\":" << samples.back() << ",\"fps\":" << 1000 / mean

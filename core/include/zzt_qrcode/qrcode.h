@@ -53,6 +53,12 @@ typedef enum {
     ZZT_QRCODE_PIXEL_ABGR = 6   // 4 channels ABGR
 } zzt_qrcode_pixel_format_t;
 
+/** Which image row is stored at the start of the pixel buffer. */
+typedef enum {
+    ZZT_QRCODE_ROW_ORDER_TOP_DOWN = 0,
+    ZZT_QRCODE_ROW_ORDER_BOTTOM_UP = 1
+} zzt_qrcode_row_order_t;
+
 /**
  * Error code enum
  */
@@ -202,10 +208,10 @@ ZZT_QRCODE_API zzt_qrcode_error_t zzt_qrcode_detect_and_decode_path_u16(zzt_qrco
                                                                       zzt_qrcode_result_h *out_result);
 
 /**
- * Process raw pixel data directly.
+ * Process top-down pixels. Equivalent to pixels_ex with ZZT_QRCODE_ROW_ORDER_TOP_DOWN.
  * @param detector Detector handle.
- * @param pixels Pixel data pointer. The data will be automatically converted to grayscale for processing.
- * @param format Pixel format, supports GRAY/RGB/BGR/RGBA/BGRA.
+ * @param pixels Borrowed read-only data. Keep valid and unchanged until this call returns.
+ * @param format Pixel format, supports GRAY/RGB/BGR/RGBA/BGRA/ARGB/ABGR.
  * @param width Image width (pixels).
  * @param height Image height (pixels).
  * @param stride Image row stride (bytes). If 0, it is automatically calculated based on width and format.
@@ -219,6 +225,18 @@ ZZT_QRCODE_API zzt_qrcode_error_t zzt_qrcode_detect_and_decode_pixels(zzt_qrcode
                                                                     zzt_qrcode_pixel_format_t format, int width,
                                                                     int height, int stride,
                                                                     zzt_qrcode_result_h *out_result);
+
+/**
+ * Process pixels in either row order. pixels always points to the start of the
+ * buffer. Keep it valid and unchanged until this synchronous call returns.
+ * stride is non-negative, in bytes; zero means tightly packed rows. Padding
+ * after the last row is not required. Points use top-left image coordinates
+ * regardless of row order. Release a successful result with zzt_qrcode_release_result.
+ * Unknown row orders return ZZT_QRCODE_ERROR_INVALID_ARGUMENT.
+ */
+ZZT_QRCODE_API zzt_qrcode_error_t zzt_qrcode_detect_and_decode_pixels_ex(
+        zzt_qrcode_detector_h detector, const unsigned char *pixels, zzt_qrcode_pixel_format_t format,
+        int width, int height, int stride, zzt_qrcode_row_order_t row_order, zzt_qrcode_result_h *out_result);
 
 /**
  * Release the result list instance.

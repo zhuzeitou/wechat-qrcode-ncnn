@@ -10,10 +10,14 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 #include "zzt_qrcode/qrcode.h"
@@ -941,6 +945,363 @@ int test_qrcode_variants_and_scaling() {
     return 0;
 }
 
+
+struct QrProbe {
+    int count = -1;
+    std::vector<std::string> texts;
+    std::vector<std::vector<float>> points;
+};
+
+int probe_qr_result(zzt_qrcode_result_h result, QrProbe &probe) {
+    if (result == nullptr) return 1;
+    if (zzt_qrcode_get_result_size(result, &probe.count) != ZZT_QRCODE_OK) return 1;
+    for (int index = 0; index < probe.count; ++index) {
+        int text_len = 0;
+        if (zzt_qrcode_get_result_text(result, index, nullptr, &text_len) != ZZT_QRCODE_OK || text_len <= 0) return 1;
+        std::string text(static_cast<size_t>(text_len), '\0');
+        if (zzt_qrcode_get_result_text(result, index, text.data(), &text_len) != ZZT_QRCODE_OK) return 1;
+        while (!text.empty() && text.back() == '\0') text.pop_back();
+        int points_len = 0;
+        if (zzt_qrcode_get_result_points(result, index, nullptr, &points_len) != ZZT_QRCODE_OK || points_len <= 0) return 1;
+        std::vector<float> points(static_cast<size_t>(points_len), -1.0f);
+        if (zzt_qrcode_get_result_points(result, index, points.data(), &points_len) != ZZT_QRCODE_OK) return 1;
+        probe.texts.push_back(std::move(text));
+        probe.points.push_back(std::move(points));
+    }
+    return 0;
+}
+
+int verify_decoded_qr(zzt_qrcode_result_h result, const char *expected_text,
+                      const std::vector<float> *expected_points, const char *label,
+                      bool require_top_down_y = false) {
+    QrProbe probe;
+    if (probe_qr_result(result, probe) != 0) {
+        std::cerr << "FAIL: " << label << " result probe\n";
+        return 1;
+    }
+    if (probe.count != 1) {
+        std::cerr << "FAIL: " << label << " count " << probe.count << "\n";
+        return 1;
+    }
+    if (probe.texts[0] != expected_text) {
+        std::cerr << "FAIL: " << label << " text '" << probe.texts[0] << "'\n";
+        return 1;
+    }
+    if (expected_points != nullptr) {
+        if (probe.points[0].size() != expected_points->size()) {
+            std::cerr << "FAIL: " << label << " point count " << probe.points[0].size() << "\n";
+            return 1;
+        }
+        for (size_t index = 0; index + 1 < probe.points[0].size(); index += 2) {
+            if (!point_near(probe.points[0][index], probe.points[0][index + 1],
+                            (*expected_points)[index], (*expected_points)[index + 1], 2.0f)) {
+                std::cerr << "FAIL: " << label << " point[" << index / 2 << "] mismatch\n";
+                return 1;
+            }
+            if (require_top_down_y && probe.points[0][index + 1] >= 140.0f) {
+                std::cerr << "FAIL: " << label << " point y is not top-down normalized\n";
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+size_t os_page_size() {
+#ifdef _WIN32
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#else
+    const long size = sysconf(_SC_PAGESIZE);
+    return size > 0 ? static_cast<size_t>(size) : 4096;
+#endif
+}
+
+// Maps `source` as a read-only OS page whose last pixel is flush against a
+// PROT_NONE guard page, so any stray write or over-read faults immediately.
+struct GuardedReadOnlyCanvas {
+    unsigned char *data = nullptr;
+    size_t bytes = 0;
+    size_t read_only = 0;
+    void *mapping = nullptr;
+    size_t mapped = 0;
+
+    GuardedReadOnlyCanvas() = default;
+    GuardedReadOnlyCanvas(const GuardedReadOnlyCanvas &) = delete;
+    GuardedReadOnlyCanvas &operator=(const GuardedReadOnlyCanvas &) = delete;
+    ~GuardedReadOnlyCanvas() { release(); }
+
+    bool create(const std::vector<unsigned char> &source) {
+        bytes = source.size();
+        const size_t page = os_page_size();
+        read_only = ((bytes + page - 1) / page) * page;
+        mapped = read_only + page;
+#ifdef _WIN32
+        mapping = VirtualAlloc(nullptr, mapped, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (mapping == nullptr) return false;
+#else
+        mapping = mmap(nullptr, mapped, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mapping == MAP_FAILED) {
+            mapping = nullptr;
+            return false;
+        }
+#endif
+        data = static_cast<unsigned char *>(mapping) + (read_only - bytes);
+        std::memcpy(data, source.data(), bytes);
+#ifdef _WIN32
+        DWORD old = 0;
+        if (!VirtualProtect(mapping, read_only, PAGE_READONLY, &old)) return false;
+        return VirtualProtect(static_cast<unsigned char *>(mapping) + read_only, page, PAGE_NOACCESS, &old) != 0;
+#else
+        if (mprotect(mapping, read_only, PROT_READ) != 0) return false;
+        return mprotect(static_cast<unsigned char *>(mapping) + read_only, page, PROT_NONE) == 0;
+#endif
+    }
+
+    void release() {
+        if (mapping == nullptr) return;
+#ifdef _WIN32
+        VirtualFree(mapping, 0, MEM_RELEASE);
+#else
+        munmap(mapping, mapped);
+#endif
+        mapping = nullptr;
+        data = nullptr;
+    }
+};
+
+struct ReentrantDecodeJob {
+    zzt_qrcode_detector_h detector = nullptr;
+    const unsigned char *pixels = nullptr;
+    zzt_qrcode_pixel_format_t format = ZZT_QRCODE_PIXEL_GRAY;
+    int width = 0;
+    int height = 0;
+    int stride = 0;
+    std::atomic<int> invocations{0};
+    zzt_qrcode_error_t inner_error = ZZT_QRCODE_ERROR_INTERNAL;
+    int inner_count = -1;
+    bool inner_text_ok = false;
+};
+
+void ZZT_QRCODE_CALLBACK reentrant_decode_log(const zzt_qrcode_log_event_t *event, void *user_data) {
+    if (event == nullptr || user_data == nullptr) return;
+    ReentrantDecodeJob *job = static_cast<ReentrantDecodeJob *>(user_data);
+    if (job->invocations.fetch_add(1) != 0) return;
+    zzt_qrcode_result_h inner = nullptr;
+    job->inner_error = zzt_qrcode_detect_and_decode_pixels_ex(
+            job->detector, job->pixels, job->format, job->width, job->height, job->stride,
+            ZZT_QRCODE_ROW_ORDER_BOTTOM_UP, &inner);
+    QrProbe probe;
+    if (job->inner_error == ZZT_QRCODE_OK && probe_qr_result(inner, probe) == 0) {
+        job->inner_count = probe.count;
+        job->inner_text_ok = probe.count == 1 && probe.texts[0] == "ZZT-QRCODE-V2-TEST-001";
+    }
+    if (inner != nullptr) zzt_qrcode_release_result(inner);
+}
+
+int test_gray8_zero_copy_and_immutability() {
+    zzt_qrcode_detector_h detector = zzt_qrcode_create_detector();
+    EXPECT_TRUE(detector != nullptr, "create zero-copy gray detector");
+
+    constexpr int kWidth = 320;
+    constexpr int kHeight = 240;
+    constexpr int kModule = 5;
+    constexpr int kQuiet = 4;
+    constexpr int kOffsetX = 24;
+    constexpr int kOffsetY = 20;
+
+    std::vector<unsigned char> packed(static_cast<size_t>(kWidth) * kHeight, 0xFF);
+    render_qr_onto_canvas(packed, kWidth, kHeight, kWidth, ZZT_QRCODE_PIXEL_GRAY, kQrV1Hello, 21,
+                          kOffsetX, kOffsetY, kModule, kQuiet);
+
+    GuardedReadOnlyCanvas read_only;
+    EXPECT_TRUE(read_only.create(packed), "map packed gray canvas as read-only with guard page");
+
+    zzt_qrcode_result_h result = nullptr;
+    EXPECT_EQ(zzt_qrcode_detect_and_decode_pixels(detector, read_only.data, ZZT_QRCODE_PIXEL_GRAY,
+                                                  kWidth, kHeight, 0, &result),
+              ZZT_QRCODE_OK, "decode packed read-only gray via zero-copy fast path");
+    QrProbe reference;
+    EXPECT_EQ(probe_qr_result(result, reference), 0, "probe packed read-only result");
+    EXPECT_EQ(reference.count, 1, "packed read-only count == 1");
+    EXPECT_TRUE(reference.texts[0] == "HELLO", "packed read-only text == HELLO");
+    EXPECT_EQ(reference.points[0].size(), static_cast<size_t>(6), "packed read-only has 3 points");
+    {
+        const float near_c = (static_cast<float>(kQuiet) + 3.5f) * static_cast<float>(kModule);
+        const float far_c = (static_cast<float>(kQuiet) + 17.5f) * static_cast<float>(kModule);
+        const float tolerance = 1.5f * static_cast<float>(kModule);
+        EXPECT_TRUE(point_near(reference.points[0][0], reference.points[0][1],
+                               static_cast<float>(kOffsetX) + near_c, static_cast<float>(kOffsetY) + far_c, tolerance),
+                    "read-only V1 point[0] is bottomLeft");
+        EXPECT_TRUE(point_near(reference.points[0][2], reference.points[0][3],
+                               static_cast<float>(kOffsetX) + near_c, static_cast<float>(kOffsetY) + near_c, tolerance),
+                    "read-only V1 point[1] is topLeft");
+        EXPECT_TRUE(point_near(reference.points[0][4], reference.points[0][5],
+                               static_cast<float>(kOffsetX) + far_c, static_cast<float>(kOffsetY) + near_c, tolerance),
+                    "read-only V1 point[2] is topRight");
+    }
+    EXPECT_EQ(zzt_qrcode_release_result(result), ZZT_QRCODE_OK, "release packed read-only result");
+
+    result = nullptr;
+    EXPECT_EQ(zzt_qrcode_detect_and_decode_pixels_ex(detector, read_only.data, ZZT_QRCODE_PIXEL_GRAY,
+                                                     kWidth, kHeight, kWidth, ZZT_QRCODE_ROW_ORDER_TOP_DOWN, &result),
+              ZZT_QRCODE_OK, "decode packed read-only gray with explicit stride");
+    EXPECT_EQ(verify_decoded_qr(result, "HELLO", &reference.points[0], "explicit packed read-only"), 0,
+              "explicit stride read-only match");
+    EXPECT_EQ(zzt_qrcode_release_result(result), ZZT_QRCODE_OK, "release explicit packed read-only result");
+
+    // Strided gray: the final active row ends exactly at the buffer end, with
+    // the guard page immediately behind it (no trailing padding allowed).
+    const int strided_stride = kWidth + 64;
+    std::vector<unsigned char> strided(static_cast<size_t>(strided_stride) * (kHeight - 1) + kWidth, 0xFF);
+    render_qr_onto_canvas(strided, kWidth, kHeight, strided_stride, ZZT_QRCODE_PIXEL_GRAY, kQrV1Hello, 21,
+                          kOffsetX, kOffsetY, kModule, kQuiet);
+    const std::vector<unsigned char> strided_before = strided;
+
+    GuardedReadOnlyCanvas guarded_strided;
+    EXPECT_TRUE(guarded_strided.create(strided), "map strided gray canvas as read-only with guard page");
+    result = nullptr;
+    EXPECT_EQ(zzt_qrcode_detect_and_decode_pixels_ex(detector, guarded_strided.data, ZZT_QRCODE_PIXEL_GRAY,
+                                                     kWidth, kHeight, strided_stride,
+                                                     ZZT_QRCODE_ROW_ORDER_TOP_DOWN, &result),
+              ZZT_QRCODE_OK, "decode guarded strided gray without last-row padding");
+    EXPECT_EQ(verify_decoded_qr(result, "HELLO", &reference.points[0], "guarded strided"), 0,
+              "guarded strided decode match");
+    EXPECT_EQ(zzt_qrcode_release_result(result), ZZT_QRCODE_OK, "release guarded strided result");
+
+    result = nullptr;
+    EXPECT_EQ(zzt_qrcode_detect_and_decode_pixels(detector, strided.data(), ZZT_QRCODE_PIXEL_GRAY,
+                                                  kWidth, kHeight, strided_stride, &result),
+              ZZT_QRCODE_OK, "decode strided gray in writable memory");
+    EXPECT_EQ(verify_decoded_qr(result, "HELLO", &reference.points[0], "strided writable"), 0,
+              "strided writable decode match");
+    EXPECT_EQ(zzt_qrcode_release_result(result), ZZT_QRCODE_OK, "release strided writable result");
+    EXPECT_TRUE(std::memcmp(strided.data(), strided_before.data(), strided.size()) == 0,
+                "strided gray input unchanged by decode");
+
+    EXPECT_EQ(zzt_qrcode_release_detector(detector), ZZT_QRCODE_OK, "release zero-copy gray detector");
+    return 0;
+}
+
+int test_pixels_ex_row_order_and_reentrancy() {
+    zzt_qrcode_detector_h detector = zzt_qrcode_create_detector();
+    EXPECT_TRUE(detector != nullptr, "create row-order detector");
+
+    constexpr int kWidth = 320;
+    constexpr int kHeight = 240;
+    constexpr int kModule = 5;
+    constexpr int kQuiet = 4;
+    constexpr int kOffsetX = 24;
+    constexpr int kOffsetY = 20;
+
+    std::vector<unsigned char> top_down(static_cast<size_t>(kWidth) * kHeight, 0xFF);
+    render_qr_onto_canvas(top_down, kWidth, kHeight, kWidth, ZZT_QRCODE_PIXEL_GRAY, kQrV1Hello, 21,
+                          kOffsetX, kOffsetY, kModule, kQuiet);
+    zzt_qrcode_result_h result = nullptr;
+    EXPECT_EQ(zzt_qrcode_detect_and_decode_pixels_ex(detector, top_down.data(), ZZT_QRCODE_PIXEL_GRAY,
+                                                     kWidth, kHeight, 0, ZZT_QRCODE_ROW_ORDER_TOP_DOWN, &result),
+              ZZT_QRCODE_OK, "decode top-down reference QR");
+    QrProbe reference;
+    EXPECT_EQ(probe_qr_result(result, reference), 0, "probe top-down reference");
+    EXPECT_EQ(reference.count, 1, "top-down reference count == 1");
+    EXPECT_TRUE(reference.texts[0] == "HELLO", "top-down reference text == HELLO");
+    EXPECT_EQ(zzt_qrcode_release_result(result), ZZT_QRCODE_OK, "release top-down reference");
+
+    struct Layout {
+        zzt_qrcode_pixel_format_t format;
+        int padding;
+    };
+    const Layout layouts[] = {
+            {ZZT_QRCODE_PIXEL_GRAY, 0}, {ZZT_QRCODE_PIXEL_RGB, 0}, {ZZT_QRCODE_PIXEL_BGR, 0},
+            {ZZT_QRCODE_PIXEL_RGBA, 0}, {ZZT_QRCODE_PIXEL_BGRA, 0}, {ZZT_QRCODE_PIXEL_ARGB, 0},
+            {ZZT_QRCODE_PIXEL_ABGR, 0}, {ZZT_QRCODE_PIXEL_GRAY, 32}, {ZZT_QRCODE_PIXEL_RGBA, 24},
+    };
+    for (const Layout &layout : layouts) {
+        const int bpp = bytes_per_pixel(layout.format);
+        const int row_bytes = kWidth * bpp + layout.padding;
+        std::vector<unsigned char> buffer(static_cast<size_t>(row_bytes) * (kHeight - 1) +
+                                          static_cast<size_t>(kWidth) * bpp, 0xFF);
+        render_qr_onto_canvas(buffer, kWidth, kHeight, row_bytes, layout.format, kQrV1Hello, 21,
+                              kOffsetX, kOffsetY, kModule, kQuiet, false, false, true);
+        const std::vector<unsigned char> before = buffer;
+
+        result = nullptr;
+        EXPECT_EQ(zzt_qrcode_detect_and_decode_pixels_ex(detector, buffer.data(), layout.format,
+                                                         kWidth, kHeight, row_bytes,
+                                                         ZZT_QRCODE_ROW_ORDER_BOTTOM_UP, &result),
+                  ZZT_QRCODE_OK, "decode bottom-up QR for every pixel format");
+        EXPECT_EQ(verify_decoded_qr(result, "HELLO", &reference.points[0], "bottom-up layout", true), 0,
+                  "bottom-up layout decode and top-down normalization match");
+        EXPECT_EQ(zzt_qrcode_release_result(result), ZZT_QRCODE_OK, "release bottom-up layout result");
+        EXPECT_TRUE(std::memcmp(buffer.data(), before.data(), buffer.size()) == 0,
+                    "bottom-up input unchanged by decode");
+    }
+
+    zzt_qrcode_result_h invalid = reinterpret_cast<zzt_qrcode_result_h>(1);
+    EXPECT_EQ(zzt_qrcode_detect_and_decode_pixels_ex(detector, top_down.data(), ZZT_QRCODE_PIXEL_GRAY,
+                                                     kWidth, kHeight, 0,
+                                                     static_cast<zzt_qrcode_row_order_t>(-1), &invalid),
+              ZZT_QRCODE_ERROR_INVALID_ARGUMENT, "reject row_order -1");
+    EXPECT_TRUE(invalid == nullptr, "invalid row_order -1 clears out_result");
+    invalid = reinterpret_cast<zzt_qrcode_result_h>(1);
+    EXPECT_EQ(zzt_qrcode_detect_and_decode_pixels_ex(detector, top_down.data(), ZZT_QRCODE_PIXEL_GRAY,
+                                                     kWidth, kHeight, 0,
+                                                     static_cast<zzt_qrcode_row_order_t>(2), &invalid),
+              ZZT_QRCODE_ERROR_INVALID_ARGUMENT, "reject row_order 2");
+    EXPECT_TRUE(invalid == nullptr, "invalid row_order 2 clears out_result");
+    invalid = reinterpret_cast<zzt_qrcode_result_h>(1);
+    EXPECT_EQ(zzt_qrcode_detect_and_decode_pixels_ex(detector, top_down.data(), ZZT_QRCODE_PIXEL_GRAY,
+                                                     kWidth, kHeight, -1,
+                                                     ZZT_QRCODE_ROW_ORDER_TOP_DOWN, &invalid),
+              ZZT_QRCODE_ERROR_INVALID_ARGUMENT, "reject negative stride");
+    EXPECT_TRUE(invalid == nullptr, "negative stride clears out_result");
+
+    // Reentrant decode from a VERBOSE log callback on the same thread: the
+    // outer BGRA conversion owns the scratch buffer, so the nested RGBA decode
+    // must fall back safely and both results must stay correct.
+    std::vector<unsigned char> inner_canvas(static_cast<size_t>(kWidth) * kHeight * 4, 0xFF);
+    render_qr_onto_canvas(inner_canvas, kWidth, kHeight, kWidth * 4, ZZT_QRCODE_PIXEL_RGBA, kQrV2Test, 25,
+                          30, 15, kModule, kQuiet, false, false, true);
+    const int outer_stride = kWidth * 4 + 24;
+    std::vector<unsigned char> outer(static_cast<size_t>(outer_stride) * (kHeight - 1) +
+                                     static_cast<size_t>(kWidth) * 4, 0xFF);
+    render_qr_onto_canvas(outer, kWidth, kHeight, outer_stride, ZZT_QRCODE_PIXEL_BGRA, kQrV1Hello, 21,
+                          kOffsetX, kOffsetY, kModule, kQuiet, false, false, true);
+
+    ReentrantDecodeJob job;
+    job.detector = detector;
+    job.pixels = inner_canvas.data();
+    job.format = ZZT_QRCODE_PIXEL_RGBA;
+    job.width = kWidth;
+    job.height = kHeight;
+    job.stride = 0;
+    zzt_qrcode_log_sink_options_t sink = ZZT_QRCODE_LOG_SINK_OPTIONS_INIT;
+    sink.callback = reentrant_decode_log;
+    sink.user_data = &job;
+    sink.min_level = ZZT_QRCODE_LOG_LEVEL_VERBOSE;
+    zzt_qrcode_log_sink_id_t sink_id = 0;
+    EXPECT_EQ(zzt_qrcode_add_runtime_log_sink(&sink, &sink_id), ZZT_QRCODE_OK, "add reentrant decode sink");
+
+    result = nullptr;
+    const zzt_qrcode_error_t outer_error =
+            zzt_qrcode_detect_and_decode_pixels_ex(detector, outer.data(), ZZT_QRCODE_PIXEL_BGRA,
+                                                   kWidth, kHeight, outer_stride,
+                                                   ZZT_QRCODE_ROW_ORDER_BOTTOM_UP, &result);
+    EXPECT_EQ(zzt_qrcode_remove_runtime_log_sink(sink_id), ZZT_QRCODE_OK, "remove reentrant decode sink");
+    EXPECT_EQ(outer_error, ZZT_QRCODE_OK, "outer reentrant decode succeeds");
+    EXPECT_EQ(verify_decoded_qr(result, "HELLO", &reference.points[0], "outer reentrant", true), 0,
+              "outer reentrant decode matches reference");
+    EXPECT_EQ(zzt_qrcode_release_result(result), ZZT_QRCODE_OK, "release outer reentrant result");
+    EXPECT_TRUE(job.invocations.load() >= 1, "log sink observed outer decode events");
+    EXPECT_EQ(job.inner_error, ZZT_QRCODE_OK, "nested decode from log callback succeeds");
+    EXPECT_EQ(job.inner_count, 1, "nested decode count == 1");
+    EXPECT_TRUE(job.inner_text_ok, "nested decode text matches V2 payload");
+
+    EXPECT_EQ(zzt_qrcode_release_detector(detector), ZZT_QRCODE_OK, "release row-order detector");
+    return 0;
+}
+
 int test_remove_updates_snapshot() {
     Capture verbose, warn;
     zzt_qrcode_log_sink_id_t verbose_id = 0, warn_id = 0;
@@ -1223,6 +1584,8 @@ int main() {
     if (int result = test_unicode_paths()) return result;
     if (int result = test_real_qrcode_decode()) return result;
     if (int result = test_qrcode_variants_and_scaling()) return result;
+    if (int result = test_gray8_zero_copy_and_immutability()) return result;
+    if (int result = test_pixels_ex_row_order_and_reentrancy()) return result;
     if (int result = test_remove_updates_snapshot()) return result;
     if (int result = test_qrcode_logging_edge_cases()) return result;
     if (int result = test_handle_concurrency_and_null_fast_path()) return result;
