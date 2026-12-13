@@ -8,12 +8,20 @@ public final class QrcodeDetector: @unchecked Sendable {
     private let onEnqueue: (@Sendable () -> Void)?
 
     public convenience init() throws {
-        try self.init(bridge: DefaultNativeBridge.shared)
+        try self.init(options: QrcodeDetectorOptions())
     }
 
-    init(bridge: any NativeBridge, onEnqueue: (@Sendable () -> Void)? = nil) throws {
+    public convenience init(options: QrcodeDetectorOptions) throws {
+        try self.init(options: options, bridge: DefaultNativeBridge.shared)
+    }
+
+    init(options: QrcodeDetectorOptions = QrcodeDetectorOptions(), bridge: any NativeBridge,
+         onEnqueue: (@Sendable () -> Void)? = nil) throws {
         self.onEnqueue = onEnqueue
-        let (status, handle) = bridge.createDetector()
+        let borrowed = options.logger?.tryBorrowNativeHandle()
+        guard options.logger == nil || borrowed != nil else { throw QrcodeError.invalidHandle }
+        defer { options.logger?.endBorrowNativeHandle() }
+        let (status, handle) = bridge.createDetector(logger: borrowed, propagateToRuntime: options.propagateToRuntime)
         if let error = QrcodeError(nativeStatus: status) {
             if let handle { _ = bridge.releaseDetector(handle) }
             throw error

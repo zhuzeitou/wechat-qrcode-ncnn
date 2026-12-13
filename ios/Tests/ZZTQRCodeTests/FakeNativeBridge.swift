@@ -52,7 +52,8 @@ internal final class FakeNativeBridge: NativeBridge, @unchecked Sendable {
     private var activeResults: Set<NativeResultHandle> = []
     private var inFlightByDetector: [NativeDetectorHandle: Int] = [:]
 
-    private var _createDetectorCalls = 0
+    private let onCreateDetector: (@Sendable (NativeLoggerHandle?, Bool) -> Void)?
+    private var createOptions: [(logger: NativeLoggerHandle?, propagateToRuntime: Bool)] = []
     private var _releaseDetectorCalls = 0
     private var _detectDataCalls = 0
     private var _detectPathCalls = 0
@@ -86,6 +87,7 @@ internal final class FakeNativeBridge: NativeBridge, @unchecked Sendable {
         pointsFillStatus: Int32 = 0,
         pointsProbeSizeOverride: Int32? = nil,
         pointsFillSizeOverride: Int32? = nil,
+        onCreateDetector: (@Sendable (NativeLoggerHandle?, Bool) -> Void)? = nil,
         onDetect: (@Sendable (DetectionInput) -> Void)? = nil
     ) {
         self.createStatus = createStatus
@@ -103,10 +105,12 @@ internal final class FakeNativeBridge: NativeBridge, @unchecked Sendable {
         self.pointsFillStatus = pointsFillStatus
         self.pointsProbeSizeOverride = pointsProbeSizeOverride
         self.pointsFillSizeOverride = pointsFillSizeOverride
+        self.onCreateDetector = onCreateDetector
         self.onDetect = onDetect
     }
 
-    var createDetectorCalls: Int { withLock { _createDetectorCalls } }
+    var createDetectorCalls: Int { withLock { createOptions.count } }
+    var recordedCreateOptions: [(logger: NativeLoggerHandle?, propagateToRuntime: Bool)] { withLock { createOptions } }
     var releaseDetectorCalls: Int { withLock { _releaseDetectorCalls } }
     var detectDataCalls: Int { withLock { _detectDataCalls } }
     var detectPathCalls: Int { withLock { _detectPathCalls } }
@@ -127,9 +131,10 @@ internal final class FakeNativeBridge: NativeBridge, @unchecked Sendable {
     var invalidDetectorUses: Int { withLock { _invalidDetectorUses } }
     var recordedInputs: [DetectionInput] { withLock { _recordedInputs } }
 
-    func createDetector() -> (status: Int32, handle: NativeDetectorHandle?) {
-        withLock {
-            _createDetectorCalls += 1
+    func createDetector(logger: NativeLoggerHandle?, propagateToRuntime: Bool) -> (status: Int32, handle: NativeDetectorHandle?) {
+        withLock { createOptions.append((logger, propagateToRuntime)) }
+        onCreateDetector?(logger, propagateToRuntime)
+        return withLock {
             let shouldReturnHandle = !(nilDetector ?? (createStatus != 0))
             guard shouldReturnHandle else {
                 return (createStatus, nil)

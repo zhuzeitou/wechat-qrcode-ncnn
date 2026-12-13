@@ -42,10 +42,10 @@ func expectAsyncError<T>(expected: QrcodeError? = nil, _ description: String,
 func makeBlockedBridge(text: String) -> (bridge: FakeNativeBridge, entered: DispatchSemaphore, allowExit: DispatchSemaphore) {
     let entered = DispatchSemaphore(value: 0)
     let allowExit = DispatchSemaphore(value: 0)
-    let bridge = FakeNativeBridge(rows: [FakeNativeBridge.Row(text: text)]) { _ in
+    let bridge = FakeNativeBridge(rows: [FakeNativeBridge.Row(text: text)], onDetect: { _ in
         entered.signal()
         XCTAssertEqual(allowExit.wait(timeout: .now() + .seconds(5)), .success)
-    }
+    })
     return (bridge, entered, allowExit)
 }
 
@@ -303,12 +303,12 @@ final class DetectorAsyncTests: XCTestCase {
         let enteredA = DispatchSemaphore(value: 0)
         let enteredB = DispatchSemaphore(value: 0)
         let timedOut = AsyncStateBox(false)
-        let bridge = FakeNativeBridge(rows: [FakeNativeBridge.Row(text: "PARALLEL")]) { input in
+        let bridge = FakeNativeBridge(rows: [FakeNativeBridge.Row(text: "PARALLEL")], onDetect: { input in
             guard case .data(let bytes, _) = input else { return }
             let peer = (bytes == [1]) ? enteredB : enteredA
             (bytes == [1] ? enteredA : enteredB).signal()
             if peer.wait(timeout: .now() + .seconds(5)) != .success { timedOut.withValue { $0 = true } }
-        }
+        })
 
         let detectorA = try QrcodeDetector(bridge: bridge)
         let detectorB = try QrcodeDetector(bridge: bridge)

@@ -13,7 +13,7 @@ struct NativeResultHandle: Hashable, @unchecked Sendable {
 typealias NativeDetection = (status: Int32, result: NativeResultHandle?)
 
 protocol NativeBridge: Sendable {
-    func createDetector() -> (status: Int32, handle: NativeDetectorHandle?)
+    func createDetector(logger: NativeLoggerHandle?, propagateToRuntime: Bool) -> (status: Int32, handle: NativeDetectorHandle?)
     func releaseDetector(_ handle: NativeDetectorHandle) -> Int32
     func detectAndDecodeData(_ handle: NativeDetectorHandle, data: UnsafePointer<UInt8>,
                              length: Int32) -> NativeDetection
@@ -28,12 +28,28 @@ protocol NativeBridge: Sendable {
                          buffer: UnsafeMutablePointer<Float>?, bufferSize: inout Int32) -> Int32
 }
 
+extension NativeBridge {
+    func createDetector() -> (status: Int32, handle: NativeDetectorHandle?) {
+        createDetector(logger: nil, propagateToRuntime: false)
+    }
+}
+
 struct DefaultNativeBridge: NativeBridge {
     static let shared = DefaultNativeBridge()
 
-    func createDetector() -> (status: Int32, handle: NativeDetectorHandle?) {
+    func createDetector(logger: NativeLoggerHandle?, propagateToRuntime: Bool) -> (status: Int32, handle: NativeDetectorHandle?) {
         var raw: OpaquePointer?
-        let status = zzt_qrcode_create_detector_with_options(nil, &raw)
+        let status: zzt_qrcode_error_t
+        if logger == nil && !propagateToRuntime {
+            status = zzt_qrcode_create_detector_with_options(nil, &raw)
+        } else {
+            let flags = propagateToRuntime ? ZZT_QRCODE_DETECTOR_LOG_PROPAGATE_TO_RUNTIME : ZZT_QRCODE_DETECTOR_LOG_NONE
+            var options = zzt_qrcode_detector_options_t(
+                struct_size: UInt32(MemoryLayout<zzt_qrcode_detector_options_t>.size),
+                logger: logger?.rawValue, log_flags: UInt32(flags.rawValue)
+            )
+            status = zzt_qrcode_create_detector_with_options(&options, &raw)
+        }
         return (Int32(status.rawValue), raw.map(NativeDetectorHandle.init))
     }
 
