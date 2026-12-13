@@ -124,6 +124,18 @@ jobs:
             --expected-version "$FRAMEWORK_VERSION" --expected-build "$BUILD_VERSION" \
             --github-output "$GITHUB_OUTPUT"
 
+      - name: Generate SwiftPM mirror and release metadata
+        env:
+          DRY_RUN: ${{ inputs.dry-run }}
+        run: |
+          archive=output/distribution/zzt_qrcode.xcframework.zip
+          flags=()
+          if [[ "$DRY_RUN" == true ]]; then flags+=(--dry-run); fi
+          python3 ios/Distribution/Scripts/prepare-distribution.py \
+            --sdk-version "$SDK_VERSION" --framework-build-version "$BUILD_VERSION" \
+            --archive-zip "$archive" --checksum-file "$archive.sha256" \
+            --output-dir output/distribution "${flags[@]}"
+
       - name: Upload XCFramework
         uses: actions/upload-artifact@v6
         with:
