@@ -1,0 +1,14 @@
+// swift-tools-version: 5.9
+import PackageDescription
+let sdk = Target.Dependency.product(name: "ZZTQRCode", package: "@@PACKAGE_IDENTITY@@")
+let package = Package(
+    name: "ConsumerSmoke", platforms: [.iOS(.v13)],
+    products: [.library(name: "ConsumerSmoke", targets: ["ConsumerSmoke"])],
+    dependencies: [@@PACKAGE_DEPENDENCY@@],
+    targets: [
+        // SwiftPM suppresses dependency warnings. Only the consumer can promote them to errors.
+        .target(name: "ConsumerSmoke", dependencies: [sdk],
+                swiftSettings: [.unsafeFlags(["-warnings-as-errors"])]),
+        .testTarget(name: "ConsumerSmokeTests", dependencies: ["ConsumerSmoke", sdk])
+    ]
+)
