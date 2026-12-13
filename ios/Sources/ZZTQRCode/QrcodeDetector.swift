@@ -45,19 +45,19 @@ public final class QrcodeDetector: @unchecked Sendable {
     /// The pointer is borrowed only for this call. Stride is in bytes; zero means packed rows.
     public func detectSync(pixels: UnsafeRawBufferPointer, format: QrcodePixelFormat,
                            width: Int, height: Int, stride: Int = 0) throws -> [QrcodeResult] {
-        try validatePixelBuffer(byteCount: pixels.count, format: format, width: width, height: height, stride: stride)
+        try ensureOpen()
+        let layout = try PixelLayout(format: format, width: width, height: height, stride: stride, byteCount: pixels.count)
         return try executor.runSync {
-            try decodePixels(pixels, format: format, width: width, height: height, stride: stride)
+            try decodePixels(pixels, layout: layout)
         }
     }
 
     public func detectSync(pixels: Data, format: QrcodePixelFormat,
                            width: Int, height: Int, stride: Int = 0) throws -> [QrcodeResult] {
-        try validatePixelBuffer(byteCount: pixels.count, format: format, width: width, height: height, stride: stride)
+        try ensureOpen()
+        let layout = try PixelLayout(format: format, width: width, height: height, stride: stride, byteCount: pixels.count)
         return try executor.runSync {
-            try pixels.withUnsafeBytes {
-                try decodePixels($0, format: format, width: width, height: height, stride: stride)
-            }
+            try decodePixelData(pixels, layout: layout)
         }
     }
 
@@ -83,12 +83,10 @@ public final class QrcodeDetector: @unchecked Sendable {
     public func detect(pixels: Data, format: QrcodePixelFormat,
                        width: Int, height: Int, stride: Int = 0) async throws -> [QrcodeResult] {
         try Task.checkCancellation()
-        try validatePixelBuffer(byteCount: pixels.count, format: format, width: width, height: height, stride: stride)
+        try ensureOpen()
+        let layout = try PixelLayout(format: format, width: width, height: height, stride: stride, byteCount: pixels.count)
         return try await runAsync { cancelled in
-            try pixels.withUnsafeBytes {
-                try self.decodePixels($0, format: format, width: width, height: height,
-                                      stride: stride, isCancelled: cancelled)
-            }
+            try self.decodePixelData(pixels, layout: layout, isCancelled: cancelled)
         }
     }
 
@@ -131,14 +129,21 @@ public final class QrcodeDetector: @unchecked Sendable {
         }
     }
 
-    func decodePixels(_ pixels: UnsafeRawBufferPointer, format: QrcodePixelFormat,
-                              width: Int, height: Int, stride: Int,
-                              isCancelled: () -> Bool = { false }) throws -> [QrcodeResult] {
+    func decodePixelData(_ data: Data, layout: PixelLayout,
+                         isCancelled: () -> Bool = { false }) throws -> [QrcodeResult] {
+        try data.withUnsafeBytes { try decodePixels($0, layout: layout, isCancelled: isCancelled) }
+    }
+
+    func decodePixels(_ pixels: UnsafeRawBufferPointer, layout: PixelLayout,
+                      isCancelled: () -> Bool = { false }) throws -> [QrcodeResult] {
         guard let base = pixels.bindMemory(to: UInt8.self).baseAddress else { throw QrcodeError.invalidArgument }
-        return try execute(isCancelled: isCancelled) {
-            bridge.detectAndDecodePixels($0, pixels: base, format: format, width: Int32(width),
-                                         height: Int32(height), stride: Int32(stride))
-        }
+        return try execute(isCancelled: isCancelled) { detectPixels(base, layout: layout, using: $0) }
+    }
+
+    func detectPixels(_ pixels: UnsafePointer<UInt8>, layout: PixelLayout,
+                      using handle: NativeDetectorHandle) -> NativeDetection {
+        bridge.detectAndDecodePixels(handle, pixels: pixels, format: layout.format, width: Int32(layout.width),
+                                     height: Int32(layout.height), stride: Int32(layout.nativeStride))
     }
 
     func ensureOpen() throws {
@@ -162,18 +167,5 @@ public final class QrcodeDetector: @unchecked Sendable {
         var utf8 = Array(path.utf8)
         utf8.append(0)
         return utf8
-    }
-
-    private func validatePixelBuffer(byteCount: Int, format: QrcodePixelFormat,
-                                     width: Int, height: Int, stride: Int) throws {
-        guard !isClosed else { throw QrcodeError.invalidHandle }
-        guard width > 0, width <= Int32.max, height > 0, height <= Int32.max,
-              stride >= 0, stride <= Int32.max else { throw QrcodeError.invalidArgument }
-        let (row, rowOverflow) = width.multipliedReportingOverflow(by: format.bytesPerPixel)
-        guard !rowOverflow, row > 0, stride == 0 || stride >= row else { throw QrcodeError.invalidArgument }
-        // Only the first height - 1 rows need padding.
-        let (prefix, prefixOverflow) = (stride == 0 ? row : stride).multipliedReportingOverflow(by: height - 1)
-        let (required, overflow) = prefix.addingReportingOverflow(row)
-        guard !prefixOverflow, !overflow, byteCount >= required else { throw QrcodeError.invalidArgument }
     }
 }
