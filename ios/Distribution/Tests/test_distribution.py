@@ -167,7 +167,6 @@ class DistributionPipelineTests(unittest.TestCase):
             '--source-commit', SOURCE_COMMIT,
             '--ncnn-commit', NCNN_COMMIT,
             '--xcode-version', '16.2',
-            '--dry-run',
             *(extra_args or []),
         ]
         return subprocess.run(cmd, capture_output=True, text=True, check=False)
@@ -232,7 +231,6 @@ class DistributionPipelineTests(unittest.TestCase):
             self.assertEqual(meta['swiftpm_tag'], '1.0.0')
             self.assertEqual(meta['archive_sha256'], checksum)
             self.assertTrue(meta['privacy_manifest_present'])
-            self.assertTrue(meta['dry_run'])
             self.assertEqual(meta['source_repository'], SOURCE_REPO)
             self.assertEqual(meta['distribution_repository'], DISTRIBUTION_REPO)
 

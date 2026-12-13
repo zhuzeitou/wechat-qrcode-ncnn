@@ -15,18 +15,6 @@ on:
       distribution-artifact-name:
         type: string
         default: ios-swiftpm-distribution
-      dry-run:
-        type: boolean
-        default: true
-    outputs:
-      sdk-version:
-        value: ${{ jobs.package-xcframework.outputs.sdk-version }}
-      framework-version:
-        value: ${{ jobs.package-xcframework.outputs.framework-version }}
-      framework-build-version:
-        value: ${{ jobs.package-xcframework.outputs.framework-build-version }}
-      xcframework-checksum:
-        value: ${{ jobs.package-xcframework.outputs.xcframework-checksum }}
 
 env:
   SDK_VERSION: ${{ inputs.sdk-version }}
@@ -91,11 +79,6 @@ jobs:
     needs: build
     runs-on: macos-latest
     name: Package XCFramework
-    outputs:
-      sdk-version: ${{ steps.version.outputs.sdk_version }}
-      framework-version: ${{ steps.version.outputs.framework_short_version }}
-      framework-build-version: ${{ steps.version.outputs.framework_build_version }}
-      xcframework-checksum: ${{ steps.archive.outputs.xcframework_checksum }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -125,16 +108,12 @@ jobs:
             --github-output "$GITHUB_OUTPUT"
 
       - name: Generate SwiftPM mirror and release metadata
-        env:
-          DRY_RUN: ${{ inputs.dry-run }}
         run: |
           archive=output/distribution/zzt_qrcode.xcframework.zip
-          flags=()
-          if [[ "$DRY_RUN" == true ]]; then flags+=(--dry-run); fi
           python3 ios/Distribution/Scripts/prepare-distribution.py \
             --sdk-version "$SDK_VERSION" --framework-build-version "$BUILD_VERSION" \
             --archive-zip "$archive" --checksum-file "$archive.sha256" \
-            --output-dir output/distribution "${flags[@]}"
+            --output-dir output/distribution
 
       - name: Upload XCFramework
         uses: actions/upload-artifact@v6

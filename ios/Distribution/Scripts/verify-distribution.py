@@ -152,7 +152,7 @@ def verify(args):
         expected['ncnn_commit'] = ncnn_commit(root)
     for key, value in expected.items():
         require(type(metadata.get(key)) is type(value) and metadata[key] == value, f'Metadata mismatch: {key}')
-    require(isinstance(metadata.get('dry_run'), bool) and isinstance(metadata.get('github_run_id'), str)
+    require(isinstance(metadata.get('github_run_id'), str)
             and isinstance(metadata.get('xcode_version'), str) and metadata['xcode_version'], 'Invalid build provenance')
     check_files(root, output)
     manifest = check_manifest(root, output, url, checksum, args.require_swift_dump)

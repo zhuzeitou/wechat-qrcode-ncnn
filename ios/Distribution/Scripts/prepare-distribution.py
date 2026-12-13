@@ -74,7 +74,7 @@ def prepare(args):
         'native_release_tag': version.native_release_tag, 'swiftpm_tag': version.swiftpm_tag,
         'source_commit': commit, 'ncnn_commit': ncnn, 'archive_name': ARCHIVE,
         'archive_url': url, 'archive_sha256': checksum, 'archive_size_bytes': archive.stat().st_size,
-        'supported_slices': slices, 'xcode_version': xcode, 'github_run_id': args.run_id, 'dry_run': args.dry_run,
+        'supported_slices': slices, 'xcode_version': xcode, 'github_run_id': args.run_id,
     }
     (output / 'release-metadata.json').write_text(json.dumps(metadata, indent=2, sort_keys=True) + '\n', encoding='utf-8')
 
@@ -94,7 +94,6 @@ def main():
     parser.add_argument('--xcode-version')
     parser.add_argument('--run-id', default=os.getenv('GITHUB_RUN_ID', ''))
     parser.add_argument('--min-ios-version', default='13.0')
-    parser.add_argument('--dry-run', action='store_true')
     try:
         prepare(parser.parse_args())
     except (ValueError, InspectionError, OSError, subprocess.CalledProcessError) as error:

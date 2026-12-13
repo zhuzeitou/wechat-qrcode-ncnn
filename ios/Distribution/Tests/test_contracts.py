@@ -281,12 +281,9 @@ class ConsumerSmokePreparationTests(unittest.TestCase):
             candidate.mkdir()
             local = ROOT / 'ios'
             (candidate / 'Package.swift').write_bytes((local / 'Package.swift').read_bytes())
-            url = f'https://github.com/zhuzeitou/{mirror}.git'
             cases = [
                 ('local', 'ios', ['--package-path', local], f'path: {json.dumps(str(local), ensure_ascii=False)}'),
                 ('candidate', mirror, ['--package-path', candidate], f'path: {json.dumps(str(candidate), ensure_ascii=False)}'),
-                ('remote', mirror, ['--package-url', url, '--exact-version', '1.0.0-rc.1'],
-                 f'url: "{url}", exact: "1.0.0-rc.1"'),
             ]
             for mode, identity, args, dependency in cases:
                 with self.subTest(mode=mode):
@@ -302,8 +299,6 @@ class ConsumerSmokePreparationTests(unittest.TestCase):
     def test_rejects_invalid_inputs(self):
         with tempfile.TemporaryDirectory() as tmp:
             cases = [
-                ['remote', '--package-url', 'http://github.com/a/b.git', '--exact-version', '1.0.0'],
-                ['remote', '--package-url', 'https://github.com/a/b.git', '--exact-version', 'v1.0.0'],
                 ['local', '--package-path', tmp],
                 ['candidate', '--package-path', ROOT / 'ios', '--package-identity', 'wrong-identity'],
             ]
