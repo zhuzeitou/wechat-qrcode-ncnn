@@ -43,20 +43,33 @@ struct PixelBufferDescriptor: Sendable {
 
 enum PixelBufferAdapter {
     static func validate(_ buffer: CVPixelBuffer, accessor: any PixelBufferAccessor) throws -> PixelBufferDescriptor {
+        let type = CVPixelBufferGetPixelFormatType(buffer)
         let format: QrcodePixelFormat
-        switch CVPixelBufferGetPixelFormatType(buffer) {
-        case kCVPixelFormatType_32BGRA: format = .bgra
-        case kCVPixelFormatType_OneComponent8: format = .gray
+        let width: Int, height: Int, stride: Int, plane: Int?
+        switch type {
+        case kCVPixelFormatType_32BGRA, kCVPixelFormatType_OneComponent8:
+            guard !accessor.isPlanar(buffer) else { throw QrcodeError.invalidArgument }
+            format = type == kCVPixelFormatType_32BGRA ? .bgra : .gray
+            plane = nil
+            width = CVPixelBufferGetWidth(buffer)
+            height = CVPixelBufferGetHeight(buffer)
+            stride = CVPixelBufferGetBytesPerRow(buffer)
+        case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange:
+            guard accessor.isPlanar(buffer), accessor.planeCount(buffer) > 0 else { throw QrcodeError.invalidArgument }
+            // Use unmodified luma for both ranges. Chroma can live in a separate allocation.
+            format = .gray
+            plane = 0
+            width = CVPixelBufferGetWidthOfPlane(buffer, 0)
+            height = CVPixelBufferGetHeightOfPlane(buffer, 0)
+            stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
         default: throw QrcodeError.invalidArgument
         }
-        guard !accessor.isPlanar(buffer) else { throw QrcodeError.invalidArgument }
-        let stride = CVPixelBufferGetBytesPerRow(buffer)
         guard stride > 0 else { throw QrcodeError.invalidArgument }
-        let layout = try PixelLayout(format: format, width: CVPixelBufferGetWidth(buffer),
-                                     height: CVPixelBufferGetHeight(buffer), stride: stride)
+        let layout = try PixelLayout(format: format, width: width, height: height, stride: stride)
+        // Core Video reports zero for discontiguous storage, not an empty Y plane.
         let size = accessor.dataSize(buffer)
         guard size == 0 || size >= layout.requiredByteCount else { throw QrcodeError.invalidArgument }
-        return PixelBufferDescriptor(layout: layout, planeIndex: nil)
+        return PixelBufferDescriptor(layout: layout, planeIndex: plane)
     }
 
     static func withLockedPixels<T>(_ buffer: CVPixelBuffer, descriptor: PixelBufferDescriptor,

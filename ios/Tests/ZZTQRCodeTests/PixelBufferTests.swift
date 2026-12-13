@@ -66,6 +66,62 @@ final class PixelBufferTests: XCTestCase {
         }
     }
 
+    func testLumaRangeIlluminationAndChromaIndependence() throws {
+        let detector = try QrcodeDetector()
+        defer { detector.close() }
+        for video in [false, true] {
+            let v2 = try ImageTestFixtures.makeNV12PixelBuffer(matrix: TestFixtures.qrV2Test, videoRange: video)
+            assertFinderCenters(try detector.detectSync(pixelBuffer: v2), version2: true)
+            var reference: [QrcodeResult]?
+            for fill: UInt8? in [0, 128, 255, nil] {
+                let frame = try ImageTestFixtures.makeNV12PixelBuffer(videoRange: video, cbCrFill: fill)
+                let results = try detector.detectSync(pixelBuffer: frame)
+                assertFinderCenters(results)
+                if let reference { XCTAssertEqual(results, reference) } else { reference = results }
+            }
+        }
+        let gradient = try ImageTestFixtures.makeNV12PixelBuffer(videoRange: true, darkLuma: 48,
+                                                                 lightLuma: 196, gradientDelta: 20)
+        assertFinderCenters(try detector.detectSync(pixelBuffer: gradient))
+    }
+
+    func testSeparatePlanesWithPaddedLuma() throws {
+        let detector = try QrcodeDetector()
+        defer { detector.close() }
+        let buffer = try ImageTestFixtures.makeNonContiguousNV12PixelBuffer(videoRange: true)
+        XCTAssertEqual(CVPixelBufferGetDataSize(buffer), 0)
+        assertFinderCenters(try detector.detectSync(pixelBuffer: buffer))
+        let bridge = FakeNativeBridge()
+        let probe = try QrcodeDetector(bridge: bridge)
+        defer { probe.close() }
+        _ = try probe.detectSync(pixelBuffer: buffer)
+        guard case let .pixels(format, width, height, stride, bytes) = bridge.recordedInputs.first else {
+            return XCTFail("Expected Y pixels")
+        }
+        XCTAssertEqual(format, .gray)
+        XCTAssertEqual(width, 232)
+        XCTAssertEqual(height, 232)
+        XCTAssertEqual(stride, width + 64)
+        XCTAssertEqual(bytes[0], 235)
+        XCTAssertEqual(bytes[32 * Int(stride) + 32], 16)
+    }
+
+    func testMalformedLumaPlane() throws {
+        let bridge = FakeNativeBridge()
+        let detector = try QrcodeDetector(bridge: bridge)
+        defer { detector.close() }
+        let frame = try ImageTestFixtures.makeNV12PixelBuffer(videoRange: false)
+        for fault in [TrackingPixelBufferAccessor.Fault.wrongPlanarity, .missingPlane, .address] {
+            let access = TrackingPixelBufferAccessor(fault)
+            XCTAssertThrowsError(try detector.detectSync(pixelBuffer: frame, accessor: access)) {
+                XCTAssertEqual($0 as? QrcodeError, .invalidArgument)
+            }
+            XCTAssertEqual(access.lockCount, fault == .address ? 1 : 0)
+            XCTAssertEqual(access.unlockCount, access.lockCount)
+        }
+        XCTAssertEqual(bridge.detectCalls, 0)
+    }
+
     func testFailedReadsAndLockPairing() throws {
         let bridge = FakeNativeBridge(detectStatus: -4)
         let detector = try QrcodeDetector(bridge: bridge)

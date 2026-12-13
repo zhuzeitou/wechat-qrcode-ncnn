@@ -249,15 +249,18 @@ extension ImageTestFixtures {
     // Ownership moves to Core Video only when creation succeeds.
     private final class Storage {
         let bytes: UnsafeMutableRawPointer
+        let chroma: UnsafeMutableRawPointer?
         let onRelease: @Sendable () -> Void
 
-        init(count: Int, onRelease: @escaping @Sendable () -> Void) {
+        init(count: Int, chromaCount: Int = 0, onRelease: @escaping @Sendable () -> Void) {
             bytes = .allocate(byteCount: count, alignment: 64)
+            chroma = chromaCount == 0 ? nil : .allocate(byteCount: chromaCount, alignment: 64)
             self.onRelease = onRelease
         }
 
         deinit {
             bytes.deallocate()
+            chroma?.deallocate()
             onRelease()
         }
     }
@@ -293,6 +296,69 @@ extension ImageTestFixtures {
                               from: (y * qr.stride)..<((y + 1) * qr.stride))
         }
         return output
+    }
+
+    static func makeNV12PixelBuffer(matrix: [String] = TestFixtures.qrV1Hello, videoRange: Bool,
+                                    moduleSize: Int = 8, quietZone: Int = 4, darkLuma: Int? = nil,
+                                    lightLuma: Int? = nil, gradientDelta: Int = 0,
+                                    cbCrFill: UInt8? = 128) throws -> CVPixelBuffer {
+        let qr = TestFixtures.renderPixels(matrix: matrix, format: .gray, moduleSize: moduleSize, quietZone: quietZone)
+        let type = videoRange ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        var output: CVPixelBuffer?
+        guard CVPixelBufferCreate(nil, qr.width, qr.height, type, nil, &output) == kCVReturnSuccess,
+              let output else { throw QrcodeError.internalError }
+        try fillNV12(output, pixels: qr.data, videoRange: videoRange, dark: darkLuma, light: lightLuma,
+                     gradient: gradientDelta, chroma: cbCrFill)
+        return output
+    }
+
+    static func makeNonContiguousNV12PixelBuffer(matrix: [String] = TestFixtures.qrV1Hello, videoRange: Bool,
+                                                 extraYStride: Int = 64, cbCrFill: UInt8 = 128,
+                                                 onRelease: @escaping @Sendable () -> Void = {}) throws -> CVPixelBuffer {
+        let qr = TestFixtures.renderPixels(matrix: matrix, format: .gray)
+        let type = videoRange ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        var widths = [qr.width, qr.width / 2], heights = [qr.height, qr.height / 2]
+        var strides = [qr.width + extraYStride, qr.width]
+        let storage = Storage(count: strides[0] * qr.height, chromaCount: strides[1] * heights[1], onRelease: onRelease)
+        var addresses: [UnsafeMutableRawPointer?] = [storage.bytes, storage.chroma]
+        let owner = Unmanaged.passRetained(storage)
+        var output: CVPixelBuffer?
+        let status = CVPixelBufferCreateWithPlanarBytes(nil, qr.width, qr.height, type, nil, 0, 2,
+            &addresses, &widths, &heights, &strides,
+            { context, _, _, _, _ in Unmanaged<Storage>.fromOpaque(context!).release() },
+            owner.toOpaque(), nil, &output)
+        guard status == kCVReturnSuccess, let output else {
+            owner.release()
+            throw QrcodeError.internalError
+        }
+        try fillNV12(output, pixels: qr.data, videoRange: videoRange, chroma: cbCrFill)
+        return output
+    }
+
+    private static func fillNV12(_ buffer: CVPixelBuffer, pixels: Data, videoRange: Bool,
+                                 dark: Int? = nil, light: Int? = nil, gradient: Int = 0,
+                                 chroma: UInt8?) throws {
+        guard CVPixelBufferLockBaseAddress(buffer, []) == kCVReturnSuccess else { throw QrcodeError.internalError }
+        defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+        guard let y = CVPixelBufferGetBaseAddressOfPlane(buffer, 0)?.assumingMemoryBound(to: UInt8.self),
+              let uv = CVPixelBufferGetBaseAddressOfPlane(buffer, 1)?.assumingMemoryBound(to: UInt8.self) else {
+            throw QrcodeError.internalError
+        }
+        let width = CVPixelBufferGetWidthOfPlane(buffer, 0)
+        let height = CVPixelBufferGetHeightOfPlane(buffer, 0)
+        let stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
+        let low = videoRange ? 16 : 0, high = videoRange ? 235 : 255
+        for row in 0..<height {
+            let delta = gradient * 2 * row / (height - 1) - gradient
+            for x in 0..<width {
+                let level = pixels[row * width + x] == 0 ? (dark ?? low) : (light ?? high)
+                y[row * stride + x] = UInt8(min(high, max(low, level + delta)))
+            }
+        }
+        let uvStride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 1)
+        for row in 0..<CVPixelBufferGetHeightOfPlane(buffer, 1) {
+            for x in 0..<width { uv[row * uvStride + x] = chroma ?? (x.isMultiple(of: 2) ? 255 : 0) }
+        }
     }
 
     static func makeUnsupportedCVPixelBuffer() throws -> CVPixelBuffer {
