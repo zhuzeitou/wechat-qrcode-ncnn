@@ -18,6 +18,10 @@
 
 #include "zzt_qrcode/qrcode.h"
 
+#include "qr_test_fixtures.h"
+
+using namespace zzt::test_fixtures;
+
 #define EXPECT_TRUE(condition, message) do { if (!(condition)) { std::cerr << "FAIL: " << message << " (line " << __LINE__ << ")\n"; return 1; } } while (false)
 #define EXPECT_EQ(actual, expected, message) do { const auto actual_value = (actual); const auto expected_value = (expected); if (actual_value != expected_value) { std::cerr << "FAIL: " << message << " (expected " << expected_value << ", got " << actual_value << ")\n"; return 1; } } while (false)
 
@@ -654,128 +658,6 @@ int test_unicode_paths() {
     EXPECT_EQ(zzt_qrcode_release_detector(detector), ZZT_QRCODE_OK, "release unicode path detector");
     EXPECT_EQ(zzt_qrcode_remove_runtime_log_sink(sink_id), ZZT_QRCODE_OK, "remove unicode path log sink");
     return 0;
-}
-
-static const char *kQrV1Hello[21] = {
-    "#######..#.##.#######",
-    "#.....#.#...#.#.....#",
-    "#.###.#..#..#.#.###.#",
-    "#.###.#.......#.###.#",
-    "#.###.#.#..##.#.###.#",
-    "#.....#..#.#..#.....#",
-    "#######.#.#.#.#######",
-    ".....................",
-    "#.#.#.#..##.#...#..#.",
-    "##..##..##.#.#.#....#",
-    "####.#######.###.#...",
-    "####.#.#.#.###.#####.",
-    "..##.#####.#.###..#.#",
-    "........#.#...#...#.#",
-    "#######..##.#...#.#..",
-    "#.....#..##...#...###",
-    "#.###.#.##..#.#.#.#.#",
-    "#.###.#....#.#.#.#.#.",
-    "#.###.#.####.###..#.#",
-    "#.....#...####.###.##",
-    "#######.##.#.###..#.#",
-};
-
-static const char *kQrV2Test[25] = {
-    "#######.#....#..#.#######",
-    "#.....#.#..###..#.#.....#",
-    "#.###.#.##..#...#.#.###.#",
-    "#.###.#.###.##.#..#.###.#",
-    "#.###.#..##.#.#.#.#.###.#",
-    "#.....#.###..#..#.#.....#",
-    "#######.#.#.#.#.#.#######",
-    "..........##..##.........",
-    "##..###...#.#.#....#.####",
-    "#....#..#....#..#.#.##.##",
-    "..#...#..##....##....##..",
-    ".#####.#.#..#..#...#.####",
-    "#..#.###...#..#.#.###.#..",
-    "#.####.####.##..#...#####",
-    "...####.##.##..#..###.#..",
-    "...#...###.#...#...##.###",
-    "###...#..##.#.########...",
-    "........##...#..#...#..##",
-    "#######..##.....#.#.#.#..",
-    "#.....#.##..#.###...#.###",
-    "#.###.#.#..#.##.######.##",
-    "#.###.#..#..#.#.#####..##",
-    "#.###.#..########..#.#.#.",
-    "#.....#.#.##.#.....##.##.",
-    "#######.###.##.....##..##",
-};
-
-int bytes_per_pixel(zzt_qrcode_pixel_format_t format) {
-    if (format == ZZT_QRCODE_PIXEL_GRAY) return 1;
-    if (format == ZZT_QRCODE_PIXEL_RGB || format == ZZT_QRCODE_PIXEL_BGR) return 3;
-    return 4;
-}
-
-void write_pixel(unsigned char *px, zzt_qrcode_pixel_format_t format, unsigned char v) {
-    if (format == ZZT_QRCODE_PIXEL_GRAY) {
-        px[0] = v;
-    } else if (format == ZZT_QRCODE_PIXEL_RGB || format == ZZT_QRCODE_PIXEL_BGR) {
-        px[0] = v;
-        px[1] = v;
-        px[2] = v;
-    } else if (format == ZZT_QRCODE_PIXEL_ARGB) {
-        px[0] = 0xAA;
-        px[1] = v;
-        px[2] = v;
-        px[3] = v;
-    } else if (format == ZZT_QRCODE_PIXEL_ABGR) {
-        px[0] = 0x55;
-        px[1] = v;
-        px[2] = v;
-        px[3] = v;
-    } else {
-        px[0] = v;
-        px[1] = v;
-        px[2] = v;
-        px[3] = 0xFF;
-    }
-}
-
-void render_qr_onto_canvas(std::vector<unsigned char> &buffer,
-                           int canvas_w,
-                           int canvas_h,
-                           int row_bytes,
-                           zzt_qrcode_pixel_format_t format,
-                           const char *const *matrix,
-                           int dim,
-                           int offset_x,
-                           int offset_y,
-                           int module_size,
-                           int quiet_zone,
-                           bool mirrored = false,
-                           bool gradient = false) {
-    const int bpp = bytes_per_pixel(format);
-    const int box_px = (dim + 2 * quiet_zone) * module_size;
-    for (int ly = 0; ly < box_px; ++ly) {
-        const int y = offset_y + ly;
-        if (y < 0 || y >= canvas_h) continue;
-        const int my = ly / module_size - quiet_zone;
-        unsigned char *row = buffer.data() + static_cast<size_t>(y) * static_cast<size_t>(row_bytes);
-        for (int lx = 0; lx < box_px; ++lx) {
-            const int x = offset_x + lx;
-            if (x < 0 || x >= canvas_w) continue;
-            int mx = lx / module_size - quiet_zone;
-            if (mirrored && mx >= 0 && mx < dim) {
-                mx = dim - 1 - mx;
-            }
-            const bool black = (mx >= 0 && mx < dim && my >= 0 && my < dim && matrix[my][mx] == '#');
-            unsigned char v = black ? 0u : 255u;
-            if (gradient) {
-                const int white_v = 120 + (120 * x) / (std::max)(1, canvas_w - 1);
-                const int black_v = (std::max)(0, white_v - 100);
-                v = static_cast<unsigned char>(black ? black_v : white_v);
-            }
-            write_pixel(row + static_cast<size_t>(x) * static_cast<size_t>(bpp), format, v);
-        }
-    }
 }
 
 bool point_near(float x, float y, float expected_x, float expected_y, float tolerance) {
