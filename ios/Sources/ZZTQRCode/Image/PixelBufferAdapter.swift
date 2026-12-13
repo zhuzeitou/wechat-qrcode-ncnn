@@ -72,6 +72,16 @@ enum PixelBufferAdapter {
         return PixelBufferDescriptor(layout: layout, planeIndex: plane)
     }
 
+    static func copyTightlyPacked(_ buffer: CVPixelBuffer, accessor: any PixelBufferAccessor) throws -> (Data, PixelLayout) {
+        let descriptor = try validate(buffer, accessor: accessor)
+        let source = descriptor.layout
+        let packed = try PixelLayout(format: source.format, width: source.width, height: source.height)
+        let data = try withLockedPixels(buffer, descriptor: descriptor, accessor: accessor) { pixels, layout in
+            layout.copyTightlyPacked(from: pixels)
+        }
+        return (data, packed)
+    }
+
     static func withLockedPixels<T>(_ buffer: CVPixelBuffer, descriptor: PixelBufferDescriptor,
                                     accessor: any PixelBufferAccessor,
                                     _ body: (UnsafePointer<UInt8>, PixelLayout) throws -> T) throws -> T {
@@ -95,6 +105,31 @@ extension QrcodeDetector {
         let descriptor = try PixelBufferAdapter.validate(pixelBuffer, accessor: accessor)
         return try executor.runSync {
             try detectLockedPixelBuffer(pixelBuffer, descriptor: descriptor, accessor: accessor)
+        }
+    }
+
+    /// Borrowed frames must remain unchanged until return. For a synchronous handoff
+    /// from a camera callback, use QrcodePixelSnapshot(copying:) before creating a Task.
+    public func detect(pixelBuffer: CVPixelBuffer,
+                       ownership: QrcodePixelBufferOwnership = .borrow) async throws -> [QrcodeResult] {
+        try await detect(pixelBuffer: pixelBuffer, ownership: ownership, accessor: DefaultPixelBufferAccessor.shared)
+    }
+
+    func detect(pixelBuffer: CVPixelBuffer, ownership: QrcodePixelBufferOwnership = .borrow,
+                accessor: any PixelBufferAccessor) async throws -> [QrcodeResult] {
+        try Task.checkCancellation()
+        try ensureOpen()
+        switch ownership {
+        case .copy:
+            let snapshot = try QrcodePixelSnapshot(copying: pixelBuffer, accessor: accessor)
+            return try await detect(snapshot: snapshot)
+        case .borrow:
+            let descriptor = try PixelBufferAdapter.validate(pixelBuffer, accessor: accessor)
+            let frame = UncheckedSendableBox(pixelBuffer)
+            return try await runAsync { cancelled in
+                try self.detectLockedPixelBuffer(frame.value, descriptor: descriptor, accessor: accessor,
+                                                 isCancelled: cancelled)
+            }
         }
     }
 
