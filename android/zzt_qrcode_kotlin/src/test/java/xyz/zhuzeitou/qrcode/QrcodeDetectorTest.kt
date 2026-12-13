@@ -34,7 +34,7 @@ import java.util.concurrent.atomic.AtomicReference
 
 class QrcodeDetectorTest {
 
-    private class FakeNativeBridge(
+    internal class FakeNativeBridge(
         private val initialDetectorHandle: Long = 101L,
         initialErrorCode: Int = QrcodeResults.QrcodeErrorCode.OK.value
     ) : NativeBridge {

@@ -223,6 +223,14 @@ public class QrcodeDetector implements AutoCloseable {
         }
     }
 
+    /**
+     * Package-internal access to the detector's shared work executor, reused by
+     * {@link QrcodeFrameProcessor} for drain-loop dispatch.
+     */
+    Executor executor() {
+        return executor;
+    }
+
     private void executeAsync(QrcodeCallback callback, AsyncDecodeTask task) {
         executor.execute(() -> {
             QrcodeResults results = task.run();
@@ -237,7 +245,12 @@ public class QrcodeDetector implements AutoCloseable {
         executeAsync(callback, () -> errorResult);
     }
 
-    private static int computePackedPixelBytes(
+    /**
+     * Resolves the tightly packed byte count for a strided pixel array, or {@code -1} when the
+     * array, format, dimensions, or stride are invalid. Package-internal so the frame processor can
+     * validate frames without allocating.
+     */
+    static int computePackedPixelBytes(
             byte[] pixels,
             PixelFormat format,
             int width,
@@ -319,6 +332,40 @@ public class QrcodeDetector implements AutoCloseable {
             return null;
         }
         return new DirectPixelBufferLayout(pixels.position(), remaining, (int) minRowBytes, (int) effectiveStride);
+    }
+
+    /**
+     * Copies a pixel array into a tightly packed byte array, stripping stride padding. Returns
+     * {@code null} when the array/format/dimensions/stride are invalid.
+     * <p>
+     * Package-internal so the frame processor can snapshot {@code InputOwnership.COPY} frames
+     * identically to {@link QrcodeDetector}.
+     */
+    static byte[] snapshotPixelArray(
+            byte[] pixels,
+            PixelFormat format,
+            int width,
+            int height,
+            int stride
+    ) {
+        int packedBytes = computePackedPixelBytes(pixels, format, width, height, stride);
+        if (packedBytes < 0) {
+            return null;
+        }
+        return packPixelRows(pixels, height, stride, packedBytes);
+    }
+
+    private static byte[] packPixelRows(byte[] pixels, int height, int stride, int packedBytes) {
+        byte[] compacted = new byte[packedBytes];
+        int rowBytes = packedBytes / height;
+        if (stride == 0 || stride == rowBytes) {
+            System.arraycopy(pixels, 0, compacted, 0, packedBytes);
+        } else {
+            for (int row = 0; row < height; row++) {
+                System.arraycopy(pixels, row * stride, compacted, row * rowBytes, rowBytes);
+            }
+        }
+        return compacted;
     }
 
     /**
@@ -418,16 +465,7 @@ public class QrcodeDetector implements AutoCloseable {
             dispatchError(callback, QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE);
             return null;
         }
-        byte[] compacted = new byte[packedBytes];
-        int rowBytes = packedBytes / height;
-        if (stride == 0 || stride == rowBytes) {
-            System.arraycopy(pixels, 0, compacted, 0, packedBytes);
-        } else {
-            for (int row = 0; row < height; row++) {
-                System.arraycopy(pixels, row * stride, compacted, row * rowBytes, rowBytes);
-            }
-        }
-        return compacted;
+        return packPixelRows(pixels, height, stride, packedBytes);
     }
 
     private QrcodeResults runNativeDecode(String operation, NativeDecodeCall decodeCall) {

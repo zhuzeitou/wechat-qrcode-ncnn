@@ -29,7 +29,7 @@ import kotlin.math.max
  */
 class QrcodeDetector internal constructor(
     private val bridge: NativeBridge,
-    private val executor: Executor = threadPool,
+    internal val executor: Executor = threadPool,
     private val dispatcher: CoroutineDispatcher = defaultDispatcher,
     options: QrcodeDetectorOptions? = null
 ) : AutoCloseable {

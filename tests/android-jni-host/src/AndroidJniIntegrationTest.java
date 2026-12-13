@@ -5,6 +5,8 @@ import xyz.zhuzeitou.qrcode.LogLevel;
 import xyz.zhuzeitou.qrcode.NativeLib;
 import xyz.zhuzeitou.qrcode.QrcodeDetector;
 import xyz.zhuzeitou.qrcode.QrcodeDetectorOptions;
+import xyz.zhuzeitou.qrcode.QrcodeFrameProcessor;
+import xyz.zhuzeitou.qrcode.QrcodeFrameSubmitResult;
 import xyz.zhuzeitou.qrcode.QrcodeInitializationException;
 import xyz.zhuzeitou.qrcode.QrcodeLog;
 import xyz.zhuzeitou.qrcode.QrcodeLogCallback;
@@ -80,6 +82,7 @@ public final class AndroidJniIntegrationTest {
         runTest("byteBufferZeroCopyPixels", AndroidJniIntegrationTest::testByteBufferZeroCopyPixels);
         runTest("byteBufferValidationAndOwnership", AndroidJniIntegrationTest::testByteBufferValidationAndOwnership);
         runTest("hostBitmapFallback", AndroidJniIntegrationTest::testHostBitmapFallback);
+        runTest("cameraFrameLifetime", AndroidJniIntegrationTest::testCameraFrameLifetime);
         runTest("mainThreadHandlerCancellation", AndroidJniIntegrationTest::testMainThreadHandlerCancellation);
 
         System.out.println("All AndroidJniIntegrationTest scenarios passed.");
@@ -96,6 +99,40 @@ public final class AndroidJniIntegrationTest {
             QrcodeLog.clear();
             QrcodeLog.clearMainThread();
             Handler.drainPending();
+        }
+    }
+
+    private static void testCameraFrameLifetime() throws InterruptedException {
+        ByteBuffer plane = ByteBuffer.allocateDirect(HELLO_GRAY_PIXELS.length + 8);
+        plane.position(8);
+        plane.put(HELLO_GRAY_PIXELS);
+        plane.position(8);
+        AtomicInteger releases = new AtomicInteger();
+        AtomicInteger releasesAtCallback = new AtomicInteger();
+        AtomicReference<QrcodeResults> decoded = new AtomicReference<>();
+        CountDownLatch delivered = new CountDownLatch(1);
+        try (QrcodeDetector detector = new QrcodeDetector()) {
+            QrcodeFrameProcessor processor = new QrcodeFrameProcessor(detector, results -> {
+                releasesAtCallback.set(releases.get());
+                decoded.set(results);
+                delivered.countDown();
+            });
+            try (processor) {
+                assertEquals(QrcodeFrameSubmitResult.ACCEPTED,
+                        processor.submit(plane.asReadOnlyBuffer(), QrcodeDetector.PixelFormat.GRAY,
+                                HELLO_SIDE, HELLO_SIDE, HELLO_SIDE, QrcodeDetector.InputOwnership.BORROW,
+                                releases::incrementAndGet), "accept camera frame");
+                assertTrue(delivered.await(TIMEOUT_SECONDS, TimeUnit.SECONDS), "camera result timeout");
+                assertEquals(1, releasesAtCallback.get(), "return camera image before delivery");
+                assertEquals(QrcodeErrorCode.OK, decoded.get().errorCode, "camera result");
+                assertEquals("HELLO", decoded.get().qrcodeResults[0].text, "camera text");
+            }
+            assertEquals(QrcodeFrameSubmitResult.DROPPED_CLOSED,
+                    processor.submit(plane, QrcodeDetector.PixelFormat.GRAY, HELLO_SIDE, HELLO_SIDE, 0,
+                            QrcodeDetector.InputOwnership.BORROW, releases::incrementAndGet), "closed processor");
+            assertEquals(1, releases.get(), "rejected frame remains caller-owned");
+            assertEquals(QrcodeErrorCode.OK, detector.detectQRCodeSync(plane, QrcodeDetector.PixelFormat.GRAY,
+                    HELLO_SIDE, HELLO_SIDE).errorCode, "processor does not own detector");
         }
     }
 

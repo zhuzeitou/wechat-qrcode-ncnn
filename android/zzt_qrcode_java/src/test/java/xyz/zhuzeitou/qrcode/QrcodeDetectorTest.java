@@ -57,7 +57,11 @@ public class QrcodeDetectorTest {
         }
     }
 
-    private static class FakeNativeBridge implements NativeBridge {
+    /**
+     * Shared fake bridge; package-visible so {@code QrcodeFrameProcessorTest} can reuse the same
+     * deterministic native stub instead of duplicating it.
+     */
+    static class FakeNativeBridge implements NativeBridge {
         final List<Long> releasedDetectors = new CopyOnWriteArrayList<>();
         final List<Long> releasedResults = new CopyOnWriteArrayList<>();
         final AtomicInteger decodeCallCount = new AtomicInteger(0);

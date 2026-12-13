@@ -623,6 +623,39 @@ try (QrcodeLogger camera = new QrcodeLogger(LogLevel.DEBUG)) {
 For asynchronous `detector.detectQRCode(bitmap, results -> { ... })`, keep
 the detector and logger open until the callback completes.
 
+#### Streaming camera frames
+
+Both wrappers accept direct `ByteBuffer` windows (`position` to `limit`)
+without moving the cursor. For a camera Y plane use `GRAY`, pixel stride 1,
+and the plane's row stride. Use `byte[]` for heap-backed input. For one
+frame, `detectQRCodeSync(buffer, format, width, height, stride)` borrows the
+pixels until it returns. Keep the image open for that duration.
+
+For a stream, keep one processor per detector. The SDK does not require
+CameraX; this example uses a CameraX `ImageProxy` in the app:
+
+```kotlin
+val frames = QrcodeFrameProcessor(detector, QrcodeFrameProcessorOptions(maxFps = 10.0)) {
+    results -> Log.d("Camera", "Decode status: ${results.errorCode}")
+}
+
+fun analyze(image: androidx.camera.core.ImageProxy) {
+    val y = image.planes[0] // YUV_420_888
+    if (y.pixelStride != 1 || !frames.submit(
+            y.buffer, QrcodeDetector.PixelFormat.GRAY, image.width, image.height,
+            y.rowStride, QrcodeDetector.InputOwnership.BORROW, Runnable { image.close() }
+        ).isAccepted) image.close()
+}
+```
+
+The default `DROP_IF_BUSY` rejects new work during decoding. `KEEP_LATEST`
+keeps at most one waiting frame. `maxFps = 0` disables throttling. Only
+accepted submissions transfer release responsibility: `BORROW` releases
+after reading or discarding the frame, `COPY` before `submit` returns.
+Use `COPY` when the capture source needs its buffer back immediately.
+Results run on the worker unless a `callbackExecutor` is supplied. Stop
+capture, close the processor, then close the detector separately.
+
 ### Unity (C#)
 
 ```csharp
