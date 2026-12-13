@@ -842,7 +842,8 @@ func scanAsync(_ buffer: CVPixelBuffer, using detector: QrcodeDetector,
 
 - `.borrow` (default) retains the frame for reading on the detector queue.
   Do not modify it until the call returns. Swift passes the locked pixels
-  directly to native code, which still creates an internal grayscale image.
+  directly to native code. Packed Gray8 and packed NV12 luma need no
+  additional grayscale copy.
 - `.copy` copies active rows without padding (only Y for NV12) when the async
   method **starts**, before it queues detection. Creating a `Task` does not
   guarantee that copying has happened. For immediate buffer reuse or transfer
@@ -850,6 +851,25 @@ func scanAsync(_ buffer: CVPixelBuffer, using detector: QrcodeDetector,
 - Cancelling queued detection releases its captured inputs without waiting
   for earlier requests. Bound outstanding requests to avoid exhausting the
   camera buffer pool or accumulating snapshots.
+
+For continuous capture, retain one `QrcodeFrameProcessor` and submit from
+the capture callback instead of creating a `Task` per frame:
+
+```swift
+let frames = try QrcodeFrameProcessor(
+    detector: detector,
+    options: .init(backpressureStrategy: .keepLatest, maxFps: 10),
+    onMainActorResult: { result in print(result) }
+)
+let status = frames.submit(pixelBuffer: buffer)
+```
+
+The default `.dropIfBusy` rejects frames while decoding. `.keepLatest`
+retains at most one waiting frame, replacing its predecessor. Borrowed
+buffers must stay immutable; `ownership: .copy` takes a snapshot during
+submission, after admission checks. `frames.stats` reports processed,
+dropped, replaced and failed frames. `frames.close()` discards pending
+work without closing the detector.
 
 ### NCNN Dependency Configuration
 
