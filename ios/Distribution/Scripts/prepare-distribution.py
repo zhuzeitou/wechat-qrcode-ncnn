@@ -40,6 +40,9 @@ def prepare(args):
                     NATIVE_RELEASE_TAG=version.native_release_tag,
                     DEPENDENCY_REQUIREMENT=f'{requirement}: "{version.sdk_version}"')
     sources = swift_sources(root / 'ios')
+    notices = templates / 'THIRD_PARTY_NOTICES'
+    if not notices.read_bytes().strip():
+        raise ValueError('Empty third-party notices')
     package = output / 'package'
     # Do not merge with a stale preview or remove files supplied by the caller.
     package.mkdir(parents=True)
@@ -56,6 +59,8 @@ def prepare(args):
         (package / path).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(root / 'ios' / path, package / path)
     shutil.copyfile(root / 'LICENSE', package / 'LICENSE')
+    shutil.copyfile(notices, output / notices.name)
+    shutil.copyfile(notices, package / notices.name)
     (package / 'Package.swift').write_text(manifest, encoding='utf-8')
     (package / 'README.md').write_text(readme, encoding='utf-8')
     metadata = {
@@ -65,6 +70,7 @@ def prepare(args):
         'minimum_ios_version': args.min_ios_version, 'swift_tools_version': '5.9',
         'package_name': 'ZZTQRCode', 'product_name': 'ZZTQRCode', 'native_module_name': 'zzt_qrcode',
         'source_repository': source, 'distribution_repository': mirror,
+        'third_party_notices_sha256': compute_sha256(notices), 'privacy_manifest_present': True,
         'native_release_tag': version.native_release_tag, 'swiftpm_tag': version.swiftpm_tag,
         'source_commit': commit, 'ncnn_commit': ncnn, 'archive_name': ARCHIVE,
         'archive_url': url, 'archive_sha256': checksum, 'archive_size_bytes': archive.stat().st_size,

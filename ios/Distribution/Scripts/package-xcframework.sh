@@ -99,6 +99,7 @@ validate_slice() {
   check_binary_metadata "$binary" "$3"
   otool -l "$binary" | python3 "$inspect_py" check-otool \
     --expected-platform "$2" --expected-min-os "$expected_min_os"
+  # The bundled privacy manifest declares no required-reason APIs.
   nm -g -u -j "$binary" | python3 "$inspect_py" check-symbols
 }
 

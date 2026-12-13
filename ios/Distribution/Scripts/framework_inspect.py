@@ -110,8 +110,21 @@ def read_plist(path):
     return data
 
 
-def check_framework(root, *, expected_header=None, expected_modulemap=None, **expected):
+def validate_privacy_manifest(plist_data):
+    expected = {
+        'NSPrivacyTracking': False,
+        'NSPrivacyTrackingDomains': [],
+        'NSPrivacyCollectedDataTypes': [],
+        'NSPrivacyAccessedAPITypes': [],
+    }
+    if plist_data != expected or plist_data['NSPrivacyTracking'] is not False:
+        raise InspectionError('PrivacyInfo.xcprivacy differs from the audited SDK privacy declarations')
+
+
+def check_framework(root, *, expected_header=None, expected_modulemap=None, require_privacy_manifest=True, **expected):
     validate_framework_plist(read_plist(root / 'Info.plist'), **expected)
+    if require_privacy_manifest:
+        validate_privacy_manifest(read_plist(root / 'PrivacyInfo.xcprivacy'))
     binary = root / 'zzt_qrcode'
     if not binary.is_file():
         raise InspectionError(f'Missing {binary}')

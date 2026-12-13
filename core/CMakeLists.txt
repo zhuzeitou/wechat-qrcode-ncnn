@@ -177,7 +177,9 @@ if (IOS)
     endforeach()
     set(zzt_ios_modulemap "${CMAKE_CURRENT_SOURCE_DIR}/ios/module.modulemap")
     set_source_files_properties("${zzt_ios_modulemap}" PROPERTIES MACOSX_PACKAGE_LOCATION "Modules")
-    target_sources(zzt_qrcode PRIVATE ${zzt_public_headers} "${zzt_ios_modulemap}")
+    set(zzt_ios_privacy_manifest "${CMAKE_CURRENT_SOURCE_DIR}/ios/PrivacyInfo.xcprivacy")
+    set_source_files_properties("${zzt_ios_privacy_manifest}" PROPERTIES MACOSX_PACKAGE_LOCATION "Resources")
+    target_sources(zzt_qrcode PRIVATE ${zzt_public_headers} "${zzt_ios_modulemap}" "${zzt_ios_privacy_manifest}")
     set_target_properties(zzt_qrcode PROPERTIES
             FRAMEWORK TRUE
             MACOSX_RPATH TRUE

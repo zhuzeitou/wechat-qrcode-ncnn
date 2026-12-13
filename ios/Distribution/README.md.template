@@ -29,3 +29,10 @@ func scan(_ data: Data) async throws -> [String] {
 | Source commit | [@@SOURCE_COMMIT@@](https://github.com/@@SOURCE_REPO@@/tree/@@SOURCE_COMMIT@@) |
 | Native release tag | [@@NATIVE_RELEASE_TAG@@](https://github.com/@@SOURCE_REPO@@/releases/tag/@@NATIVE_RELEASE_TAG@@) |
 | [XCFramework ZIP](@@BINARY_URL@@) SHA-256 | `@@BINARY_CHECKSUM@@` |
+
+## License, third-party notices, and privacy
+
+Retain [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES) with your
+app's redistribution materials. Each native slice includes
+`zzt_qrcode.framework/PrivacyInfo.xcprivacy`. Recognition runs on device; your app
+is responsible for any subsequent collection or sharing of images or results.
