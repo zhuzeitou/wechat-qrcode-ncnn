@@ -12,7 +12,7 @@ namespace ZZT.QRCode.Native
         int DetectAndDecodeData(Bridge.NativeDetector detector, ReadOnlySpan<byte> data, out Bridge.NativeResult result);
         int DetectAndDecodePath(Bridge.NativeDetector detector, string path, out Bridge.NativeResult result);
         int DetectAndDecodePixels(Bridge.NativeDetector detector, ReadOnlySpan<byte> pixels, int format,
-            int width, int height, int stride, out Bridge.NativeResult result);
+            int width, int height, int stride, int rowOrder, out Bridge.NativeResult result);
         int ReleaseResult(Bridge.NativeResult result);
         int GetResultSize(Bridge.NativeResult result, ref int size);
         int GetResultText(Bridge.NativeResult result, int index, byte[] buf, ref int bufLen);
@@ -58,15 +58,17 @@ namespace ZZT.QRCode.Native
             => Bridge.DetectAndDecode(detector, path, out result);
 
         public int DetectAndDecodePixels(Bridge.NativeDetector detector, ReadOnlySpan<byte> pixels, int format,
-            int width, int height, int stride, out Bridge.NativeResult result)
+            int width, int height, int stride, int rowOrder, out Bridge.NativeResult result)
         {
             if (pixels.IsEmpty)
             {
                 result = default;
                 return (int)QrcodeResults.ErrorCode.ErrorInvalidArgument;
             }
-            return Bridge.DetectAndDecode(detector, in MemoryMarshal.GetReference(pixels),
-                format, width, height, stride, out result);
+            ref byte first = ref MemoryMarshal.GetReference(pixels);
+            return rowOrder == (int)QrcodeDetector.RowOrder.TopDown
+                ? Bridge.DetectAndDecode(detector, in first, format, width, height, stride, out result)
+                : Bridge.DetectAndDecode(detector, in first, format, width, height, stride, rowOrder, out result);
         }
 
         public int ReleaseResult(Bridge.NativeResult result) => Bridge.ReleaseResult(result);
@@ -175,6 +177,10 @@ namespace ZZT.QRCode.Native
             CallingConvention = CallingConvention.Cdecl)]
         internal static extern int DetectAndDecode(NativeDetector detector, in byte pixels, int format, int width,
             int height, int stride, out NativeResult result);
+
+        [DllImport(DLLName, EntryPoint = "zzt_qrcode_detect_and_decode_pixels_ex", CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int DetectAndDecode(NativeDetector detector, in byte pixels, int format, int width,
+            int height, int stride, int rowOrder, out NativeResult result);
 
         [DllImport(DLLName, EntryPoint = "zzt_qrcode_release_result", CallingConvention = CallingConvention.Cdecl)]
         internal static extern int ReleaseResult(NativeResult result);

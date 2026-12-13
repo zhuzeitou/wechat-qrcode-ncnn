@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Text;
 using System.Threading;
+using UnityEngine;
 using ZZT.QRCode.Native;
 
 namespace ZZT.QRCode.Tests
@@ -134,6 +135,91 @@ namespace ZZT.QRCode.Tests
             return buffer;
         }
 
+        internal static byte[] RenderQrOnCanvas(
+            string[] matrix,
+            QrcodeDetector.PixelFormat format,
+            int width,
+            int height,
+            int offsetX,
+            int offsetY,
+            int moduleSize = 8,
+            int quietZone = 4,
+            bool bottomUp = false)
+        {
+            if (matrix == null || matrix.Length == 0)
+            {
+                throw new ArgumentException("QR matrix must be non-empty.", nameof(matrix));
+            }
+
+            if (width <= 0) throw new ArgumentOutOfRangeException(nameof(width));
+            if (height <= 0) throw new ArgumentOutOfRangeException(nameof(height));
+            if (offsetX < 0) throw new ArgumentOutOfRangeException(nameof(offsetX));
+            if (offsetY < 0) throw new ArgumentOutOfRangeException(nameof(offsetY));
+            if (moduleSize <= 0) throw new ArgumentOutOfRangeException(nameof(moduleSize));
+            if (quietZone < 0) throw new ArgumentOutOfRangeException(nameof(quietZone));
+
+            int dim = matrix.Length;
+            for (int i = 0; i < dim; i++)
+            {
+                if (matrix[i] == null || matrix[i].Length != dim)
+                {
+                    throw new ArgumentException("QR matrix must be square.", nameof(matrix));
+                }
+            }
+
+            int bpp = GetBytesPerPixel(format);
+            int blockSize = checked((dim + 2 * quietZone) * moduleSize);
+            if (offsetX + blockSize > width || offsetY + blockSize > height)
+            {
+                throw new ArgumentException("QR code does not fit on the canvas.", nameof(matrix));
+            }
+
+            byte[] buffer = new byte[checked(width * height * bpp)];
+            for (int i = 0; i < buffer.Length; i++)
+            {
+                buffer[i] = 0xFF;
+            }
+
+            for (int y = 0; y < blockSize; y++)
+            {
+                int my = y / moduleSize - quietZone;
+                int logicalY = offsetY + y;
+                int destY = bottomUp ? height - 1 - logicalY : logicalY;
+                int rowOffset = destY * width * bpp;
+
+                for (int x = 0; x < blockSize; x++)
+                {
+                    int mx = x / moduleSize - quietZone;
+                    bool black = mx >= 0 && mx < dim && my >= 0 && my < dim && matrix[my][mx] == '#';
+                    WritePixel(buffer, rowOffset + (offsetX + x) * bpp, format, black ? (byte)0 : (byte)255);
+                }
+            }
+
+            return buffer;
+        }
+
+        internal static Color32[] RenderQrColor32(
+            string[] matrix,
+            int width,
+            int height,
+            int offsetX,
+            int offsetY,
+            int moduleSize = 4,
+            int quietZone = 4,
+            bool bottomUp = true)
+        {
+            byte[] rgba = RenderQrOnCanvas(matrix, QrcodeDetector.PixelFormat.RGBA, width, height,
+                offsetX, offsetY, moduleSize, quietZone, bottomUp);
+            var colors = new Color32[checked(width * height)];
+            for (int i = 0; i < colors.Length; i++)
+            {
+                int offset = i * 4;
+                colors[i] = new Color32(rgba[offset], rgba[offset + 1], rgba[offset + 2], rgba[offset + 3]);
+            }
+
+            return colors;
+        }
+
         internal static byte[] RenderQrPgmBytes(string[] matrix, int moduleSize = 8, int quietZone = 4)
         {
             byte[] pixels = RenderQrPixels(matrix, QrcodeDetector.PixelFormat.Gray, moduleSize, quietZone);
@@ -226,6 +312,45 @@ namespace ZZT.QRCode.Tests
         }
     }
 
+    /// <summary>
+    /// Reusable fake WebCamTexture frame source shared by detector and frame processor tests.
+    /// </summary>
+    internal sealed class FakeWebCamFrameSource : IWebCamFrameSource
+    {
+        public bool IsValid { get; set; } = true;
+        public int Width { get; set; }
+        public int Height { get; set; }
+        public bool DidUpdateThisFrame { get; set; } = true;
+        public bool VideoVerticallyMirrored { get; set; }
+        public Color32[] Frame { get; set; } = Array.Empty<Color32>();
+
+        public int GetPixels32CallCount { get; private set; }
+        public Color32[] LastBuffer { get; private set; }
+        public List<Color32[]> Buffers { get; } = new();
+
+        public Color32[] GetPixels32(Color32[] colors)
+        {
+            GetPixels32CallCount++;
+            LastBuffer = colors;
+            if (colors == null)
+            {
+                return Frame == null ? Array.Empty<Color32>() : (Color32[])Frame.Clone();
+            }
+
+            Buffers.Add(colors);
+            int count = Math.Min(Frame?.Length ?? 0, colors.Length);
+            if (count > 0) Array.Copy(Frame, colors, count);
+            return colors;
+        }
+
+        public void ResetTracking()
+        {
+            GetPixels32CallCount = 0;
+            LastBuffer = null;
+            Buffers.Clear();
+        }
+    }
+
     internal sealed class FakeNativeBridge : INativeBridge
     {
         internal Bridge.NativeDetector DetectorHandle = new Bridge.NativeDetector(new IntPtr(101));
@@ -258,6 +383,7 @@ namespace ZZT.QRCode.Tests
         internal byte[] LastData;
         internal byte[] LastPixels;
         internal int LastStride;
+        internal int LastRowOrder;
 
         internal int CreateError;
         internal int CreateLoggerError;
@@ -391,11 +517,12 @@ namespace ZZT.QRCode.Tests
         }
 
         public int DetectAndDecodePixels(Bridge.NativeDetector detector, ReadOnlySpan<byte> pixels, int format,
-            int width, int height, int stride, out Bridge.NativeResult result)
+            int width, int height, int stride, int rowOrder, out Bridge.NativeResult result)
         {
             BeginDecode(out result);
             LastPixels = pixels.ToArray();
             LastStride = stride;
+            LastRowOrder = rowOrder;
             return 0;
         }
 

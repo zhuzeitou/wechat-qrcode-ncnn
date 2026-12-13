@@ -1,5 +1,6 @@
 using System;
 using System.Runtime.InteropServices;
+using Unity.Collections;
 
 namespace UnityEngine
 {
@@ -25,6 +26,23 @@ namespace UnityEngine
         public RuntimeInitializeOnLoadMethodAttribute(RuntimeInitializeLoadType loadType)
         {
             this.loadType = loadType;
+        }
+    }
+
+    public class UnityException : Exception
+    {
+        public UnityException()
+        {
+        }
+
+        public UnityException(string message)
+            : base(message)
+        {
+        }
+
+        public UnityException(string message, Exception innerException)
+            : base(message, innerException)
+        {
         }
     }
 
@@ -81,8 +99,23 @@ namespace UnityEngine
         {
             if (obj != null)
             {
-                obj._destroyed = true;
+                obj.MarkDestroyed();
             }
+        }
+
+        private void MarkDestroyed()
+        {
+            if (_destroyed)
+            {
+                return;
+            }
+
+            _destroyed = true;
+            OnDestroyed();
+        }
+
+        protected virtual void OnDestroyed()
+        {
         }
     }
 
@@ -90,6 +123,7 @@ namespace UnityEngine
     {
         private readonly byte[] _rawData;
         private readonly Color32[] _pixels;
+        private GCHandle _pixelDataPin;
         private bool _isReadable;
 
         public int width { get; }
@@ -151,6 +185,46 @@ namespace UnityEngine
             byte[] copy = new byte[_rawData.Length];
             Buffer.BlockCopy(_rawData, 0, copy, 0, copy.Length);
             return copy;
+        }
+
+        public NativeArray<T> GetPixelData<T>(int mipLevel = 0) where T : struct
+        {
+            if (IsDestroyed)
+            {
+                throw new UnityException("Texture2D has been destroyed.");
+            }
+
+            if (!_isReadable)
+            {
+                throw new UnityException("Texture2D is not readable.");
+            }
+
+            if (mipLevel != 0)
+            {
+                throw new UnityException($"Mip level {mipLevel} is not available.");
+            }
+
+            int elementSize = Marshal.SizeOf<T>();
+            if (elementSize <= 0 || _rawData.Length % elementSize != 0)
+            {
+                throw new UnityException($"Texture data is not compatible with {typeof(T).Name}.");
+            }
+
+            if (!_pixelDataPin.IsAllocated)
+            {
+                _pixelDataPin = GCHandle.Alloc(_rawData, GCHandleType.Pinned);
+            }
+
+            return new NativeArray<T>(_pixelDataPin, _rawData.Length / elementSize);
+        }
+
+        protected override void OnDestroyed()
+        {
+            if (_pixelDataPin.IsAllocated)
+            {
+                _pixelDataPin.Free();
+                _pixelDataPin = default;
+            }
         }
 
         public void SetPixels32(Color32[] colors)
@@ -355,6 +429,309 @@ namespace UnityEngine
                     }
                     break;
             }
+        }
+    }
+
+    public sealed class WebCamTexture : Object
+    {
+        private readonly Color32[] _pixels;
+        private bool _isPlaying;
+
+        public int width { get; }
+        public int height { get; }
+        public string deviceName { get; }
+        public bool isPlaying => _isPlaying && !IsDestroyed;
+        public bool didUpdateThisFrame { get; set; }
+        public bool videoVerticallyMirrored { get; set; }
+
+        public WebCamTexture(int width, int height, int fps = 30)
+        {
+            this.width = width;
+            this.height = height;
+            deviceName = "stub-camera";
+            _pixels = width > 0 && height > 0
+                ? new Color32[checked(width * height)]
+                : Array.Empty<Color32>();
+        }
+
+        public WebCamTexture(string deviceName, int width, int height, int fps = 30)
+            : this(width, height, fps)
+        {
+            this.deviceName = deviceName ?? string.Empty;
+        }
+
+        public void Play()
+        {
+            _isPlaying = true;
+            didUpdateThisFrame = true;
+        }
+
+        public void Stop()
+        {
+            _isPlaying = false;
+        }
+
+        public void SetPixels32(Color32[] colors)
+        {
+            if (IsDestroyed)
+            {
+                throw new UnityException("WebCamTexture has been destroyed.");
+            }
+
+            if (colors == null)
+            {
+                throw new ArgumentNullException(nameof(colors));
+            }
+
+            if (colors.Length < _pixels.Length)
+            {
+                throw new ArgumentException(
+                    $"Expected at least {_pixels.Length} pixels for {width}x{height}, got {colors.Length}.",
+                    nameof(colors));
+            }
+
+            Array.Copy(colors, _pixels, _pixels.Length);
+            didUpdateThisFrame = true;
+        }
+
+        public Color32[] GetPixels32(Color32[] colors = null)
+        {
+            if (IsDestroyed)
+            {
+                throw new UnityException("WebCamTexture has been destroyed.");
+            }
+
+            if (colors != null)
+            {
+                if (colors.Length < _pixels.Length)
+                {
+                    throw new ArgumentException(
+                        $"Expected at least {_pixels.Length} pixels for {width}x{height}, got {colors.Length}.",
+                        nameof(colors));
+                }
+
+                Array.Copy(_pixels, colors, _pixels.Length);
+                return colors;
+            }
+
+            Color32[] copy = new Color32[_pixels.Length];
+            Array.Copy(_pixels, copy, copy.Length);
+            return copy;
+        }
+    }
+}
+
+namespace Unity.Collections
+{
+    public enum Allocator
+    {
+        Invalid = 0,
+        None = 1,
+        Temp = 2,
+        TempJob = 3,
+        Persistent = 4
+    }
+
+    public enum NativeArrayOptions
+    {
+        UninitializedMemory = 0,
+        ClearMemory = 1
+    }
+
+    public struct NativeArray<T> : IDisposable where T : struct
+    {
+        private IntPtr _buffer;
+        private GCHandle _pin;
+        private int _length;
+        private int _elementSize;
+        private bool _ownsMemory;
+        private bool _created;
+
+        public NativeArray(int length, Allocator allocator,
+            NativeArrayOptions options = NativeArrayOptions.ClearMemory)
+        {
+            if (length < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(length));
+            }
+
+            _buffer = IntPtr.Zero;
+            _pin = default;
+            _length = length;
+            _elementSize = Marshal.SizeOf<T>();
+            _ownsMemory = true;
+            _created = true;
+
+            if (length == 0)
+            {
+                return;
+            }
+
+            long bytes = (long)length * _elementSize;
+            if (bytes > int.MaxValue)
+            {
+                throw new ArgumentOutOfRangeException(nameof(length), "NativeArray allocation is too large.");
+            }
+
+            _buffer = Marshal.AllocHGlobal((IntPtr)bytes);
+            if (options == NativeArrayOptions.ClearMemory)
+            {
+                unsafe
+                {
+                    new Span<byte>((void*)_buffer, (int)bytes).Clear();
+                }
+            }
+        }
+
+        public NativeArray(T[] array, Allocator allocator)
+        {
+            if (array == null)
+            {
+                throw new ArgumentNullException(nameof(array));
+            }
+
+            _buffer = IntPtr.Zero;
+            _pin = default;
+            _length = array.Length;
+            _elementSize = Marshal.SizeOf<T>();
+            _ownsMemory = true;
+            _created = true;
+
+            if (array.Length == 0)
+            {
+                return;
+            }
+
+            long bytes = (long)_length * _elementSize;
+            if (bytes > int.MaxValue)
+            {
+                throw new ArgumentOutOfRangeException(nameof(array), "NativeArray allocation is too large.");
+            }
+
+            _buffer = Marshal.AllocHGlobal((IntPtr)bytes);
+            GCHandle source = GCHandle.Alloc(array, GCHandleType.Pinned);
+            try
+            {
+                unsafe
+                {
+                    Buffer.MemoryCopy((void*)source.AddrOfPinnedObject(), (void*)_buffer, bytes, bytes);
+                }
+            }
+            finally
+            {
+                source.Free();
+            }
+        }
+
+        internal NativeArray(GCHandle pin, int length)
+        {
+            if (!pin.IsAllocated)
+            {
+                throw new ArgumentException("Pin must be allocated.", nameof(pin));
+            }
+
+            _pin = pin;
+            _buffer = pin.AddrOfPinnedObject();
+            _length = length;
+            _elementSize = Marshal.SizeOf<T>();
+            _ownsMemory = false;
+            _created = true;
+        }
+
+        public int Length => _created ? _length : 0;
+
+        public bool IsCreated => _created;
+
+        internal IntPtr UnsafeBufferPointer => _buffer;
+
+        public T this[int index]
+        {
+            get
+            {
+                CheckIndex(index);
+                return Marshal.PtrToStructure<T>(IntPtr.Add(_buffer, index * _elementSize));
+            }
+            set
+            {
+                CheckIndex(index);
+                Marshal.StructureToPtr(value, IntPtr.Add(_buffer, index * _elementSize), false);
+            }
+        }
+
+        public T[] ToArray()
+        {
+            if (!_created || _length == 0)
+            {
+                return Array.Empty<T>();
+            }
+
+            T[] result = new T[_length];
+            GCHandle destination = GCHandle.Alloc(result, GCHandleType.Pinned);
+            try
+            {
+                long bytes = (long)_length * _elementSize;
+                unsafe
+                {
+                    Buffer.MemoryCopy((void*)_buffer, (void*)destination.AddrOfPinnedObject(), bytes, bytes);
+                }
+            }
+            finally
+            {
+                destination.Free();
+            }
+
+            return result;
+        }
+
+        public void Dispose()
+        {
+            if (!_created)
+            {
+                return;
+            }
+
+            if (_ownsMemory && _buffer != IntPtr.Zero)
+            {
+                Marshal.FreeHGlobal(_buffer);
+            }
+
+            // Non-owning views share the owner's pinned handle; the owner releases it.
+            _buffer = IntPtr.Zero;
+            _pin = default;
+            _length = 0;
+            _elementSize = 0;
+            _ownsMemory = false;
+            _created = false;
+        }
+
+        private void CheckIndex(int index)
+        {
+            if (!_created)
+            {
+                throw new ObjectDisposedException(nameof(NativeArray<T>));
+            }
+
+            if ((uint)index >= (uint)_length)
+            {
+                throw new IndexOutOfRangeException(
+                    $"Index {index} is out of range for NativeArray of length {_length}.");
+            }
+        }
+    }
+}
+
+namespace Unity.Collections.LowLevel.Unsafe
+{
+    public static class NativeArrayUnsafeUtility
+    {
+        public static unsafe void* GetUnsafeReadOnlyPtr<T>(this NativeArray<T> nativeArray) where T : struct
+        {
+            return (void*)nativeArray.UnsafeBufferPointer;
+        }
+
+        public static unsafe void* GetUnsafePtr<T>(this NativeArray<T> nativeArray) where T : struct
+        {
+            return (void*)nativeArray.UnsafeBufferPointer;
         }
     }
 }

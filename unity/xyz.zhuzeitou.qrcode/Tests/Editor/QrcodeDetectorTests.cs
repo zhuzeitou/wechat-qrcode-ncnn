@@ -8,12 +8,14 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using NUnit.Framework;
+using Unity.Collections;
 using UnityEngine;
 using ZZT.QRCode.Native;
 using static ZZT.QRCode.Tests.QrcodeTestFixtures;
 using Format = ZZT.QRCode.QrcodeDetector.PixelFormat;
 using Error = ZZT.QRCode.QrcodeResults.ErrorCode;
 using Ownership = ZZT.QRCode.QrcodeDetector.InputOwnership;
+using RowOrder = ZZT.QRCode.QrcodeDetector.RowOrder;
 
 namespace ZZT.QRCode.Tests
 {
@@ -32,6 +34,37 @@ namespace ZZT.QRCode.Tests
         {
             Assert.IsTrue(task.Wait(TimeSpan.FromSeconds(5)), "Async task timed out.");
             return task.GetAwaiter().GetResult();
+        }
+
+        private static void AssertPointsMatch(QrcodeResults.ResultPoint[] expected,
+            QrcodeResults.ResultPoint[] actual, float tolerance)
+        {
+            Assert.AreEqual(expected.Length, actual.Length);
+            for (int i = 0; i < expected.Length; i++)
+            {
+                Assert.IsTrue(Math.Abs(expected[i].X - actual[i].X) <= tolerance, $"Point {i} X differs.");
+                Assert.IsTrue(Math.Abs(expected[i].Y - actual[i].Y) <= tolerance, $"Point {i} Y differs.");
+            }
+        }
+
+        private static void AssertPointsNormalizedTopDown(QrcodeResults.ResultPoint[] points, float maxY)
+        {
+            foreach (var point in points)
+            {
+                Assert.IsTrue(point.Y < maxY, $"Point {point} was not normalized to top-down coordinates.");
+            }
+        }
+
+        private static byte[] PackRgbaToRgb565(byte[] rgba)
+        {
+            var packed = new byte[checked(rgba.Length / 4 * 2)];
+            for (int i = 0; i < packed.Length; i += 2)
+            {
+                // Monochrome module bytes are 0x00 or 0xFF, which map to 0x0000 and 0xFFFF in RGB565.
+                packed[i] = packed[i + 1] = rgba[i * 2];
+            }
+
+            return packed;
         }
 
         [Test]
@@ -217,31 +250,303 @@ namespace ZZT.QRCode.Tests
         }
 
         [Test]
-        public void TextureRowsAreFlippedForRawAndConvertedFormats()
+        public void TextureDecodeUsesBottomUpZeroCopyWithoutMutatingTexture()
         {
             using var detector = new QrcodeDetector();
             Assert.AreEqual(Error.ErrorInvalidArgument, detector.DetectAndDecodeSync((Texture2D)null).Error);
+
+            const int width = 320;
+            const int height = 240;
+            byte[] topDown = RenderQrOnCanvas(QrV1Hello, Format.RGBA, width, height, 24, 20, 4, 4, false);
+            var reference = detector.DetectAndDecodeSync(topDown, Format.RGBA, width, height, 0);
+            CheckQr(reference);
+            AssertPointsNormalizedTopDown(reference.Results[0].Points, 140f);
+
+            byte[] bottomUp = RenderQrOnCanvas(QrV1Hello, Format.RGBA, width, height, 24, 20, 4, 4, true);
             foreach (var format in new[] { TextureFormat.RGBA32, TextureFormat.RGB565 })
             {
-                var texture = new Texture2D(232, 232, format, false);
+                var texture = new Texture2D(width, height, format, false);
                 try
                 {
-                    byte[] rgba = RenderQrPixels(QrV1Hello, Format.RGBA, 8, 4, 0, false, true);
-                    if (format == TextureFormat.RGB565)
-                    {
-                        // Monochrome black and white are 0x0000 and 0xffff in RGB565.
-                        var packed = new byte[232 * 232 * 2];
-                        for (int i = 0; i < packed.Length; i += 2) packed[i] = packed[i + 1] = rgba[i * 2];
-                        texture.LoadRawTextureData(packed);
-                    }
-                    else texture.LoadRawTextureData(rgba);
+                    texture.LoadRawTextureData(format == TextureFormat.RGB565
+                        ? PackRgbaToRgb565(bottomUp)
+                        : bottomUp);
                     texture.Apply(false, false);
-                    CheckQr(detector.DetectAndDecodeSync(texture));
+                    byte[] before = texture.GetRawTextureData();
+
+                    var result = detector.DetectAndDecodeSync(texture);
+                    CheckQr(result);
+                    Assert.IsTrue(before.SequenceEqual(texture.GetRawTextureData()));
+                    AssertPointsMatch(reference.Results[0].Points, result.Results[0].Points, 2f);
+
                     texture.Apply(false, true);
                     Assert.AreEqual(Error.ErrorInvalidArgument, detector.DetectAndDecodeSync(texture).Error);
                 }
                 finally { UnityEngine.Object.DestroyImmediate(texture); }
             }
+        }
+
+        [Test]
+        public void ByteArrayRowOrderOverloadsNormalizeBottomUpPoints()
+        {
+            using var detector = new QrcodeDetector();
+            const int width = 320;
+            const int height = 240;
+            byte[] topDown = RenderQrOnCanvas(QrV1Hello, Format.RGBA, width, height, 24, 20, 4, 4, false);
+            byte[] bottomUp = RenderQrOnCanvas(QrV1Hello, Format.RGBA, width, height, 24, 20, 4, 4, true);
+
+            var reference = detector.DetectAndDecodeSync(topDown, Format.RGBA, width, height, 0, RowOrder.TopDown);
+            var syncResult = detector.DetectAndDecodeSync(bottomUp, Format.RGBA, width, height, 0, RowOrder.BottomUp);
+            CheckQr(reference);
+            CheckQr(syncResult);
+            AssertPointsMatch(reference.Results[0].Points, syncResult.Results[0].Points, 2f);
+
+            var asyncResult = WaitResult(
+                detector.DetectAndDecode(bottomUp, Format.RGBA, width, height, 0, RowOrder.BottomUp));
+            CheckQr(asyncResult);
+            AssertPointsMatch(reference.Results[0].Points, asyncResult.Results[0].Points, 2f);
+        }
+
+        [Test]
+        public void AsyncTextureSnapshotSurvivesImmediateDestruction()
+        {
+            using var detector = new QrcodeDetector();
+            const int width = 320;
+            const int height = 240;
+            var texture = new Texture2D(width, height, TextureFormat.RGBA32, false);
+            texture.LoadRawTextureData(RenderQrOnCanvas(QrV1Hello, Format.RGBA, width, height, 24, 20, 4, 4, true));
+            texture.Apply(false, false);
+
+            var task = detector.DetectAndDecode(texture);
+            UnityEngine.Object.DestroyImmediate(texture);
+            CheckQr(WaitResult(task));
+        }
+
+        [Test]
+        public void NativeArraySyncSupportsRowOrderAndPaddedRows()
+        {
+            using var detector = new QrcodeDetector();
+
+            var topDown = new NativeArray<byte>(RenderQrPixels(QrV1Hello, Format.RGBA), Allocator.Persistent);
+            try
+            {
+                CheckQr(detector.DetectAndDecodeSync(topDown, Format.RGBA, 232, 232));
+            }
+            finally
+            {
+                topDown.Dispose();
+            }
+
+            var bottomUp = new NativeArray<byte>(
+                RenderQrPixels(QrV1Hello, Format.RGBA, 8, 4, 0, false, true), Allocator.Persistent);
+            try
+            {
+                CheckQr(detector.DetectAndDecodeSync(bottomUp, Format.RGBA, 232, 232, 0, RowOrder.BottomUp));
+            }
+            finally
+            {
+                bottomUp.Dispose();
+            }
+
+            var padded = new NativeArray<byte>(
+                RenderQrPixels(QrV1Hello, Format.Gray, 8, 4, 32, false, true), Allocator.Persistent);
+            try
+            {
+                CheckQr(detector.DetectAndDecodeSync(padded, Format.Gray, 232, 232, 264, RowOrder.BottomUp));
+            }
+            finally
+            {
+                padded.Dispose();
+            }
+        }
+
+        [Test]
+        public void NativeArrayRejectsUncreatedAndDisposedBuffers()
+        {
+            var bridge = new FakeNativeBridge();
+            using var detector = new QrcodeDetector(bridge);
+            var uncreated = default(NativeArray<byte>);
+            Assert.AreEqual(Error.ErrorInvalidArgument,
+                detector.DetectAndDecodeSync(uncreated, Format.Gray, 2, 2).Error);
+            Assert.AreEqual(Error.ErrorInvalidArgument,
+                WaitResult(detector.DetectAndDecode(uncreated, Format.Gray, 2, 2)).Error);
+
+            var disposed = new NativeArray<byte>(new byte[4], Allocator.Persistent);
+            disposed.Dispose();
+            Assert.AreEqual(Error.ErrorInvalidArgument,
+                detector.DetectAndDecodeSync(disposed, Format.Gray, 2, 2).Error);
+            Assert.AreEqual(Error.ErrorInvalidArgument,
+                WaitResult(detector.DetectAndDecode(disposed, Format.Gray, 2, 2)).Error);
+
+            var live = new NativeArray<byte>(new byte[4], Allocator.Persistent);
+            try
+            {
+                using var disposedDetector = new QrcodeDetector(new FakeNativeBridge());
+                disposedDetector.Dispose();
+                Assert.AreEqual(Error.ErrorInvalidHandle,
+                    disposedDetector.DetectAndDecodeSync(live, Format.Gray, 2, 2).Error);
+                Assert.AreEqual(Error.ErrorInvalidHandle,
+                    WaitResult(disposedDetector.DetectAndDecode(live, Format.Gray, 2, 2)).Error);
+            }
+            finally
+            {
+                live.Dispose();
+            }
+
+            Assert.AreEqual(0, bridge.DecodeCalls);
+        }
+
+        [Test]
+        public void NativeArrayAsyncCopySnapshotsBeforeCallerDisposal()
+        {
+            using var detector = new QrcodeDetector();
+            var array = new NativeArray<byte>(
+                RenderQrPixels(QrV1Hello, Format.Gray, 8, 4, 32, false, true), Allocator.Persistent);
+            var task = detector.DetectAndDecode(array, Format.Gray, 232, 232, 264,
+                RowOrder.BottomUp, Ownership.Copy);
+            for (int i = 0; i < array.Length; i++)
+            {
+                array[i] = 0;
+            }
+
+            array.Dispose();
+            CheckQr(WaitResult(task));
+        }
+
+        [Test]
+        public void NativeArrayAsyncBorrowReadsTheLivePersistentBuffer()
+        {
+            using var gate = new SemaphoreSlim(0, 1);
+            var bridge = new FakeNativeBridge();
+            using var detector = new QrcodeDetector(bridge, gate);
+            var array = new NativeArray<byte>(new byte[4], Allocator.Persistent);
+            try
+            {
+                var task = detector.DetectAndDecode(array, Format.Gray, 2, 2, 0,
+                    RowOrder.TopDown, Ownership.Borrow);
+                for (int i = 0; i < array.Length; i++)
+                {
+                    array[i] = 10;
+                }
+
+                gate.Release();
+                Assert.AreEqual(Error.OK, WaitResult(task).Error);
+                Assert.IsTrue(bridge.LastPixels.All(value => value == 10));
+            }
+            finally
+            {
+                array.Dispose();
+            }
+        }
+
+        [Test]
+        public void WebCamFrameSourceReusesBufferAndHonorsMirroring()
+        {
+            const int width = 320;
+            const int height = 240;
+            int count = checked(width * height);
+            var bridge = new FakeNativeBridge { Size = 1, Text = "HELLO", Points = new float[6] };
+            using var detector = new QrcodeDetector(bridge);
+
+            var source = new FakeWebCamFrameSource
+            {
+                Width = width,
+                Height = height,
+                VideoVerticallyMirrored = false,
+                Frame = RenderQrColor32(QrV1Hello, width, height, 24, 20, 4, 4, true)
+            };
+            var buffer = new Color32[count];
+            CheckQr(detector.DetectAndDecodeSync(source, buffer));
+            Assert.AreEqual(1, source.GetPixels32CallCount);
+            Assert.IsTrue(ReferenceEquals(buffer, source.LastBuffer));
+            Assert.AreEqual((int)RowOrder.BottomUp, bridge.LastRowOrder);
+            Assert.IsTrue(MemoryMarshal.AsBytes(source.Frame.AsSpan(0, count)).SequenceEqual(bridge.LastPixels));
+
+            source.VideoVerticallyMirrored = true;
+            source.Frame = RenderQrColor32(QrV1Hello, width, height, 24, 20, 4, 4, false);
+            var mirrorBuffer = new Color32[count];
+            CheckQr(detector.DetectAndDecodeSync(source, mirrorBuffer));
+            Assert.AreEqual(2, source.GetPixels32CallCount);
+            Assert.IsTrue(ReferenceEquals(mirrorBuffer, source.LastBuffer));
+            Assert.AreEqual((int)RowOrder.TopDown, bridge.LastRowOrder);
+            Assert.IsTrue(MemoryMarshal.AsBytes(source.Frame.AsSpan(0, count)).SequenceEqual(bridge.LastPixels));
+
+            var undersized = new Color32[count - 1];
+            Assert.AreEqual(Error.ErrorInvalidArgument, detector.DetectAndDecodeSync(source, undersized).Error);
+            Assert.AreEqual(2, source.GetPixels32CallCount);
+
+            source.IsValid = false;
+            Assert.AreEqual(Error.ErrorInvalidArgument, detector.DetectAndDecodeSync(source, buffer).Error);
+            Assert.AreEqual(2, source.GetPixels32CallCount);
+
+            source.IsValid = true;
+            source.Width = 0;
+            Assert.AreEqual(Error.ErrorInvalidArgument, detector.DetectAndDecodeSync(source, buffer).Error);
+            Assert.AreEqual(2, source.GetPixels32CallCount);
+        }
+
+        [Test]
+        public void WebCamFrameSourceDecodesBottomUpQrWithNativeDetector()
+        {
+            using var detector = new QrcodeDetector();
+            const int width = 320;
+            const int height = 240;
+            var source = new FakeWebCamFrameSource
+            {
+                Width = width,
+                Height = height,
+                VideoVerticallyMirrored = false,
+                Frame = RenderQrColor32(QrV1Hello, width, height, 24, 20, 4, 4, true)
+            };
+            var result = detector.DetectAndDecodeSync(source, new Color32[checked(width * height)]);
+            CheckQr(result);
+            AssertPointsNormalizedTopDown(result.Results[0].Points, 140f);
+        }
+
+        [Test]
+        public void WebCamAsyncSnapshotsCallerBufferBeforeReturn()
+        {
+            const int width = 320;
+            const int height = 240;
+            int count = checked(width * height);
+            using var gate = new SemaphoreSlim(0, 1);
+            var bridge = new FakeNativeBridge { Size = 1, Text = "HELLO", Points = new float[6] };
+            using var detector = new QrcodeDetector(bridge, gate);
+
+            var source = new FakeWebCamFrameSource
+            {
+                Width = width,
+                Height = height,
+                VideoVerticallyMirrored = false,
+                Frame = RenderQrColor32(QrV1Hello, width, height, 24, 20, 4, 4, true)
+            };
+            var buffer = new Color32[count];
+            byte[] expected = MemoryMarshal.AsBytes(source.Frame.AsSpan(0, count)).ToArray();
+
+            var task = detector.DetectAndDecode(source, buffer);
+            Array.Clear(buffer, 0, buffer.Length);
+            gate.Release();
+
+            CheckQr(WaitResult(task));
+            Assert.AreEqual(1, source.GetPixels32CallCount);
+            Assert.IsTrue(ReferenceEquals(buffer, source.LastBuffer));
+            Assert.AreEqual((int)RowOrder.BottomUp, bridge.LastRowOrder);
+            Assert.IsTrue(expected.SequenceEqual(bridge.LastPixels));
+        }
+
+        [Test]
+        public void WebCamValidationRejectsNullsInvalidSourcesAndDisposedDetectors()
+        {
+            using var detector = new QrcodeDetector(new FakeNativeBridge());
+            Assert.AreEqual(Error.ErrorInvalidArgument, detector.DetectAndDecodeSync((WebCamTexture)null).Error);
+            Assert.AreEqual(Error.ErrorInvalidArgument, WaitResult(detector.DetectAndDecode((WebCamTexture)null)).Error);
+
+            var source = new FakeWebCamFrameSource { Width = 2, Height = 2, Frame = new Color32[4] };
+            var disposed = new QrcodeDetector(new FakeNativeBridge());
+            disposed.Dispose();
+            Assert.AreEqual(Error.ErrorInvalidHandle, disposed.DetectAndDecodeSync(source, new Color32[4]).Error);
+            Assert.AreEqual(Error.ErrorInvalidHandle, WaitResult(disposed.DetectAndDecode(source, new Color32[4])).Error);
+            Assert.AreEqual(0, source.GetPixels32CallCount);
         }
 
         [Test]
