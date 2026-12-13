@@ -35,6 +35,7 @@ jobs:
     uses: ./.github/workflows/reusable-ios-swift-tests.yml
     with:
       ios-artifact-name: ios-xcframework
+      sdk-artifact-name: ios-swift-sdk
 
   android-native-build:
     uses: ./.github/workflows/reusable-android-native.yml

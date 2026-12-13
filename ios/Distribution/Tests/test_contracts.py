@@ -274,22 +274,18 @@ class ConsumerSmokePreparationTests(unittest.TestCase):
             self.assertTrue(dst.is_file(), f'Missing staged file {dst}')
             self.assertEqual(dst.read_bytes(), src.read_bytes())
 
-    def test_consumer_modes(self):
+    def test_consumer_local_paths(self):
         with tempfile.TemporaryDirectory() as tmp:
-            mirror = 'wechat-qrcode-ncnn-swift'
-            candidate = Path(tmp).resolve() / mirror
-            candidate.mkdir()
+            sdk = Path(tmp).resolve() / 'ZZTQRCode'
+            sdk.mkdir()
             local = ROOT / 'ios'
-            (candidate / 'Package.swift').write_bytes((local / 'Package.swift').read_bytes())
-            cases = [
-                ('local', 'ios', ['--package-path', local], f'path: {json.dumps(str(local), ensure_ascii=False)}'),
-                ('candidate', mirror, ['--package-path', candidate], f'path: {json.dumps(str(candidate), ensure_ascii=False)}'),
-            ]
-            for mode, identity, args, dependency in cases:
-                with self.subTest(mode=mode):
-                    out = Path(tmp) / mode
-                    result = _run_cli(PREPARE_CONSUMER_CLI, '--mode', mode, *args, '--output-dir', out)
+            (sdk / 'Package.swift').write_bytes((local / 'Package.swift').read_bytes())
+            for path, identity, args in [(local, 'ios', []), (sdk, 'zztqrcode', ['--package-identity', 'zztqrcode'])]:
+                with self.subTest(package=path):
+                    out = Path(tmp) / f'consumer-{identity}'
+                    result = _run_cli(PREPARE_CONSUMER_CLI, '--package-path', path, *args, '--output-dir', out)
                     self.assertEqual(result.returncode, 0, result.stderr)
+                    dependency = f'path: {json.dumps(str(path), ensure_ascii=False)}'
                     rendered = (out / 'Package.swift').read_text(encoding='utf-8')
                     self.assertNotIn('@@', rendered)
                     self.assertIn(f'.product(name: "ZZTQRCode", package: "{identity}")', rendered)
@@ -299,13 +295,13 @@ class ConsumerSmokePreparationTests(unittest.TestCase):
     def test_rejects_invalid_inputs(self):
         with tempfile.TemporaryDirectory() as tmp:
             cases = [
-                ['local', '--package-path', tmp],
-                ['candidate', '--package-path', ROOT / 'ios', '--package-identity', 'wrong-identity'],
+                ['--package-path', tmp],
+                ['--package-path', ROOT / 'ios', '--package-identity', 'wrong-identity'],
             ]
             for index, args in enumerate(cases):
                 with self.subTest(args=args):
                     out = Path(tmp) / str(index)
-                    res = _run_cli(PREPARE_CONSUMER_CLI, '--mode', *args, '--output-dir', out)
+                    res = _run_cli(PREPARE_CONSUMER_CLI, *args, '--output-dir', out)
                     self.assertNotEqual(res.returncode, 0)
                     self.assertFalse(out.exists())
 

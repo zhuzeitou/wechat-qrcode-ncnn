@@ -6,10 +6,10 @@ on:
       ios-artifact-name:
         required: true
         type: string
-      distribution-artifact-name:
+      sdk-artifact-name:
         type: string
-        default: ios-swiftpm-distribution
-      expected-sdk-version:
+        default: ios-swift-sdk
+      expected-framework-version:
         type: string
         default: '1.0.0'
       expected-build-version:
@@ -25,29 +25,25 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Test distribution tooling
+      - name: Test packaging tooling
         run: python3 -m unittest discover -s ios/Distribution/Tests -v
 
-      - name: Download SwiftPM distribution
-        if: inputs.distribution-artifact-name != ''
+      - name: Download standalone Swift SDK
         uses: actions/download-artifact@v8.0.1
         with:
-          name: ${{ inputs.distribution-artifact-name }}
-          path: ${{ runner.temp }}/distribution
+          name: ${{ inputs.sdk-artifact-name }}
+          path: ${{ runner.temp }}/ios-swift-sdk
 
-      - name: Verify and stage the archived SDK
-        if: inputs.distribution-artifact-name != ''
+      - name: Verify downloaded Swift SDK
         env:
-          EXPECTED_SDK_VERSION: ${{ inputs.expected-sdk-version }}
+          EXPECTED_FRAMEWORK_VERSION: ${{ inputs.expected-framework-version }}
           EXPECTED_BUILD_VERSION: ${{ inputs.expected-build-version || github.run_number }}
         run: |
-          candidate="$RUNNER_TEMP/candidate-pkg/wechat-qrcode-ncnn-swift"
-          python3 ios/Distribution/Scripts/verify-distribution.py \
-            --distribution-dir "$RUNNER_TEMP/distribution" --repo-root "$GITHUB_WORKSPACE" \
-            --expected-sdk-version "$EXPECTED_SDK_VERSION" --expected-build-version "$EXPECTED_BUILD_VERSION" \
-            --expected-source-commit "$GITHUB_SHA" --require-swift-dump --stage-candidate "$candidate"
-          python3 ios/IntegrationTests/ConsumerSmoke/prepare-consumer.py \
-            --mode candidate --package-path "$candidate" --output-dir "$RUNNER_TEMP/consumer-candidate"
+          python3 ios/Distribution/Scripts/verify-sdk.py \
+            --sdk-dir "$RUNNER_TEMP/ios-swift-sdk" --repo-root "$GITHUB_WORKSPACE" \
+            --expected-framework-version "$EXPECTED_FRAMEWORK_VERSION" \
+            --expected-build-version "$EXPECTED_BUILD_VERSION" \
+            --expected-source-commit "$GITHUB_SHA" --require-swift-dump
 
       - uses: actions/download-artifact@v8.0.1
         with:
@@ -90,7 +86,8 @@ jobs:
         timeout-minutes: 10
         run: |
           python3 ios/IntegrationTests/ConsumerSmoke/prepare-consumer.py \
-            --mode local --package-path "$GITHUB_WORKSPACE/ios" \
+            --package-path "$RUNNER_TEMP/ios-swift-sdk/ZZTQRCode" \
+            --package-identity zztqrcode \
             --output-dir "$RUNNER_TEMP/consumer-smoke"
 
       - name: Test external consumer on iOS Simulator
@@ -113,16 +110,6 @@ jobs:
               SWIFT_VERSION=6 SWIFT_STRICT_CONCURRENCY=complete \
               2>&1 | tee "$RUNNER_TEMP/consumer-swift6.log"
           fi
-
-      - name: Test extracted SwiftPM candidate on iOS Simulator
-        if: inputs.distribution-artifact-name != ''
-        timeout-minutes: 10
-        shell: bash
-        run: |
-          cd "$RUNNER_TEMP/consumer-candidate"
-          xcodebuild test -scheme ConsumerSmoke -destination "platform=iOS Simulator,id=$SIM_UDID" \
-            -derivedDataPath "$RUNNER_TEMP/DerivedData-consumer-candidate" SWIFT_STRICT_CONCURRENCY=complete \
-            2>&1 | tee "$RUNNER_TEMP/consumer-candidate-simulator.log"
 
       - name: Annotate consumer failures
         if: failure()

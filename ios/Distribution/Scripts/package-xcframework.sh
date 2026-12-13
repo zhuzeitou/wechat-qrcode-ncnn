@@ -8,11 +8,9 @@ Usage: package-xcframework.sh \
   --sim-arm64-framework <path> \
   --sim-x86-64-framework <path> \
   --xcframework-dir <dir> \
-  --archive-dir <dir> \
   --expected-version <version> \
   --expected-build <build> \
-  [--expected-min-os <version>] \
-  [--github-output <path>]
+  [--expected-min-os <version>]
 EOF
 }
 
@@ -21,11 +19,9 @@ os64_framework=""
 sim_arm64_framework=""
 sim_x86_64_framework=""
 xcframework_dir=""
-archive_dir=""
 expected_version=""
 expected_build=""
 expected_min_os="13.0"
-github_output=""
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -34,11 +30,9 @@ while [ "$#" -gt 0 ]; do
     --sim-arm64-framework) sim_arm64_framework="${2:?}" ;;
     --sim-x86-64-framework) sim_x86_64_framework="${2:?}" ;;
     --xcframework-dir) xcframework_dir="${2:?}" ;;
-    --archive-dir) archive_dir="${2:?}" ;;
     --expected-version) expected_version="${2:?}" ;;
     --expected-build) expected_build="${2:?}" ;;
     --expected-min-os) expected_min_os="${2:?}" ;;
-    --github-output) github_output="${2:?}" ;;
     *) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
   shift 2
@@ -49,7 +43,6 @@ for var_name in \
   sim_arm64_framework \
   sim_x86_64_framework \
   xcframework_dir \
-  archive_dir \
   expected_version \
   expected_build; do
   if [ -z "${!var_name}" ]; then
@@ -59,12 +52,10 @@ for var_name in \
   fi
 done
 
-mkdir -p "$xcframework_dir" "$archive_dir"
+mkdir -p "$xcframework_dir"
 xcframework_path="$xcframework_dir/zzt_qrcode.xcframework"
-zip_path="$archive_dir/zzt_qrcode.xcframework.zip"
-checksum_path="$zip_path.sha256"
-if [[ -e "$xcframework_path" || -e "$zip_path" || -e "$checksum_path" ]]; then
-  echo "Use fresh output directories; refusing to overwrite existing artifacts" >&2
+if [[ -e "$xcframework_path" || -L "$xcframework_path" ]]; then
+  echo "Refusing to overwrite $xcframework_path" >&2
   exit 1
 fi
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -123,34 +114,3 @@ xcodebuild -create-xcframework \
 # Actions' artifact transport resets binary permissions to 0644.
 chmod 755 "$xcframework_path"/*/zzt_qrcode.framework/zzt_qrcode
 python3 "$inspect_py" check-xcframework "$xcframework_path" "${versions[@]}"
-
-ditto -c -k --norsrc --noextattr --noqtn --keepParent "$xcframework_path" "$zip_path"
-
-swift_checksum="$(swift package compute-checksum "$zip_path")"
-shasum_checksum="$(shasum -a 256 "$zip_path" | awk '{print $1}')"
-
-if ! [[ "$swift_checksum" =~ ^[0-9a-f]{64}$ ]]; then
-  echo "Invalid SwiftPM checksum: $swift_checksum" >&2
-  exit 1
-fi
-if [ "$swift_checksum" != "$shasum_checksum" ]; then
-  echo "Checksum mismatch: swift='$swift_checksum' shasum='$shasum_checksum'" >&2
-  exit 1
-fi
-
-printf '%s  zzt_qrcode.xcframework.zip\n' "$swift_checksum" > "$checksum_path"
-(cd "$archive_dir" && shasum -a 256 -c "zzt_qrcode.xcframework.zip.sha256")
-
-python3 "$inspect_py" check-zip "$zip_path" "${versions[@]}"
-
-extract_dir="$tmp_dir/extract"
-mkdir -p "$extract_dir"
-ditto -x -k "$zip_path" "$extract_dir"
-if [ ! -f "$extract_dir/zzt_qrcode.xcframework/Info.plist" ]; then
-  echo "Extracted archive missing zzt_qrcode.xcframework/Info.plist at root" >&2
-  exit 1
-fi
-
-if [ -n "$github_output" ]; then
-  printf 'xcframework_checksum=%s\n' "$swift_checksum" >> "$github_output"
-fi

@@ -3,7 +3,7 @@ name: Reusable iOS Build
 on:
   workflow_call:
     inputs:
-      sdk-version:
+      framework-version:
         type: string
         default: '1.0.0'
       framework-build-version:
@@ -12,13 +12,13 @@ on:
       xcframework-artifact-name:
         type: string
         default: ios-xcframework
-      distribution-artifact-name:
+      sdk-artifact-name:
         type: string
-        default: ios-swiftpm-distribution
+        default: ios-swift-sdk
 
 env:
-  SDK_VERSION: ${{ inputs.sdk-version }}
-  BUILD_VERSION: ${{ inputs.framework-build-version || github.run_number }}
+  INPUT_FRAMEWORK_VERSION: ${{ inputs.framework-version }}
+  INPUT_BUILD_VERSION: ${{ inputs.framework-build-version || github.run_number }}
 
 jobs:
   build:
@@ -44,7 +44,7 @@ jobs:
 
       - name: Resolve version
         id: version
-        run: python3 ios/Distribution/Scripts/versioning.py --version "$SDK_VERSION" --build "$BUILD_VERSION" --github-output "$GITHUB_OUTPUT"
+        run: python3 ios/Distribution/Scripts/versioning.py --version "$INPUT_FRAMEWORK_VERSION" --build "$INPUT_BUILD_VERSION" --github-output "$GITHUB_OUTPUT"
 
       - name: ccache
         uses: hendrikmuhs/ccache-action@v1.2.28
@@ -52,6 +52,9 @@ jobs:
           key: ccache-ios-${{ matrix.platform }}
 
       - name: Configure
+        env:
+          FRAMEWORK_VERSION: ${{ steps.version.outputs.framework_short_version }}
+          BUILD_VERSION: ${{ steps.version.outputs.framework_build_version }}
         run: >
           cmake -B build -G Ninja
           -DCMAKE_BUILD_TYPE=Release
@@ -60,8 +63,8 @@ jobs:
           -DCMAKE_TOOLCHAIN_FILE=core/third_party/ncnn/toolchains/ios.toolchain.cmake
           -DPLATFORM=${{ matrix.platform }}
           -DDEPLOYMENT_TARGET=13.0
-          -DZZT_QRCODE_IOS_VERSION=${{ steps.version.outputs.framework_short_version }}
-          -DZZT_QRCODE_IOS_BUILD=${{ steps.version.outputs.framework_build_version }}
+          -DZZT_QRCODE_IOS_VERSION="$FRAMEWORK_VERSION"
+          -DZZT_QRCODE_IOS_BUILD="$BUILD_VERSION"
 
       - name: Build
         run: cmake --build build -j$(sysctl -n hw.ncpu)
@@ -86,7 +89,7 @@ jobs:
 
       - name: Resolve version
         id: version
-        run: python3 ios/Distribution/Scripts/versioning.py --version "$SDK_VERSION" --build "$BUILD_VERSION" --github-output "$GITHUB_OUTPUT"
+        run: python3 ios/Distribution/Scripts/versioning.py --version "$INPUT_FRAMEWORK_VERSION" --build "$INPUT_BUILD_VERSION" --github-output "$GITHUB_OUTPUT"
 
       - name: Download all frameworks
         uses: actions/download-artifact@v8.0.1
@@ -95,25 +98,27 @@ jobs:
           path: frameworks
 
       - name: Package and inspect XCFramework
-        id: archive
         env:
           FRAMEWORK_VERSION: ${{ steps.version.outputs.framework_short_version }}
+          BUILD_VERSION: ${{ steps.version.outputs.framework_build_version }}
         run: |
           bash ios/Distribution/Scripts/package-xcframework.sh \
             --os64-framework frameworks/_tmp-ios-framework-OS64/zzt_qrcode.framework \
             --sim-arm64-framework frameworks/_tmp-ios-framework-SIMULATORARM64/zzt_qrcode.framework \
             --sim-x86-64-framework frameworks/_tmp-ios-framework-SIMULATOR64/zzt_qrcode.framework \
-            --xcframework-dir output/xcframework --archive-dir output/distribution \
-            --expected-version "$FRAMEWORK_VERSION" --expected-build "$BUILD_VERSION" \
-            --github-output "$GITHUB_OUTPUT"
+            --xcframework-dir output/xcframework \
+            --expected-version "$FRAMEWORK_VERSION" --expected-build "$BUILD_VERSION"
 
-      - name: Generate SwiftPM mirror and release metadata
+      - name: Assemble standalone Swift SDK
+        env:
+          FRAMEWORK_VERSION: ${{ steps.version.outputs.framework_short_version }}
+          BUILD_VERSION: ${{ steps.version.outputs.framework_build_version }}
         run: |
-          archive=output/distribution/zzt_qrcode.xcframework.zip
-          python3 ios/Distribution/Scripts/prepare-distribution.py \
-            --sdk-version "$SDK_VERSION" --framework-build-version "$BUILD_VERSION" \
-            --archive-zip "$archive" --checksum-file "$archive.sha256" \
-            --output-dir output/distribution
+          python3 ios/Distribution/Scripts/prepare-sdk.py \
+            --xcframework output/xcframework/zzt_qrcode.xcframework \
+            --output-dir output/swift-sdk \
+            --framework-version "$FRAMEWORK_VERSION" \
+            --framework-build-version "$BUILD_VERSION"
 
       - name: Upload XCFramework
         uses: actions/upload-artifact@v6
@@ -122,13 +127,12 @@ jobs:
           path: output/xcframework/
           if-no-files-found: error
 
-      - name: Upload SwiftPM distribution
+      - name: Upload Swift SDK
         uses: actions/upload-artifact@v6
         with:
-          name: ${{ inputs.distribution-artifact-name }}
-          path: output/distribution/
+          name: ${{ inputs.sdk-artifact-name }}
+          path: output/swift-sdk/
           if-no-files-found: error
-          compression-level: 0
 
       - name: Cleanup temporary artifacts
         if: always()

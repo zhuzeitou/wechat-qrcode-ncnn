@@ -17,21 +17,16 @@ def dependency(args):
     if not (path / 'Package.swift').is_file():
         raise ValueError(f'Missing Package.swift in {path}')
     identity = path.name.lower()
-    name = ''
-    if args.mode == 'local' and args.package_identity:
-        identity = args.package_identity
-        name = f'name: "{identity}", '
-    spec = f'.package({name}path: {json.dumps(str(path), ensure_ascii=False)})'
+    spec = f'.package(path: {json.dumps(str(path), ensure_ascii=False)})'
     if not re.fullmatch(r'[a-zA-Z0-9_.-]+', identity) or identity in ('.', '..'):
         raise ValueError('Invalid package identity')
-    if args.package_identity and args.package_identity != identity:
+    if args.package_identity is not None and args.package_identity != identity:
         raise ValueError(f'Expected package identity {identity}')
     return identity, spec
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--mode', required=True, choices=('local', 'candidate'))
     parser.add_argument('--package-path', type=Path, required=True)
     parser.add_argument('--package-identity')
     parser.add_argument('--output-dir', type=Path, required=True)
