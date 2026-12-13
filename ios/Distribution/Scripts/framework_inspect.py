@@ -150,7 +150,17 @@ def check_framework(root, *, expected_header=None, expected_modulemap=None, requ
 
 
 def check_xcframework(root, **expected):
-    # pathlib.Path and zipfile.Path share the file operations used here.
+    if isinstance(root, Path):
+        if root.is_symlink() or not root.is_dir():
+            raise InspectionError(f'Expected XCFramework directory: {root}')
+        seen = set()
+        for entry in root.rglob('*'):
+            key = entry.relative_to(root).as_posix().casefold()
+            if (entry.is_symlink() or entry.name in ('.DS_Store', '__MACOSX')
+                    or entry.name.startswith('._') or key in seen
+                    or not (entry.is_file() or entry.is_dir())):
+                raise InspectionError(f'Unexpected XCFramework entry: {entry}')
+            seen.add(key)
     slices = validate_xcframework_plist(read_plist(root / 'Info.plist'))
     for item in slices:
         platform = 'iPhoneSimulator' if 'SupportedPlatformVariant' in item else 'iPhoneOS'

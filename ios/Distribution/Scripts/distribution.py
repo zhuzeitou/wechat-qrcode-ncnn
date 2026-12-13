@@ -3,12 +3,53 @@ from pathlib import Path
 import re
 import subprocess
 
-from framework_inspect import ARCHIVE
+from framework_inspect import ARCHIVE, check_xcframework, compute_sha256
 
 ROOT = Path(__file__).resolve().parents[3]
 SOURCE_REPO = 'zhuzeitou/wechat-qrcode-ncnn'
 DISTRIBUTION_REPO = SOURCE_REPO + '-swift'
 SOURCES = Path('Sources/ZZTQRCode')
+SDK_DIR = 'ZZTQRCode'
+METADATA_FILE = 'sdk-metadata.json'
+
+
+def slice_binary_checksums(xcframework_root: Path, slices: list[dict]) -> dict[str, str]:
+    return {item['LibraryIdentifier']: compute_sha256(xcframework_root / item['LibraryIdentifier'] / item['BinaryPath'])
+            for item in slices}
+
+
+def sdk_metadata(root, framework, version, build, source, ncnn, xcode, run_id):
+    slices = check_xcframework(
+        framework, expected_version=version, expected_build=build, expected_min_os='13.0',
+        expected_header=(root / 'core/include/zzt_qrcode/qrcode.h').read_bytes(),
+        expected_modulemap=(root / 'core/ios/module.modulemap').read_bytes())
+    return {
+        'schema_version': 1, 'framework_version': version, 'framework_build_version': build,
+        'minimum_ios_version': '13.0', 'swift_tools_version': '5.9',
+        'package_name': SDK_DIR, 'product_name': SDK_DIR, 'native_module_name': 'zzt_qrcode',
+        'source_commit': source, 'ncnn_commit': ncnn, 'supported_slices': slices,
+        'binary_sha256': slice_binary_checksums(framework, slices),
+        'third_party_notices_sha256': compute_sha256(root / 'ios/Distribution/THIRD_PARTY_NOTICES'),
+        'privacy_manifest_present': True, 'xcode_version': xcode, 'github_run_id': run_id,
+    }
+
+
+def sdk_files(root):
+    files = {path: root / 'ios' / path for path in swift_sources(root / 'ios')}
+    for path in (root / 'LICENSE', root / 'ios/Distribution/THIRD_PARTY_NOTICES'):
+        if not path.read_bytes().strip():
+            raise ValueError(f'Empty {path}')
+        files[Path(path.name)] = path
+    return files
+
+
+def sdk_documents(root, version, build, source):
+    templates = root / 'ios/Distribution/Templates'
+    return {
+        Path('Package.swift'): render(templates / 'Package.swift.template'),
+        Path('README.md'): render(templates / 'README.md.template', FRAMEWORK_VERSION=version,
+                                  FRAMEWORK_BUILD_VERSION=build, SOURCE_COMMIT=source),
+    }
 
 
 def git(root, *args):

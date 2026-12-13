@@ -1,0 +1,36 @@
+# ZZTQRCode for iOS
+
+This standalone local Swift package from `wechat-qrcode-ncnn` includes the native
+XCFramework. It requires iOS 13.0+, Swift tools 5.9+ and Xcode 15+.
+
+**Xcode app:** Keep the entire `ZZTQRCode/` directory together. Choose
+**File → Add Package Dependencies… → Add Local…**, select `ZZTQRCode/` and link
+the `ZZTQRCode` product to your app target.
+
+**Swift package:** Add `.package(path: "../path/to/ZZTQRCode")` to the package's
+`dependencies` and `.product(name: "ZZTQRCode", package: "zztqrcode")` to the
+target's dependencies. Adjust the relative path to match your project.
+
+```swift
+import Foundation
+import ZZTQRCode
+
+func scan(_ data: Data) async throws -> [String] {
+    let detector = try QrcodeDetector()
+    defer { detector.close() }
+    return try await detector.detect(data: data).map(\.text)
+}
+```
+
+| Field | Value |
+| --- | --- |
+| Framework version | `@@FRAMEWORK_VERSION@@` |
+| Framework build | `@@FRAMEWORK_BUILD_VERSION@@` |
+| Source commit | `@@SOURCE_COMMIT@@` |
+
+## License, third-party notices, and privacy
+
+Retain [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES) with your
+app's redistribution materials. Each native slice includes
+`zzt_qrcode.framework/PrivacyInfo.xcprivacy`. Recognition runs on device; your app
+is responsible for any subsequent collection or sharing of images or results.

@@ -23,6 +23,7 @@ class VersionInfo:
 
 
 NUMBER = r"(?:0|[1-9][0-9]*)"
+FRAMEWORK_VERSION_RE = re.compile(rf"{NUMBER}\.{NUMBER}\.{NUMBER}")
 IDENTIFIER = rf"(?:{NUMBER}|[0-9]*[a-zA-Z-][a-zA-Z0-9-]*)"
 SEMVER_RE = re.compile(rf"({NUMBER})\.({NUMBER})\.({NUMBER})(?:-({IDENTIFIER}(?:\.{IDENTIFIER})*))?")
 BUILD_VERSION_RE = re.compile(rf"[1-9][0-9]*(?:\.{NUMBER}){{0,2}}")
@@ -40,6 +41,12 @@ def parse_semver(version: str) -> tuple[int, int, int, str | None]:
     if not match:
         raise ValueError('Expected MAJOR.MINOR.PATCH with optional prerelease, no v prefix or +metadata')
     return int(match[1]), int(match[2]), int(match[3]), match[4]
+
+
+def validate_framework_version(version: str) -> str:
+    if not FRAMEWORK_VERSION_RE.fullmatch(version):
+        raise ValueError('Expected numeric MAJOR.MINOR.PATCH without v prefix or prerelease')
+    return version
 
 
 def validate_build_version(build: str) -> str:
