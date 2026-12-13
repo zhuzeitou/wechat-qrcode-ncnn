@@ -84,7 +84,9 @@ jobs:
               products: [.library(name: "ConsumerSmoke", targets: ["ConsumerSmoke"])],
               dependencies: [.package(path: "$GITHUB_WORKSPACE/ios")],
               targets: [
-                  .target(name: "ConsumerSmoke", dependencies: [sdk]),
+                  // SwiftPM suppresses dependency warnings. Only the consumer can promote them to errors.
+                  .target(name: "ConsumerSmoke", dependencies: [sdk],
+                          swiftSettings: [.unsafeFlags(["-warnings-as-errors"])]),
                   .testTarget(name: "ConsumerSmokeTests", dependencies: ["ConsumerSmoke", sdk])
               ]
           )
@@ -192,7 +194,7 @@ jobs:
           if swift --version | grep -Eq 'Swift version ([6-9]|[1-9][0-9]+)\.'; then
             xcodebuild build -scheme ConsumerSmoke -destination 'generic/platform=iOS' \
               -derivedDataPath "$RUNNER_TEMP/DerivedData-consumer-swift6" CODE_SIGNING_ALLOWED=NO \
-              SWIFT_VERSION=6 SWIFT_STRICT_CONCURRENCY=complete SWIFT_TREAT_WARNINGS_AS_ERRORS=YES \
+              SWIFT_VERSION=6 SWIFT_STRICT_CONCURRENCY=complete \
               2>&1 | tee "$RUNNER_TEMP/consumer-swift6.log"
           fi
 
