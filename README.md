@@ -154,21 +154,21 @@ For iOS, we recommend building an **XCFramework** specifically for multi-archite
 # 1. Build for iOS Device (arm64)
 cmake -B build-ios-os64 -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_TOOLCHAIN_FILE=core/third_party/ncnn/toolchains/ios.toolchain.cmake \
-    -DPLATFORM=OS64
+    -DPLATFORM=OS64 -DDEPLOYMENT_TARGET=13.0
 cmake --build build-ios-os64 -j 4
 cmake --install build-ios-os64 --prefix ./install_ios/os64
 
 # 2. Build for iOS Simulator (Apple Silicon)
 cmake -B build-ios-sim-arm64 -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_TOOLCHAIN_FILE=core/third_party/ncnn/toolchains/ios.toolchain.cmake \
-    -DPLATFORM=SIMULATORARM64
+    -DPLATFORM=SIMULATORARM64 -DDEPLOYMENT_TARGET=13.0
 cmake --build build-ios-sim-arm64 -j 4
 cmake --install build-ios-sim-arm64 --prefix ./install_ios/sim-arm64
 
 # 3. Build for iOS Simulator (Intel)
 cmake -B build-ios-sim-x64 -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_TOOLCHAIN_FILE=core/third_party/ncnn/toolchains/ios.toolchain.cmake \
-    -DPLATFORM=SIMULATOR64
+    -DPLATFORM=SIMULATOR64 -DDEPLOYMENT_TARGET=13.0
 cmake --build build-ios-sim-x64 -j 4
 cmake --install build-ios-sim-x64 --prefix ./install_ios/sim-x64
 
@@ -185,6 +185,24 @@ xcodebuild -create-xcframework \
     -framework ./install_ios/os64/zzt_qrcode.framework \
     -framework ./install_ios/universal/zzt_qrcode.framework \
     -output ./install_ios/zzt_qrcode.xcframework
+```
+
+**Swift Package (iOS 13+, Swift tools 5.9+):** Copy the built XCFramework into
+the package before opening it in Xcode. Alternatively, extract the matching
+`ios-xcframework` CI artifact into `ios/Frameworks/`. The binary is not in Git.
+
+```bash
+mkdir -p ios/Frameworks
+cp -R ./install_ios/zzt_qrcode.xcframework ios/Frameworks/
+```
+
+Add `ios/` as a **local package** in Xcode and link the `ZZTQRCode` product to
+your app target. To run the package tests, choose an installed iPhone simulator
+from `xcrun simctl list devices available` and set `SIM_UDID` to its identifier:
+
+```bash
+cd ios
+xcodebuild test -scheme ZZTQRCode -destination "platform=iOS Simulator,id=$SIM_UDID"
 ```
 
 ### Android
@@ -598,6 +616,55 @@ Use `OnLogEvent` for synchronous delivery without Unity API calls. Use
 `OnLogEventMainThread` for Unity's main thread and keep the subscription alive
 until the posted events have run.
 
+### iOS (Swift)
+
+Use `detect` to keep inference off the main thread. An image with no QR codes
+returns `[]`; an unreadable or corrupt image throws `QrcodeError.decodeFailed`.
+
+```swift
+import Foundation
+import ZZTQRCode
+
+func scan(_ image: Data) async throws -> [QrcodeResult] {
+    let detector = try QrcodeDetector()
+    defer { detector.close() }
+    do {
+        return try await detector.detect(data: image)
+    } catch let error as QrcodeError {
+        print("Detection failed (\(error.rawCode)): \(error.localizedDescription)")
+        throw error
+    }
+}
+```
+
+Reuse a detector across requests. The synchronous overloads below take encoded
+image bytes, a local file URL, or raw pixels. `stride` is bytes per row (`0`
+means tightly packed); padding after the last row is optional.
+
+```swift
+func scanBatch(encoded: Data, file: URL, gray: Data, width: Int, height: Int,
+               bytesPerRow: Int) throws -> [[QrcodeResult]] {
+    let detector = try QrcodeDetector()
+    defer { detector.close() }
+    return try [
+        detector.detectSync(data: encoded),
+        detector.detectSync(fileURL: file),
+        detector.detectSync(pixels: gray, format: .gray, width: width,
+                            height: height, stride: bytesPerRow)
+    ]
+}
+```
+
+- `resultPoints` are ZXing localization points in image pixels, not outline
+  corners. Version 1 has three finder centers: `bottomLeft`, `topLeft`,
+  `topRight`. A fourth point on Version 2+ is an optional `alignmentPattern`.
+- Each detector serializes requests. `close()` is idempotent and does not wait
+  for active detection. New and still-queued requests fail with `.invalidHandle`.
+- Task cancellation skips queued work. In-flight native inference finishes
+  before the call throws `CancellationError`. Keep files and externally backed
+  `Data(bytesNoCopy:...)` valid and unchanged until the call returns.
+  `UnsafeRawBufferPointer` input is synchronous only.
+
 ### NCNN Dependency Configuration
 
 By default, this project uses a Git submodule to integrate `ncnn` and links it statically. This ensures a self-contained library without external dependencies.
@@ -615,13 +682,13 @@ If you wish to use a system-wide `ncnn` or a shared library:
 ```
 ┌──────────────────────────────────────────────────┐
 │                    Application                   │
-├────────────────┬────────────────┬────────────────┤
-│    Android     │     Unity      │  Direct C/C++  │
-│    (Kotlin     │    (C# with    │  Integration   │
-│    / Java)     │    P/Invoke)   │                │
-├────────────────┴────────────────┴────────────────┤
+├─────────────┬───────────┬───────────┬────────────┤
+│   Android   │    iOS    │   Unity   │   Direct   │
+│ Kotlin/Java │   Swift   │    C#     │   C/C++    │
+│     JNI     │  SwiftPM  │ P/Invoke  │            │
+├─────────────┴───────────┴───────────┴────────────┤
 │              Core C API (qrcode.h)               │
-│        zzt_qrcode.dll / libzzt_qrcode.so         │
+│          DLL / .so / .dylib / XCFramework        │
 ├──────────────────────────────────────────────────┤
 │  WeChat QRCode Engine (SSD Detector + Zxing)     │
 │  ncnn (inference) + simpleocv (image processing) │
@@ -635,6 +702,7 @@ The project is organized into the following directories:
 *   **`android-jni/`**: Android-specific JNI C wrapper that bridges the core library to Java/Kotlin.
 *   **`android/`**: Android Gradle project with platform wrappers (`zzt_qrcode_kotlin`, `zzt_qrcode_java`).
     *   **`zzt_qrcode_native/`**: CMake sub-project for native library management (source build or prebuilt import).
+*   **`ios/`**: Local `ZZTQRCode` Swift package and XCTest suite.
 *   **`tests/`**: Test programs for the core library.
 *   **`unity/`**: Unity Package with C# wrappers and native plugin folders.
 
@@ -644,8 +712,9 @@ The project is organized into the following directories:
 *   [x] **Linux**: Tested and supported.
 *   [x] **Android**: Tested and supported.
 *   [x] **macOS**: Tested and supported.
-*   [x] **iOS**: Framework supported (needs more testing).
-*   [ ] **iOS Wrapper**: Objective-C / Swift wrapper.
+*   [x] **iOS**: XCFramework and local Swift package for synchronous and async detection from files, encoded data and raw pixels.
+*   [ ] **iOS image adapters**: `CGImage`, `UIImage` and `CVPixelBuffer`.
+*   [ ] **Swift logging and distribution**: Structured logging and SwiftPM release packages.
 
 ## Acknowledgements
 
