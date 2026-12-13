@@ -1,0 +1,117 @@
+name: Reusable iOS Swift Tests
+
+on:
+  workflow_call:
+    inputs:
+      ios-artifact-name:
+        required: true
+        type: string
+
+jobs:
+  test:
+    name: iOS Swift SDK (Simulator)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/download-artifact@v8.0.1
+        with:
+          name: ${{ inputs.ios-artifact-name }}
+          path: ios/Frameworks
+
+      - name: Verify Swift package binary dependency
+        run: |
+          xcframework=ios/Frameworks/zzt_qrcode.xcframework
+          test -f "$xcframework/Info.plist"
+          for slice in ios-arm64 ios-arm64_x86_64-simulator; do
+            test -f "$xcframework/$slice/zzt_qrcode.framework/Modules/module.modulemap"
+          done
+
+      - name: Select installed iPhone simulator
+        run: |
+          xcrun simctl list devices available -j > "$RUNNER_TEMP/devices.json"
+          python3 - "$RUNNER_TEMP/devices.json" >> "$GITHUB_ENV" <<'PY'
+          import json, re, sys
+
+          with open(sys.argv[1]) as stream:
+              devices = json.load(stream)['devices']
+          candidates = []
+          for runtime, entries in devices.items():
+              match = re.search(r'SimRuntime\.iOS-(\d+(?:-\d+)*)$', runtime)
+              if not match:
+                  continue
+              version = tuple(map(int, match[1].split('-')))
+              for device in entries:
+                  if device.get('isAvailable', True) and device['name'].startswith('iPhone'):
+                      candidates.append((version, device.get('state') == 'Booted', device['udid']))
+          if not candidates:
+              sys.exit(f'No available iPhone simulator: {devices}')
+          print('SIM_UDID=' + max(candidates)[2])
+          PY
+
+      - name: Build device SDK with strict concurrency
+        working-directory: ios
+        run: |
+          build_device() {
+            xcodebuild build -scheme ZZTQRCode -destination 'generic/platform=iOS' \
+              -derivedDataPath "$RUNNER_TEMP/DerivedData-device" \
+              CODE_SIGNING_ALLOWED=NO SWIFT_STRICT_CONCURRENCY=complete "$@"
+          }
+          build_device
+          if swift --version | grep -Eq 'Swift version ([6-9]|[1-9][0-9]+)\.'; then
+            build_device SWIFT_VERSION=6
+          fi
+
+      - name: Run Swift and native integration tests
+        working-directory: ios
+        timeout-minutes: 10
+        run: |
+          xcodebuild test -scheme ZZTQRCode -destination "platform=iOS Simulator,id=$SIM_UDID" \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData-sim" SWIFT_STRICT_CONCURRENCY=complete
+
+      - name: Test an external Swift package consumer
+        timeout-minutes: 10
+        run: |
+          mkdir -p "$RUNNER_TEMP/consumer-smoke"
+          cd "$RUNNER_TEMP/consumer-smoke"
+          mkdir -p Sources/ConsumerSmoke Tests/ConsumerSmokeTests
+          cat > Package.swift <<EOF
+          // swift-tools-version: 5.9
+          import PackageDescription
+          let sdk = Target.Dependency.product(name: "ZZTQRCode", package: "ios")
+          let package = Package(
+              name: "ConsumerSmoke", platforms: [.iOS(.v13)],
+              products: [.library(name: "ConsumerSmoke", targets: ["ConsumerSmoke"])],
+              dependencies: [.package(path: "$GITHUB_WORKSPACE/ios")],
+              targets: [
+                  .target(name: "ConsumerSmoke", dependencies: [sdk]),
+                  .testTarget(name: "ConsumerSmokeTests", dependencies: ["ConsumerSmoke", sdk])
+              ]
+          )
+          EOF
+          cat > Sources/ConsumerSmoke/Consumer.swift <<'SWIFT'
+          import Foundation
+          import ZZTQRCode
+
+          public func decode(_ data: Data) async throws -> [String] {
+              let detector = try QrcodeDetector()
+              defer { detector.close() }
+              return try await detector.detect(data: data).map(\.text)
+          }
+          SWIFT
+          cp "$GITHUB_WORKSPACE/ios/Tests/ZZTQRCodeTests/TestFixtures.swift" Tests/ConsumerSmokeTests/
+          cat > Tests/ConsumerSmokeTests/ConsumerTests.swift <<'SWIFT'
+          import ConsumerSmoke
+          import XCTest
+
+          final class ConsumerTests: XCTestCase {
+              func testDecode() async throws {
+                  let blank = try await decode(TestFixtures.createBlankPgmData(width: 256, height: 256))
+                  let hello = try await decode(TestFixtures.renderPgmData(matrix: TestFixtures.qrV1Hello))
+                  XCTAssertEqual(blank, [])
+                  XCTAssertEqual(hello, ["HELLO"])
+              }
+          }
+          SWIFT
+          xcodebuild test -scheme ConsumerSmoke -destination "platform=iOS Simulator,id=$SIM_UDID" \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData-consumer"
