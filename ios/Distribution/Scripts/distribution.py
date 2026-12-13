@@ -3,11 +3,9 @@ from pathlib import Path
 import re
 import subprocess
 
-from framework_inspect import ARCHIVE, check_xcframework, compute_sha256
+from framework_inspect import check_xcframework, compute_sha256
 
 ROOT = Path(__file__).resolve().parents[3]
-SOURCE_REPO = 'zhuzeitou/wechat-qrcode-ncnn'
-DISTRIBUTION_REPO = SOURCE_REPO + '-swift'
 SOURCES = Path('Sources/ZZTQRCode')
 SDK_DIR = 'ZZTQRCode'
 METADATA_FILE = 'sdk-metadata.json'
@@ -67,10 +65,6 @@ def ncnn_commit(root):
     if entry[:2] != ['160000', 'commit']:
         raise ValueError('Missing ncnn gitlink')
     return commit_sha(entry[2])
-
-
-def archive_url(repo, version):
-    return f'https://github.com/{repo}/releases/download/{version.native_release_tag}/{ARCHIVE}'
 
 
 def render(template, **values):

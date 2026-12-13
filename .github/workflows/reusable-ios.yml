@@ -53,7 +53,7 @@ jobs:
 
       - name: Configure
         env:
-          FRAMEWORK_VERSION: ${{ steps.version.outputs.framework_short_version }}
+          FRAMEWORK_VERSION: ${{ steps.version.outputs.framework_version }}
           BUILD_VERSION: ${{ steps.version.outputs.framework_build_version }}
         run: >
           cmake -B build -G Ninja
@@ -99,7 +99,7 @@ jobs:
 
       - name: Package and inspect XCFramework
         env:
-          FRAMEWORK_VERSION: ${{ steps.version.outputs.framework_short_version }}
+          FRAMEWORK_VERSION: ${{ steps.version.outputs.framework_version }}
           BUILD_VERSION: ${{ steps.version.outputs.framework_build_version }}
         run: |
           bash ios/Distribution/Scripts/package-xcframework.sh \
@@ -111,7 +111,7 @@ jobs:
 
       - name: Assemble standalone Swift SDK
         env:
-          FRAMEWORK_VERSION: ${{ steps.version.outputs.framework_short_version }}
+          FRAMEWORK_VERSION: ${{ steps.version.outputs.framework_version }}
           BUILD_VERSION: ${{ steps.version.outputs.framework_build_version }}
         run: |
           python3 ios/Distribution/Scripts/prepare-sdk.py \

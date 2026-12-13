@@ -1,4 +1,4 @@
-"""Inspect thin frameworks, XCFrameworks and the exact ZIP shipped to SwiftPM."""
+"""Inspect iOS frameworks and the unpacked XCFramework bundled with the Swift SDK."""
 from __future__ import annotations
 
 import argparse
@@ -7,12 +7,9 @@ import os
 from pathlib import Path
 import plistlib
 import re
-import stat
 import sys
-import zipfile
 
 XCFRAMEWORK = 'zzt_qrcode.xcframework'
-ARCHIVE = XCFRAMEWORK + '.zip'
 FRAMEWORK = 'zzt_qrcode.framework'
 REQUIRED_REASON_SYMBOL_RE = re.compile(
     r'_(?:f?stat(?:at|fs|vfs)?|lstat|f?getattrlist(?:bulk|at)?|mach_absolute_time)(?:\$.*)?')
@@ -102,13 +99,6 @@ def compute_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def parse_checksum_file(path: Path, expected_filename=ARCHIVE) -> str:
-    match = re.fullmatch(r'([0-9a-f]{64})  ' + re.escape(expected_filename) + r'\n?', path.read_text('ascii'))
-    if not match:
-        raise InspectionError(f'Invalid checksum file: {path}')
-    return match[1]
-
-
 def read_plist(path):
     if not path.is_file():
         raise InspectionError(f'Missing {path}')
@@ -150,17 +140,16 @@ def check_framework(root, *, expected_header=None, expected_modulemap=None, requ
 
 
 def check_xcframework(root, **expected):
-    if isinstance(root, Path):
-        if root.is_symlink() or not root.is_dir():
-            raise InspectionError(f'Expected XCFramework directory: {root}')
-        seen = set()
-        for entry in root.rglob('*'):
-            key = entry.relative_to(root).as_posix().casefold()
-            if (entry.is_symlink() or entry.name in ('.DS_Store', '__MACOSX')
-                    or entry.name.startswith('._') or key in seen
-                    or not (entry.is_file() or entry.is_dir())):
-                raise InspectionError(f'Unexpected XCFramework entry: {entry}')
-            seen.add(key)
+    if root.is_symlink() or not root.is_dir():
+        raise InspectionError(f'Expected XCFramework directory: {root}')
+    seen = set()
+    for entry in root.rglob('*'):
+        key = entry.relative_to(root).as_posix().casefold()
+        if (entry.is_symlink() or entry.name in ('.DS_Store', '__MACOSX')
+                or entry.name.startswith('._') or key in seen
+                or not (entry.is_file() or entry.is_dir())):
+            raise InspectionError(f'Unexpected XCFramework entry: {entry}')
+        seen.add(key)
     slices = validate_xcframework_plist(read_plist(root / 'Info.plist'))
     for item in slices:
         platform = 'iPhoneSimulator' if 'SupportedPlatformVariant' in item else 'iPhoneOS'
@@ -168,29 +157,11 @@ def check_xcframework(root, **expected):
     return slices
 
 
-def validate_archive_zip(zip_path: Path, **expected):
-    with zipfile.ZipFile(zip_path) as archive:
-        seen = set()
-        for entry in archive.infolist():
-            name = entry.filename
-            parts = name.rstrip('/').split('/')
-            # Flat iOS bundles need no symlinks. Reject aliases before extraction on macOS.
-            key = name.rstrip('/').casefold()
-            if (not name.startswith(XCFRAMEWORK + '/') or '\\' in name or key in seen
-                    or stat.S_ISLNK(entry.external_attr >> 16)
-                    or any(p in ('', '.', '..', '__MACOSX', '.DS_Store') or p.startswith('._') for p in parts)):
-                raise InspectionError(f'Unexpected ZIP member: {name}')
-            seen.add(key)
-        if not seen or archive.testzip() is not None:
-            raise InspectionError('Empty or corrupt ZIP')
-        return check_xcframework(zipfile.Path(archive) / XCFRAMEWORK, **expected)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(required=True)
     for name, check in [('check-framework', check_framework), ('check-xcframework', check_xcframework),
-                        ('check-zip', validate_archive_zip), ('check-otool', validate_otool_load_commands),
+                        ('check-otool', validate_otool_load_commands),
                         ('check-symbols', validate_undefined_symbols)]:
         command = commands.add_parser(name)
         command.set_defaults(check=check)
@@ -209,7 +180,7 @@ def main():
     check = args.pop('check')
     try:
         check(args.pop('path') if 'path' in args else sys.stdin.read(), **args)
-    except (InspectionError, OSError, ValueError, KeyError, zipfile.BadZipFile, plistlib.InvalidFileException) as error:
+    except (InspectionError, OSError, ValueError, KeyError, plistlib.InvalidFileException) as error:
         if os.environ.get('GITHUB_ACTIONS') == 'true':
             message = str(error).replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
             print(f'::error title=Framework inspection::{message}', file=sys.stderr)

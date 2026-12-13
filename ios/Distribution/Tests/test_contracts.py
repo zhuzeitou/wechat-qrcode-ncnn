@@ -48,35 +48,16 @@ def _valid_framework_plist(*, version: str = '1.0.0', build: str = '1', min_os: 
 
 
 class VersioningTests(unittest.TestCase):
-    def test_resolve_stable_and_prerelease_versions(self) -> None:
-        stable = versioning.resolve_version('1.0.0', '1')
-        self.assertEqual(stable.sdk_version, '1.0.0')
-        self.assertEqual((stable.major, stable.minor, stable.patch, stable.prerelease), (1, 0, 0, None))
-        self.assertEqual(stable.framework_short_version, '1.0.0')
-        self.assertEqual(stable.framework_build_version, '1')
-        self.assertFalse(stable.is_prerelease)
-        self.assertEqual(stable.native_release_tag, 'ios-v1.0.0')
-        self.assertEqual(stable.swiftpm_tag, '1.0.0')
+    def test_resolve_framework_version(self) -> None:
+        for version, build in [('1.0.0', '1'), ('2.4.0', '84'), ('0.1.0', '1.2.3')]:
+            with self.subTest(version=version, build=build):
+                info = versioning.resolve_version(version, build)
+                self.assertEqual((info.framework_version, info.framework_build_version), (version, build))
 
-        prerelease = versioning.resolve_version('2.4.0-rc.1', '84')
-        self.assertEqual(prerelease.sdk_version, '2.4.0-rc.1')
-        self.assertEqual((prerelease.major, prerelease.minor, prerelease.patch, prerelease.prerelease),
-                         (2, 4, 0, 'rc.1'))
-        self.assertEqual(prerelease.framework_short_version, '2.4.0')
-        self.assertEqual(prerelease.framework_build_version, '84')
-        self.assertTrue(prerelease.is_prerelease)
-        self.assertEqual(prerelease.native_release_tag, 'ios-v2.4.0-rc.1')
-        self.assertEqual(prerelease.swiftpm_tag, '2.4.0-rc.1')
-
-        zero_patch = versioning.resolve_version('0.1.0-alpha.0', '1.2.3')
-        self.assertEqual(zero_patch.framework_short_version, '0.1.0')
-        self.assertTrue(zero_patch.is_prerelease)
-
-    def test_rejects_invalid_semver(self) -> None:
-        for invalid in ('v1.0.0', '1.0', '01.0.0', '1.0.0+meta', '../1.0.0', '1.0.0-01', '1.0.0-', ''):
-            with self.subTest(version=invalid):
-                with self.assertRaises(ValueError):
-                    versioning.parse_semver(invalid)
+    def test_rejects_invalid_framework_version(self) -> None:
+        for invalid in ('1.0.0-rc.1', 'v1.0.0', '1.0', '01.0.0', '1.0.0+meta', '../1.0.0', ''):
+            with self.subTest(version=invalid), self.assertRaises(ValueError):
+                versioning.resolve_version(invalid, '1')
 
     def test_build_version_validation(self) -> None:
         for valid in ('1', '84', '1.0', '1.2.3'):
@@ -88,53 +69,20 @@ class VersioningTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     versioning.validate_build_version(invalid)
 
-    def test_repo_slug_validation(self) -> None:
-        self.assertEqual(versioning.validate_repo_slug('zhuzeitou/wechat-qrcode-ncnn'), 'zhuzeitou/wechat-qrcode-ncnn')
-        self.assertEqual(
-            versioning.validate_repo_slug('zhuzeitou/wechat-qrcode-ncnn-swift'),
-            'zhuzeitou/wechat-qrcode-ncnn-swift',
-        )
-        for invalid in ('../repo', 'owner/../repo', 'owner/.', './repo', 'https://github.com/a/b', 'owner',
-                        'a/b/c', 'a/b c', ''):
-            with self.subTest(slug=invalid):
-                with self.assertRaises(ValueError):
-                    versioning.validate_repo_slug(invalid)
-
     def test_cli_renders_json_shell_and_github_output(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             gh_out = Path(tmp) / 'github_output.txt'
-            res_json = _run_cli(
-                VERSIONING_CLI, '--version', '1.2.3-rc.1', '--build', '42', '--github-output', str(gh_out)
-            )
-            self.assertEqual(res_json.returncode, 0, res_json.stderr)
-            payload = json.loads(res_json.stdout)
-            self.assertEqual(payload['sdk_version'], '1.2.3-rc.1')
-            self.assertEqual(payload['framework_short_version'], '1.2.3')
-            self.assertEqual(payload['framework_build_version'], '42')
-            self.assertTrue(payload['is_prerelease'])
-            self.assertEqual(payload['native_release_tag'], 'ios-v1.2.3-rc.1')
-            self.assertEqual(payload['swiftpm_tag'], '1.2.3-rc.1')
-
-            expected_lines = [
-                'sdk_version=1.2.3-rc.1',
-                'framework_short_version=1.2.3',
-                'framework_build_version=42',
-                'is_prerelease=true',
-                'native_release_tag=ios-v1.2.3-rc.1',
-                'swiftpm_tag=1.2.3-rc.1',
-            ]
-            self.assertEqual(gh_out.read_text(encoding='utf-8').splitlines(), expected_lines)
-
-            res_shell = _run_cli(VERSIONING_CLI, '--version', '1.2.3', '--build', '7', '--format', 'shell')
-            self.assertEqual(res_shell.returncode, 0, res_shell.stderr)
-            self.assertEqual(res_shell.stdout.splitlines(), [
-                'sdk_version=1.2.3',
-                'framework_short_version=1.2.3',
-                'framework_build_version=7',
-                'is_prerelease=false',
-                'native_release_tag=ios-v1.2.3',
-                'swiftpm_tag=1.2.3',
-            ])
+            args = ['--version', '1.2.3', '--build', '42']
+            result = _run_cli(VERSIONING_CLI, *args, '--github-output', gh_out)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), {
+                'framework_version': '1.2.3', 'framework_build_version': '42',
+            })
+            expected = ['framework_version=1.2.3', 'framework_build_version=42']
+            self.assertEqual(gh_out.read_text(encoding='utf-8').splitlines(), expected)
+            shell = _run_cli(VERSIONING_CLI, *args, '--format', 'shell')
+            self.assertEqual(shell.returncode, 0, shell.stderr)
+            self.assertEqual(shell.stdout.splitlines(), expected)
 
             bad = _run_cli(VERSIONING_CLI, '--version', 'v1.2.3', '--build', '1')
             self.assertNotEqual(bad.returncode, 0)
