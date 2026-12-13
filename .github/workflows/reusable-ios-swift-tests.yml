@@ -133,6 +133,19 @@ jobs:
               defer { detector.close() }
               return try detector.detectSync(pixelBuffer: pixelBuffer).map(\.text)
           }
+
+          public func startLogging(
+              runtime: @escaping @Sendable (QrcodeLogEvent) -> Void,
+              direct: @escaping @Sendable (QrcodeLogEvent) -> Void,
+              display: @escaping @MainActor @Sendable (QrcodeLogEvent) -> Void
+          ) throws -> (QrcodeDetector, QrcodeLogger, [QrcodeLogSubscription]) {
+              try QrcodeLog.setMinimumLevel(.warn)
+              let logger = try QrcodeLogger(minimumLevel: .debug)
+              let tokens = try [QrcodeLog.subscribe(runtime), logger.subscribe(direct),
+                                logger.subscribeOnMainActor(display)]
+              let detector = try QrcodeDetector(options: .init(logger: logger, propagateToRuntime: true))
+              return (detector, logger, tokens)
+          }
           SWIFT
           cp "$GITHUB_WORKSPACE/ios/Tests/ZZTQRCodeTests/"{TestFixtures,ImageTestFixtures}.swift Tests/ConsumerSmokeTests/
           cat > Tests/ConsumerSmokeTests/ConsumerTests.swift <<'SWIFT'
@@ -143,6 +156,33 @@ jobs:
           import ZZTQRCode
 
           final class ConsumerTests: XCTestCase {
+              func testLogging() async throws {
+                  let summary = expectation(description: "custom decode summary")
+                  let warning = expectation(description: "propagated native warning")
+                  let displayed = expectation(description: "main actor summary")
+                  let (detector, logger, tokens) = try startLogging(runtime: { event in
+                      XCTAssertGreaterThanOrEqual(event.level, .warn)
+                      if event.error == .decodeFailed && event.detectorID != 0 { warning.fulfill() }
+                  }, direct: { event in
+                      if event.level == .debug && event.message.contains("result_count=1") { summary.fulfill() }
+                  }, display: { event in
+                      MainActor.assertIsolated()
+                      if event.level == .debug && event.message.contains("result_count=1") { displayed.fulfill() }
+                  })
+                  defer {
+                      detector.close()
+                      logger.close()
+                      tokens.forEach { $0.cancel() }
+                      XCTAssertTrue(tokens.allSatisfy(\.isCancelled))
+                  }
+                  let results = try await detector.detect(data: TestFixtures.renderPgmData(matrix: TestFixtures.qrV1Hello))
+                  XCTAssertEqual(results.map(\.text), ["HELLO"])
+                  XCTAssertThrowsError(try detector.detectSync(data: Data([1, 2, 3]))) {
+                      XCTAssertEqual($0 as? QrcodeError, .decodeFailed)
+                  }
+                  await fulfillment(of: [summary, warning, displayed], timeout: 5)
+              }
+
               func testDecode() async throws {
                   let blank = try await decodeData(TestFixtures.createBlankPgmData(width: 256, height: 256))
                   let hello = try await decodeData(TestFixtures.renderPgmData(matrix: TestFixtures.qrV1Hello))

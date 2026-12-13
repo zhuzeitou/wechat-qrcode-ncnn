@@ -665,6 +665,60 @@ func scanBatch(encoded: Data, file: URL, gray: Data, width: Int, height: Int,
   `Data(bytesNoCopy:...)` valid and unchanged until the call returns.
   `UnsafeRawBufferPointer` input is synchronous only.
 
+#### Structured logging
+
+Use `QrcodeLog` for process-wide events or share a `QrcodeLogger` across
+detectors. Both default to `.warn`. Select `.debug` for one summary per
+successful decode (including no matches), `.info` for detector creation and
+release, or `.verbose` for phase timings.
+
+```swift
+import ZZTQRCode
+
+@MainActor
+final class Scanner {
+    let detector: QrcodeDetector
+    private let logger: QrcodeLogger
+    private var subscriptions: [QrcodeLogSubscription] = []
+    private(set) var lastMessage = ""
+
+    init() throws {
+        let camera = try QrcodeLogger(minimumLevel: .debug)
+        logger = camera
+        detector = try QrcodeDetector(options: .init(logger: camera, propagateToRuntime: true))
+        subscriptions = try [
+            QrcodeLog.subscribe { event in print(event.operation, event.errorCode) },
+            camera.subscribeOnMainActor { [weak self] event in
+                self?.lastMessage = event.message
+            }
+        ]
+    }
+
+    func close() {
+        subscriptions.forEach { $0.cancel() }
+        detector.close()
+        logger.close()
+    }
+}
+```
+
+Keep each token alive while listening. `cancel()` and token deallocation stop future delivery,
+including queued MainActor events. Direct handlers run synchronously and
+can overlap on different threads. Keep them short; never wait for another
+thread to remove a sink from inside a callback. Same-thread recursion into
+the same destination is suppressed.
+
+Without a custom logger, events go to runtime once. With one, propagation
+is off by default. When enabled, the custom logger receives events first;
+each destination filters independently. Closing a detector does not close
+its logger. Closing a logger silences it without changing propagation or
+stopping existing detectors. New detectors reject a closed logger.
+
+`QrcodeLogEvent.error` is independent of severity. A fallback warning can
+have no error. `detectorID` and `resultID` are diagnostic IDs, not handles;
+Swift-only diagnostics use zero IDs. The SDK omits QR contents, image bytes
+and file paths from diagnostics. Task cancellation is not a log event.
+
 #### Photos and camera frames
 
 Pass `UIImage` or `CGImage` directly; no PNG/JPEG encoding is required. Both
@@ -772,7 +826,8 @@ The project is organized into the following directories:
 *   [x] **macOS**: Tested and supported.
 *   [x] **iOS**: XCFramework and local Swift package for synchronous and async detection from files, encoded data and raw pixels.
 *   [x] **iOS image adapters**: `CGImage`, oriented `UIImage` with `CIImage` fallback, and `CVPixelBuffer` (BGRA, Gray8, NV12 luma; borrow, copy and snapshots).
-*   [ ] **Swift logging and distribution**: Structured logging and SwiftPM release packages.
+*   [x] **Swift logging**: Structured events, runtime and per-detector loggers, and MainActor delivery.
+*   [ ] **SwiftPM distribution**: Remote installation of versioned release packages.
 
 ## Acknowledgements
 

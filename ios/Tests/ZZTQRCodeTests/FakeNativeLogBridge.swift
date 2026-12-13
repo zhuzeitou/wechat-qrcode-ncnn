@@ -383,8 +383,6 @@ internal final class FakeNativeLogBridge: NativeLogBridge, @unchecked Sendable {
             if logger == nil { _removeRuntimeCalls += 1 } else { _removeLoggerSinkCalls += 1 }
             return _onRemoveSink
         }
-        hook?()
-
         var removed: SinkRecord?
         let status: Int32 = lock.synchronized {
             if let logger, !activeLoggers.contains(logger) {
@@ -411,6 +409,8 @@ internal final class FakeNativeLogBridge: NativeLogBridge, @unchecked Sendable {
             return 0
         }
 
+        // Signal retirement only once the pending destroy is observable to another thread.
+        hook?()
         if let removed {
             removed.target.nativeLogSinkDidDestroy(lifetimeToken: removed.lifetimeToken)
         }
