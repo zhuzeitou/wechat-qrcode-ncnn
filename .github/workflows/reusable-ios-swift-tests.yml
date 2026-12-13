@@ -90,28 +90,93 @@ jobs:
           )
           EOF
           cat > Sources/ConsumerSmoke/Consumer.swift <<'SWIFT'
-          import Foundation
+          import CoreVideo
+          import UIKit
           import ZZTQRCode
 
-          public func decode(_ data: Data) async throws -> [String] {
+          public func decodeData(_ data: Data) async throws -> [String] {
               let detector = try QrcodeDetector()
               defer { detector.close() }
               return try await detector.detect(data: data).map(\.text)
           }
+
+          @MainActor
+          public func decodeOnMainActor(image: UIImage, cgImage: CGImage) async throws -> ([String], [String]) {
+              let detector = try QrcodeDetector()
+              defer { detector.close() }
+              let photo = try await detector.detect(image: image)
+              let bitmap = try await detector.detect(cgImage: cgImage)
+              return (photo.map(\.text), bitmap.map(\.text))
+          }
+
+          public func decodeSnapshotFromSyncCallback(pixelBuffer: CVPixelBuffer) throws -> Task<[String], Error> {
+              let snapshot = try QrcodePixelSnapshot(copying: pixelBuffer)
+              return Task {
+                  let detector = try QrcodeDetector()
+                  defer { detector.close() }
+                  return try await detector.detect(snapshot: snapshot).map(\.text)
+              }
+          }
+
+          public func decodePixelBufferAsync(makeBuffer: () throws -> CVPixelBuffer,
+                                             ownership: QrcodePixelBufferOwnership) async throws -> [String] {
+              let detector = try QrcodeDetector()
+              defer { detector.close() }
+              let frame = try makeBuffer()
+              return try await detector.detect(pixelBuffer: frame, ownership: ownership).map(\.text)
+          }
+
+          public func decodePixelBufferSync(_ pixelBuffer: CVPixelBuffer) throws -> [String] {
+              let detector = try QrcodeDetector()
+              defer { detector.close() }
+              return try detector.detectSync(pixelBuffer: pixelBuffer).map(\.text)
+          }
           SWIFT
-          cp "$GITHUB_WORKSPACE/ios/Tests/ZZTQRCodeTests/TestFixtures.swift" Tests/ConsumerSmokeTests/
+          cp "$GITHUB_WORKSPACE/ios/Tests/ZZTQRCodeTests/"{TestFixtures,ImageTestFixtures}.swift Tests/ConsumerSmokeTests/
           cat > Tests/ConsumerSmokeTests/ConsumerTests.swift <<'SWIFT'
           import ConsumerSmoke
+          import CoreVideo
           import XCTest
+          import ZZTQRCode
 
           final class ConsumerTests: XCTestCase {
               func testDecode() async throws {
-                  let blank = try await decode(TestFixtures.createBlankPgmData(width: 256, height: 256))
-                  let hello = try await decode(TestFixtures.renderPgmData(matrix: TestFixtures.qrV1Hello))
+                  let blank = try await decodeData(TestFixtures.createBlankPgmData(width: 256, height: 256))
+                  let hello = try await decodeData(TestFixtures.renderPgmData(matrix: TestFixtures.qrV1Hello))
                   XCTAssertEqual(blank, [])
                   XCTAssertEqual(hello, ["HELLO"])
+              }
+
+              @MainActor
+              func testPhoto() async throws {
+                  let image = try ImageTestFixtures.makeOrientedUIImage(orientation: .right, scale: 3)
+                  let cgImage = try ImageTestFixtures.makeGray8CGImage()
+                  let (photo, bitmap) = try await decodeOnMainActor(image: image, cgImage: cgImage)
+                  XCTAssertEqual(photo, ["HELLO"])
+                  XCTAssertEqual(bitmap, ["HELLO"])
+              }
+
+              func testCameraInputs() async throws {
+                  let gray = try ImageTestFixtures.makeCVPixelBuffer(format: kCVPixelFormatType_OneComponent8)
+                  XCTAssertEqual(try decodePixelBufferSync(gray), ["HELLO"])
+                  let task = try decodeSnapshotFromSyncCallback(pixelBuffer: gray)
+                  let snapshot = try await task.value
+                  let borrowed = try await decodePixelBufferAsync(makeBuffer: {
+                      try ImageTestFixtures.makeNV12PixelBuffer(videoRange: true)
+                  }, ownership: .borrow)
+                  let copied = try await decodePixelBufferAsync(makeBuffer: {
+                      try ImageTestFixtures.makeCVPixelBuffer(format: kCVPixelFormatType_32BGRA)
+                  }, ownership: .copy)
+                  XCTAssertEqual(snapshot, ["HELLO"])
+                  XCTAssertEqual(borrowed, ["HELLO"])
+                  XCTAssertEqual(copied, ["HELLO"])
               }
           }
           SWIFT
           xcodebuild test -scheme ConsumerSmoke -destination "platform=iOS Simulator,id=$SIM_UDID" \
-            -derivedDataPath "$RUNNER_TEMP/DerivedData-consumer"
+            -derivedDataPath "$RUNNER_TEMP/DerivedData-consumer" SWIFT_STRICT_CONCURRENCY=complete
+          if swift --version | grep -Eq 'Swift version ([6-9]|[1-9][0-9]+)\.'; then
+            xcodebuild build -scheme ConsumerSmoke -destination 'generic/platform=iOS' \
+              -derivedDataPath "$RUNNER_TEMP/DerivedData-consumer-swift6" CODE_SIGNING_ALLOWED=NO \
+              SWIFT_VERSION=6 SWIFT_STRICT_CONCURRENCY=complete SWIFT_TREAT_WARNINGS_AS_ERRORS=YES
+          fi

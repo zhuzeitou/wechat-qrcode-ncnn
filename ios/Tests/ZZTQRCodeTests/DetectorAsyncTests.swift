@@ -49,12 +49,20 @@ func makeBlockedBridge(text: String) -> (bridge: FakeNativeBridge, entered: Disp
     return (bridge, entered, allowExit)
 }
 
-private func startSignaledTask(_ detector: QrcodeDetector, byte: UInt8) async -> Task<[QrcodeResult], Error>? {
-    let started = DispatchSemaphore(value: 0)
-    let task = Task { started.signal(); return try await detector.detect(data: Data([byte])) }
-    guard await awaitGate(started, "signaled task started") else { return nil }
-    await Task.yield()
-    return task
+// The first operation is blocked in native code. Acknowledgements can arrive
+// after native entry, so wait for both submissions before cancelling or closing.
+struct ObservedQueue: Sendable {
+    let detector: QrcodeDetector
+    private let enqueued = DispatchSemaphore(value: 0)
+
+    init(_ bridge: FakeNativeBridge) throws {
+        detector = try QrcodeDetector(bridge: bridge) { [enqueued] in enqueued.signal() }
+    }
+
+    func waitForSecondRequest() async -> Bool {
+        guard await awaitGate(enqueued, "first enqueue") else { return false }
+        return await awaitGate(enqueued, "second enqueue")
+    }
 }
 
 final class DetectorAsyncTests: XCTestCase {
@@ -128,22 +136,20 @@ final class DetectorAsyncTests: XCTestCase {
 
     func testQueuedCancellationReleasesCapturedResourceBeforeBlockingTaskCompletes() async throws {
         let setup = makeBlockedBridge(text: "BUSY")
-        let detector = try QrcodeDetector(bridge: setup.bridge)
+        let queue = try ObservedQueue(setup.bridge)
+        let detector = queue.detector
         defer { setup.allowExit.signal(); detector.close() }
         let first = Task { try await detector.detect(data: Data([1])) }
         guard await awaitGate(setup.entered, "first native call") else { return }
 
-        let created = DispatchSemaphore(value: 0)
         let released = DispatchSemaphore(value: 0)
         let second = Task {
-            let input = ReleaseToken { released.signal() }
-            created.signal()
-            return try await detector.runAsync { _ in
+            try await detector.runAsync { [input = ReleaseToken { released.signal() }] _ in
                 XCTFail("Cancelled work executed")
                 return withExtendedLifetime(input) { [] }
             }
         }
-        guard await awaitGate(created, "second input") else { return }
+        guard await queue.waitForSecondRequest() else { return }
         second.cancel()
         await expectAsyncError("queued input") { try await second.value }
         XCTAssertEqual(released.wait(timeout: .now()), .success)
@@ -193,12 +199,14 @@ final class DetectorAsyncTests: XCTestCase {
 
     func testQueuedTaskCancelledWhileFirstBlocked() async throws {
         let setup = makeBlockedBridge(text: "FIRST")
-        let detector = try QrcodeDetector(bridge: setup.bridge)
+        let queue = try ObservedQueue(setup.bridge)
+        let detector = queue.detector
         defer { setup.allowExit.signal(); detector.close() }
 
         let firstTask = Task { try await detector.detect(data: Data([1])) }
         guard await awaitGate(setup.entered, "first task entering native") else { return }
-        guard let secondTask = await startSignaledTask(detector, byte: 2) else { return }
+        let secondTask = Task { try await detector.detect(data: Data([2])) }
+        guard await queue.waitForSecondRequest() else { return }
 
         secondTask.cancel()
         await expectAsyncError("queued task cancelled before first completes") { try await secondTask.value }
@@ -247,12 +255,14 @@ final class DetectorAsyncTests: XCTestCase {
 
     func testCloseWhileQueuedFinishesActiveAndRejectsQueued() async throws {
         let setup = makeBlockedBridge(text: "ACTIVE-DONE")
-        let detector = try QrcodeDetector(bridge: setup.bridge)
+        let queue = try ObservedQueue(setup.bridge)
+        let detector = queue.detector
         defer { setup.allowExit.signal(); detector.close() }
 
         let firstTask = Task { try await detector.detect(data: Data([1])) }
         guard await awaitGate(setup.entered, "active task entering native") else { return }
-        guard let secondTask = await startSignaledTask(detector, byte: 2) else { return }
+        let secondTask = Task { try await detector.detect(data: Data([2])) }
+        guard await queue.waitForSecondRequest() else { return }
 
         detector.close()
         XCTAssertTrue(detector.isClosed); XCTAssertEqual(setup.bridge.releaseDetectorCalls, 0)

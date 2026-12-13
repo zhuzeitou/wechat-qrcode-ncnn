@@ -665,6 +665,64 @@ func scanBatch(encoded: Data, file: URL, gray: Data, width: Int, height: Int,
   `Data(bytesNoCopy:...)` valid and unchanged until the call returns.
   `UnsafeRawBufferPointer` input is synchronous only.
 
+#### Photos and camera frames
+
+Pass `UIImage` or `CGImage` directly; no PNG/JPEG encoding is required. Both
+`detect` and `detectSync` composite transparency over white. `CGImage` uses
+its stored pixels. `UIImage` applies all eight orientations, including mirrors,
+and accepts a `CIImage` with a finite, nonempty extent. Keep external image
+storage unchanged until detection returns.
+
+```swift
+import UIKit
+import CoreVideo
+import ZZTQRCode
+
+func scanPhoto(_ image: UIImage, using detector: QrcodeDetector) async throws -> [QrcodeResult] {
+    try await detector.detect(image: image)
+}
+
+func scanBitmap(_ image: CGImage, using detector: QrcodeDetector) throws -> [QrcodeResult] {
+    try detector.detectSync(cgImage: image)
+}
+```
+
+Coordinates start at the top left of the resulting image in **actual pixels**,
+not UIKit points. `UIImage.scale` does not change them. `CVPixelBuffer` uses
+raw buffer coordinates, without preview rotation or mirroring.
+
+Camera input accepts `32BGRA`, `OneComponent8`, and NV12 (`420f` or `420v`).
+For NV12, only the Y plane is used, without range expansion. Other formats
+throw `QrcodeError.invalidArgument`. On a dedicated capture queue, either
+detect synchronously or take a snapshot **before** returning the frame:
+
+```swift
+func scanFrame(_ buffer: CVPixelBuffer, using detector: QrcodeDetector) throws -> [QrcodeResult] {
+    try detector.detectSync(pixelBuffer: buffer)
+}
+
+func submitFrame(_ buffer: CVPixelBuffer, using detector: QrcodeDetector) throws -> Task<[QrcodeResult], Error> {
+    let snapshot = try QrcodePixelSnapshot(copying: buffer)
+    return Task { try await detector.detect(snapshot: snapshot) }
+}
+
+func scanAsync(_ buffer: CVPixelBuffer, using detector: QrcodeDetector,
+               ownership: QrcodePixelBufferOwnership = .borrow) async throws -> [QrcodeResult] {
+    try await detector.detect(pixelBuffer: buffer, ownership: ownership)
+}
+```
+
+- `.borrow` (default) retains the frame for reading on the detector queue.
+  Do not modify it until the call returns. Swift passes the locked pixels
+  directly to native code, which still creates an internal grayscale image.
+- `.copy` copies active rows without padding (only Y for NV12) when the async
+  method **starts**, before it queues detection. Creating a `Task` does not
+  guarantee that copying has happened. For immediate buffer reuse or transfer
+  across actors, use `QrcodePixelSnapshot` as shown above.
+- Cancelling queued detection releases its captured inputs without waiting
+  for earlier requests. Bound outstanding requests to avoid exhausting the
+  camera buffer pool or accumulating snapshots.
+
 ### NCNN Dependency Configuration
 
 By default, this project uses a Git submodule to integrate `ncnn` and links it statically. This ensures a self-contained library without external dependencies.
@@ -713,7 +771,7 @@ The project is organized into the following directories:
 *   [x] **Android**: Tested and supported.
 *   [x] **macOS**: Tested and supported.
 *   [x] **iOS**: XCFramework and local Swift package for synchronous and async detection from files, encoded data and raw pixels.
-*   [ ] **iOS image adapters**: `CGImage`, `UIImage` and `CVPixelBuffer`.
+*   [x] **iOS image adapters**: `CGImage`, oriented `UIImage` with `CIImage` fallback, and `CVPixelBuffer` (BGRA, Gray8, NV12 luma; borrow, copy and snapshots).
 *   [ ] **Swift logging and distribution**: Structured logging and SwiftPM release packages.
 
 ## Acknowledgements

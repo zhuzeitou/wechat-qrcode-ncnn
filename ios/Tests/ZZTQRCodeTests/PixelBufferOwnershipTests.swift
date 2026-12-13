@@ -85,7 +85,8 @@ final class PixelBufferOwnershipTests: XCTestCase {
 
     func testBorrowCancellationReleasesQueuedFrameWithoutDrainingQueue() async throws {
         let setup = makeBlockedBridge(text: "ACTIVE")
-        let detector = try QrcodeDetector(bridge: setup.bridge)
+        let queue = try ObservedQueue(setup.bridge)
+        let detector = queue.detector
         defer { setup.allowExit.signal(); detector.close() }
         let first = Task { try await detector.detect(data: Data([1])) }
         guard await awaitGate(setup.entered, "active detection") else { return }
@@ -96,7 +97,7 @@ final class PixelBufferOwnershipTests: XCTestCase {
                                                                 extraStride: 64) { release.record() }
             return try await detector.detect(pixelBuffer: frame, accessor: access)
         }
-        guard await awaitGate(access.validated, "borrowed frame") else { return }
+        guard await queue.waitForSecondRequest() else { return }
         XCTAssertEqual(release.count, 0)
         queued.cancel()
         await expectAsyncError("queued cancellation") { try await queued.value }
@@ -111,7 +112,8 @@ final class PixelBufferOwnershipTests: XCTestCase {
 
     func testCloseRejectsQueuedBorrowWithoutLocking() async throws {
         let setup = makeBlockedBridge(text: "ACTIVE")
-        let detector = try QrcodeDetector(bridge: setup.bridge)
+        let queue = try ObservedQueue(setup.bridge)
+        let detector = queue.detector
         defer { setup.allowExit.signal(); detector.close() }
         let first = Task { try await detector.detect(data: Data([1])) }
         guard await awaitGate(setup.entered, "active detection") else { return }
@@ -120,7 +122,7 @@ final class PixelBufferOwnershipTests: XCTestCase {
             let frame = try ImageTestFixtures.makeNV12PixelBuffer(videoRange: true)
             return try await detector.detect(pixelBuffer: frame, accessor: access)
         }
-        guard await awaitGate(access.validated, "queued borrow") else { return }
+        guard await queue.waitForSecondRequest() else { return }
         detector.close()
         setup.allowExit.signal()
         let results = try await first.value

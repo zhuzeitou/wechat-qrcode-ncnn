@@ -5,12 +5,14 @@ public final class QrcodeDetector: @unchecked Sendable {
     let bridge: any NativeBridge
     let lifetime: DetectorLifetime
     let executor = DetectorExecutor()
+    private let onEnqueue: (@Sendable () -> Void)?
 
     public convenience init() throws {
         try self.init(bridge: DefaultNativeBridge.shared)
     }
 
-    init(bridge: any NativeBridge) throws {
+    init(bridge: any NativeBridge, onEnqueue: (@Sendable () -> Void)? = nil) throws {
+        self.onEnqueue = onEnqueue
         let (status, handle) = bridge.createDetector()
         if let error = QrcodeError(nativeStatus: status) {
             if let handle { _ = bridge.releaseDetector(handle) }
@@ -102,6 +104,7 @@ public final class QrcodeDetector: @unchecked Sendable {
                     }()
                     if let result { pending.finish(with: result) }
                 }
+                onEnqueue?()
             }
         } onCancel: {
             pending.cancel()

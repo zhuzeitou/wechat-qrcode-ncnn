@@ -62,7 +62,8 @@ final class CGImageTests: XCTestCase {
 
     func testCancellationSkipsImageDetection() async throws {
         let setup = makeBlockedBridge(text: "BUSY")
-        let detector = try QrcodeDetector(bridge: setup.bridge)
+        let queue = try ObservedQueue(setup.bridge)
+        let detector = queue.detector
         defer { setup.allowExit.signal(); detector.close() }
         let image = try Images.makeGray8CGImage()
         let cancelled = Task {
@@ -72,9 +73,8 @@ final class CGImageTests: XCTestCase {
         await expectAsyncError("pre-cancelled") { try await cancelled.value }
         let first = Task { try await detector.detect(data: Data([1])) }
         guard await awaitGate(setup.entered, "first call") else { return }
-        let started = DispatchSemaphore(value: 0)
-        let queued = Task { started.signal(); return try await detector.detect(cgImage: image) }
-        guard await awaitGate(started, "image task") else { return }
+        let queued = Task { try await detector.detect(cgImage: image) }
+        guard await queue.waitForSecondRequest() else { return }
         queued.cancel()
         await expectAsyncError("queued image") { try await queued.value }
         setup.allowExit.signal()
