@@ -41,30 +41,32 @@ extension CGImageAdapter {
 extension QrcodeDetector {
     /// Coordinates are pixels from the top left. Transparent pixels are drawn over white.
     public func detectSync(cgImage: CGImage) throws -> [QrcodeResult] {
-        try ensureOpen()
-        let adapter = try CGImageAdapter(cgImage)
-        return try executor.runSync { try decodeImage(adapter) { cgImage } }
+        let op = "QrcodeDetector.detectSync(cgImage:)"
+        try ensureOpen(operation: op)
+        let adapter = try logRoute.adapting(op, "invalid CGImage mask or dimensions") { try CGImageAdapter(cgImage) }
+        return try executor.runSync { try decodeImage(adapter, operation: op) { cgImage } }
     }
 
     public func detect(cgImage: CGImage) async throws -> [QrcodeResult] {
         try Task.checkCancellation()
-        try ensureOpen()
-        let adapter = try CGImageAdapter(cgImage)
+        let op = "QrcodeDetector.detect(cgImage:)"
+        try ensureOpen(operation: op)
+        let adapter = try logRoute.adapting(op, "invalid CGImage mask or dimensions") { try CGImageAdapter(cgImage) }
         let source = UncheckedSendableBox(cgImage)
         return try await runAsync { cancelled in
-            try self.decodeImage(adapter, isCancelled: cancelled) { source.value }
+            try self.decodeImage(adapter, operation: op, isCancelled: cancelled) { source.value }
         }
     }
 
-    func decodeImage(_ adapter: CGImageAdapter, isCancelled: () -> Bool = { false },
+    func decodeImage(_ adapter: CGImageAdapter, operation: String, isCancelled: () -> Bool = { false },
                      source: () throws -> CGImage) throws -> [QrcodeResult] {
         if isCancelled() { throw CancellationError() }
-        try ensureOpen()
-        let image = try source()
+        try ensureOpen(operation: operation)
+        let image = try logRoute.adapting(operation, "failed to resolve image backing", source)
         if isCancelled() { throw CancellationError() }
-        let gray = try adapter.renderGray8(image)
+        let gray = try logRoute.adapting(operation, "failed to render grayscale image") { try adapter.renderGray8(image) }
         if isCancelled() { throw CancellationError() }
-        return try decodePixelData(gray, layout: adapter.layout, isCancelled: isCancelled)
+        return try decodePixelData(gray, layout: adapter.layout, operation: operation, isCancelled: isCancelled)
     }
 }
 #endif

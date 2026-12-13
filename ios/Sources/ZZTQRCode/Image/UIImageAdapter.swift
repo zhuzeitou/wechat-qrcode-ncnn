@@ -73,18 +73,20 @@ private struct UIImageAdapter: @unchecked Sendable {
 public extension QrcodeDetector {
     /// Returns positions in upright pixels, independent of UIImage.scale.
     func detectSync(image: UIImage) throws -> [QrcodeResult] {
-        try ensureOpen()
-        let prepared = try UIImageAdapter(image)
-        return try executor.runSync { try decodeImage(prepared.renderer, source: prepared.resolve) }
+        let op = "QrcodeDetector.detectSync(image:)"
+        try ensureOpen(operation: op)
+        let prepared = try logRoute.adapting(op, "invalid UIImage backing or geometry") { try UIImageAdapter(image) }
+        return try executor.runSync { try decodeImage(prepared.renderer, operation: op, source: prepared.resolve) }
     }
 
     /// Keep any externally backed CIImage pixels unchanged until this call returns.
     func detect(image: UIImage) async throws -> [QrcodeResult] {
         try Task.checkCancellation()
-        try ensureOpen()
-        let prepared = try UIImageAdapter(image)
+        let op = "QrcodeDetector.detect(image:)"
+        try ensureOpen(operation: op)
+        let prepared = try logRoute.adapting(op, "invalid UIImage backing or geometry") { try UIImageAdapter(image) }
         return try await runAsync { cancelled in
-            try self.decodeImage(prepared.renderer, isCancelled: cancelled, source: prepared.resolve)
+            try self.decodeImage(prepared.renderer, operation: op, isCancelled: cancelled, source: prepared.resolve)
         }
     }
 }

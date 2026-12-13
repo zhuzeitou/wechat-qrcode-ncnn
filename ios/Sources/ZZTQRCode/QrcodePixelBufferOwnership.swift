@@ -34,15 +34,17 @@ public struct QrcodePixelSnapshot: Sendable, Equatable {
 
 public extension QrcodeDetector {
     func detectSync(snapshot: QrcodePixelSnapshot) throws -> [QrcodeResult] {
-        try ensureOpen()
-        return try executor.runSync { try decodePixelData(snapshot.data, layout: snapshot.layout) }
+        let op = "QrcodeDetector.detectSync(snapshot:)"
+        try ensureOpen(operation: op)
+        return try executor.runSync { try decodePixelData(snapshot.data, layout: snapshot.layout, operation: op) }
     }
 
     func detect(snapshot: QrcodePixelSnapshot) async throws -> [QrcodeResult] {
         try Task.checkCancellation()
-        try ensureOpen()
+        let op = "QrcodeDetector.detect(snapshot:)"
+        try ensureOpen(operation: op)
         return try await runAsync { cancelled in
-            try self.decodePixelData(snapshot.data, layout: snapshot.layout, isCancelled: cancelled)
+            try self.decodePixelData(snapshot.data, layout: snapshot.layout, operation: op, isCancelled: cancelled)
         }
     }
 }

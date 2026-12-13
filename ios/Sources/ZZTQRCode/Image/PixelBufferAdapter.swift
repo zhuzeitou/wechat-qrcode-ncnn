@@ -101,10 +101,11 @@ extension QrcodeDetector {
     }
 
     func detectSync(pixelBuffer: CVPixelBuffer, accessor: any PixelBufferAccessor) throws -> [QrcodeResult] {
-        try ensureOpen()
-        let descriptor = try PixelBufferAdapter.validate(pixelBuffer, accessor: accessor)
+        let op = "QrcodeDetector.detectSync(pixelBuffer:)"
+        try ensureOpen(operation: op)
+        let descriptor = try validatedBuffer(pixelBuffer, accessor: accessor, operation: op)
         return try executor.runSync {
-            try detectLockedPixelBuffer(pixelBuffer, descriptor: descriptor, accessor: accessor)
+            try detectLockedPixelBuffer(pixelBuffer, descriptor: descriptor, accessor: accessor, operation: op)
         }
     }
 
@@ -118,28 +119,45 @@ extension QrcodeDetector {
     func detect(pixelBuffer: CVPixelBuffer, ownership: QrcodePixelBufferOwnership = .borrow,
                 accessor: any PixelBufferAccessor) async throws -> [QrcodeResult] {
         try Task.checkCancellation()
-        try ensureOpen()
+        let op = "QrcodeDetector.detect(pixelBuffer:)"
+        try ensureOpen(operation: op)
         switch ownership {
         case .copy:
-            let snapshot = try QrcodePixelSnapshot(copying: pixelBuffer, accessor: accessor)
-            return try await detect(snapshot: snapshot)
+            let snapshot = try logRoute.adapting(op, "cannot copy pixel buffer (format=\(CVPixelBufferGetPixelFormatType(pixelBuffer)))") {
+                try QrcodePixelSnapshot(copying: pixelBuffer, accessor: accessor)
+            }
+            try Task.checkCancellation()
+            try ensureOpen(operation: op)
+            return try await runAsync { cancelled in
+                try self.decodePixelData(snapshot.data, layout: snapshot.layout, operation: op, isCancelled: cancelled)
+            }
         case .borrow:
-            let descriptor = try PixelBufferAdapter.validate(pixelBuffer, accessor: accessor)
+            let descriptor = try validatedBuffer(pixelBuffer, accessor: accessor, operation: op)
             let frame = UncheckedSendableBox(pixelBuffer)
             return try await runAsync { cancelled in
                 try self.detectLockedPixelBuffer(frame.value, descriptor: descriptor, accessor: accessor,
-                                                 isCancelled: cancelled)
+                                                 operation: op, isCancelled: cancelled)
             }
         }
     }
 
-    // Acquire the detector lease before locking; unlock before parsing or releasing results.
-    func detectLockedPixelBuffer(_ buffer: CVPixelBuffer, descriptor: PixelBufferDescriptor,
-                                 accessor: any PixelBufferAccessor, isCancelled: () -> Bool = { false }) throws -> [QrcodeResult] {
-        try execute(isCancelled: isCancelled) { handle in
-            try PixelBufferAdapter.withLockedPixels(buffer, descriptor: descriptor, accessor: accessor) { pixels, layout in
-                if isCancelled() { throw CancellationError() }
-                return detectPixels(pixels, layout: layout, using: handle)
+    private func validatedBuffer(_ buffer: CVPixelBuffer, accessor: any PixelBufferAccessor,
+                                 operation: String) throws -> PixelBufferDescriptor {
+        try logRoute.adapting(operation, "invalid pixel buffer (format=\(CVPixelBufferGetPixelFormatType(buffer)))") {
+            try PixelBufferAdapter.validate(buffer, accessor: accessor)
+        }
+    }
+
+    // Acquire the detector lease before locking; unlock before parsing or reporting failures.
+    private func detectLockedPixelBuffer(_ buffer: CVPixelBuffer, descriptor: PixelBufferDescriptor,
+                                         accessor: any PixelBufferAccessor, operation: String,
+                                         isCancelled: () -> Bool = { false }) throws -> [QrcodeResult] {
+        try execute(operation: operation, isCancelled: isCancelled) { handle in
+            try logRoute.adapting(operation, "cannot read pixel buffer (format=\(CVPixelBufferGetPixelFormatType(buffer)))") {
+                try PixelBufferAdapter.withLockedPixels(buffer, descriptor: descriptor, accessor: accessor) { pixels, layout in
+                    if isCancelled() { throw CancellationError() }
+                    return detectPixels(pixels, layout: layout, using: handle)
+                }
             }
         }
     }

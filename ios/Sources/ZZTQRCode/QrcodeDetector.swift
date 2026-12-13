@@ -4,6 +4,7 @@ import Foundation
 public final class QrcodeDetector: @unchecked Sendable {
     let bridge: any NativeBridge
     let lifetime: DetectorLifetime
+    let logRoute: ManagedLogRoute
     let executor = DetectorExecutor()
     private let onEnqueue: (@Sendable () -> Void)?
 
@@ -16,17 +17,23 @@ public final class QrcodeDetector: @unchecked Sendable {
     }
 
     init(options: QrcodeDetectorOptions = QrcodeDetectorOptions(), bridge: any NativeBridge,
-         onEnqueue: (@Sendable () -> Void)? = nil) throws {
+         runtimeSink: ManagedLogSink = QrcodeLog.runtimeSink, onEnqueue: (@Sendable () -> Void)? = nil) throws {
         self.onEnqueue = onEnqueue
+        logRoute = ManagedLogRoute(options: options, runtimeSink: runtimeSink)
         let borrowed = options.logger?.tryBorrowNativeHandle()
-        guard options.logger == nil || borrowed != nil else { throw QrcodeError.invalidHandle }
+        guard options.logger == nil || borrowed != nil else {
+            throw logRoute.diagnosed(.invalidHandle, operation: "QrcodeDetector.init", message: "logger is closed")
+        }
         defer { options.logger?.endBorrowNativeHandle() }
         let (status, handle) = bridge.createDetector(logger: borrowed, propagateToRuntime: options.propagateToRuntime)
         if let error = QrcodeError(nativeStatus: status) {
             if let handle { _ = bridge.releaseDetector(handle) }
             throw error
         }
-        guard let handle else { throw QrcodeError.internalError }
+        guard let handle else {
+            throw logRoute.diagnosed(.internalError, operation: "QrcodeDetector.init",
+                                      message: "native bridge returned null detector handle")
+        }
         self.bridge = bridge
         lifetime = DetectorLifetime(handle: handle, bridge: bridge)
     }
@@ -39,53 +46,57 @@ public final class QrcodeDetector: @unchecked Sendable {
     deinit { lifetime.close() }
 
     public func detectSync(data: Data) throws -> [QrcodeResult] {
-        try validateData(data)
+        let op = "QrcodeDetector.detectSync(data:)"
+        try validateData(data, operation: op)
         return try executor.runSync {
-            try execute { self.decode(data, using: $0) }
+            try execute(operation: op) { self.decode(data, using: $0) }
         }
     }
 
     public func detectSync(fileURL: URL) throws -> [QrcodeResult] {
-        let path = try validatedPath(fileURL)
+        let op = "QrcodeDetector.detectSync(fileURL:)"
+        let path = try validatedPath(fileURL, operation: op)
         return try executor.runSync {
-            try execute { bridge.detectAndDecodePath($0, path: path) }
+            try execute(operation: op) { bridge.detectAndDecodePath($0, path: path) }
         }
     }
 
     /// The pointer is borrowed only for this call. Stride is in bytes; zero means packed rows.
     public func detectSync(pixels: UnsafeRawBufferPointer, format: QrcodePixelFormat,
                            width: Int, height: Int, stride: Int = 0) throws -> [QrcodeResult] {
-        try ensureOpen()
-        let layout = try PixelLayout(format: format, width: width, height: height, stride: stride, byteCount: pixels.count)
+        let op = "QrcodeDetector.detectSync(pixels:)"
+        let layout = try validatedLayout(format, width, height, stride, pixels.count, operation: op)
         return try executor.runSync {
-            try decodePixels(pixels, layout: layout)
+            try decodePixels(pixels, layout: layout, operation: op)
         }
     }
 
     public func detectSync(pixels: Data, format: QrcodePixelFormat,
                            width: Int, height: Int, stride: Int = 0) throws -> [QrcodeResult] {
-        try ensureOpen()
-        let layout = try PixelLayout(format: format, width: width, height: height, stride: stride, byteCount: pixels.count)
+        let op = "QrcodeDetector.detectSync(pixels:)"
+        let layout = try validatedLayout(format, width, height, stride, pixels.count, operation: op)
         return try executor.runSync {
-            try decodePixelData(pixels, layout: layout)
+            try decodePixelData(pixels, layout: layout, operation: op)
         }
     }
 
     /// Data uses copy-on-write. Keep bytesNoCopy storage valid and unmodified until this call returns.
     public func detect(data: Data) async throws -> [QrcodeResult] {
         try Task.checkCancellation()
-        try validateData(data)
+        let op = "QrcodeDetector.detect(data:)"
+        try validateData(data, operation: op)
         return try await runAsync { cancelled in
-            try self.execute(isCancelled: cancelled) { self.decode(data, using: $0) }
+            try self.execute(operation: op, isCancelled: cancelled) { self.decode(data, using: $0) }
         }
     }
 
     /// The file is read on the detector queue, not at submission time.
     public func detect(fileURL: URL) async throws -> [QrcodeResult] {
         try Task.checkCancellation()
-        let path = try validatedPath(fileURL)
+        let op = "QrcodeDetector.detect(fileURL:)"
+        let path = try validatedPath(fileURL, operation: op)
         return try await runAsync { cancelled in
-            try self.execute(isCancelled: cancelled) { self.bridge.detectAndDecodePath($0, path: path) }
+            try self.execute(operation: op, isCancelled: cancelled) { self.bridge.detectAndDecodePath($0, path: path) }
         }
     }
 
@@ -93,10 +104,10 @@ public final class QrcodeDetector: @unchecked Sendable {
     public func detect(pixels: Data, format: QrcodePixelFormat,
                        width: Int, height: Int, stride: Int = 0) async throws -> [QrcodeResult] {
         try Task.checkCancellation()
-        try ensureOpen()
-        let layout = try PixelLayout(format: format, width: width, height: height, stride: stride, byteCount: pixels.count)
+        let op = "QrcodeDetector.detect(pixels:)"
+        let layout = try validatedLayout(format, width, height, stride, pixels.count, operation: op)
         return try await runAsync { cancelled in
-            try self.decodePixelData(pixels, layout: layout, isCancelled: cancelled)
+            try self.decodePixelData(pixels, layout: layout, operation: op, isCancelled: cancelled)
         }
     }
 
@@ -119,9 +130,11 @@ public final class QrcodeDetector: @unchecked Sendable {
         }
     }
 
-    func execute(isCancelled: () -> Bool = { false },
+    func execute(operation: String, isCancelled: () -> Bool = { false },
                  _ detect: (NativeDetectorHandle) throws -> NativeDetection) throws -> [QrcodeResult] {
-        guard let handle = lifetime.tryAcquireLease() else { throw QrcodeError.invalidHandle }
+        guard let handle = lifetime.tryAcquireLease() else {
+            throw logRoute.diagnosed(.invalidHandle, operation: operation, message: "detector is closed")
+        }
         defer { lifetime.releaseLease() }
         if isCancelled() { throw CancellationError() }
         let (status, result) = try detect(handle)
@@ -129,7 +142,7 @@ public final class QrcodeDetector: @unchecked Sendable {
             if let result { _ = bridge.releaseResult(result) }
             throw CancellationError()
         }
-        return try ResultParser.parseAndRelease(status: status, result: result, bridge: bridge)
+        return try ResultParser.parseAndRelease(status: status, result: result, bridge: bridge, logRoute: logRoute)
     }
 
     private func decode(_ data: Data, using handle: NativeDetectorHandle) -> NativeDetection {
@@ -140,15 +153,18 @@ public final class QrcodeDetector: @unchecked Sendable {
         }
     }
 
-    func decodePixelData(_ data: Data, layout: PixelLayout,
+    func decodePixelData(_ data: Data, layout: PixelLayout, operation: String,
                          isCancelled: () -> Bool = { false }) throws -> [QrcodeResult] {
-        try data.withUnsafeBytes { try decodePixels($0, layout: layout, isCancelled: isCancelled) }
+        try data.withUnsafeBytes { try decodePixels($0, layout: layout, operation: operation, isCancelled: isCancelled) }
     }
 
-    func decodePixels(_ pixels: UnsafeRawBufferPointer, layout: PixelLayout,
-                      isCancelled: () -> Bool = { false }) throws -> [QrcodeResult] {
-        guard let base = pixels.bindMemory(to: UInt8.self).baseAddress else { throw QrcodeError.invalidArgument }
-        return try execute(isCancelled: isCancelled) { detectPixels(base, layout: layout, using: $0) }
+    private func decodePixels(_ pixels: UnsafeRawBufferPointer, layout: PixelLayout, operation: String,
+                              isCancelled: () -> Bool = { false }) throws -> [QrcodeResult] {
+        guard let base = pixels.bindMemory(to: UInt8.self).baseAddress else {
+            throw logRoute.diagnosed(.invalidArgument, operation: operation,
+                                      message: layoutError(layout.width, layout.height, layout.nativeStride, pixels.count))
+        }
+        return try execute(operation: operation, isCancelled: isCancelled) { detectPixels(base, layout: layout, using: $0) }
     }
 
     func detectPixels(_ pixels: UnsafePointer<UInt8>, layout: PixelLayout,
@@ -157,24 +173,43 @@ public final class QrcodeDetector: @unchecked Sendable {
                                      height: Int32(layout.height), stride: Int32(layout.nativeStride))
     }
 
-    func ensureOpen() throws {
-        guard !isClosed else { throw QrcodeError.invalidHandle }
+    func ensureOpen(operation: String) throws {
+        if isClosed { throw logRoute.diagnosed(.invalidHandle, operation: operation, message: "detector is closed") }
     }
 
-    private func validateData(_ data: Data) throws {
-        try ensureOpen()
-        guard !data.isEmpty, data.count <= Int32.max else { throw QrcodeError.invalidArgument }
+    private func validatedLayout(_ format: QrcodePixelFormat, _ width: Int, _ height: Int, _ stride: Int,
+                                 _ byteCount: Int, operation: String) throws -> PixelLayout {
+        try ensureOpen(operation: operation)
+        return try logRoute.adapting(operation, layoutError(width, height, stride, byteCount)) {
+            try PixelLayout(format: format, width: width, height: height, stride: stride, byteCount: byteCount)
+        }
     }
 
-    private func validatedPath(_ fileURL: URL) throws -> [UInt8] {
-        try ensureOpen()
+    private func layoutError(_ width: Int, _ height: Int, _ stride: Int, _ count: Int) -> String {
+        "invalid pixel buffer layout (\(width)x\(height), stride=\(stride), bytes=\(count))"
+    }
+
+    private func validateData(_ data: Data, operation: String) throws {
+        try ensureOpen(operation: operation)
+        guard !data.isEmpty, data.count <= Int32.max else {
+            throw logRoute.diagnosed(.invalidArgument, operation: operation,
+                                      message: data.isEmpty ? "image data is empty" : "image data exceeds maximum supported length")
+        }
+    }
+
+    private func validatedPath(_ fileURL: URL, operation: String) throws -> [UInt8] {
+        try ensureOpen(operation: operation)
         // Foundation can leave %00 escaped in .path, indistinguishable there
         // from a literal "%00" filename. Check the encoded path, not the query.
         guard fileURL.isFileURL,
               let components = URLComponents(url: fileURL, resolvingAgainstBaseURL: true),
-              !components.percentEncodedPath.contains("%00") else { throw QrcodeError.invalidArgument }
+              !components.percentEncodedPath.contains("%00") else {
+            throw logRoute.diagnosed(.invalidArgument, operation: operation, message: "invalid file URL")
+        }
         let path = fileURL.path
-        guard !path.isEmpty, !path.utf8.contains(0) else { throw QrcodeError.invalidArgument }
+        guard !path.isEmpty, !path.utf8.contains(0) else {
+            throw logRoute.diagnosed(.invalidArgument, operation: operation, message: "invalid file URL")
+        }
         var utf8 = Array(path.utf8)
         utf8.append(0)
         return utf8
