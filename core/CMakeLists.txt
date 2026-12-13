@@ -139,6 +139,32 @@ if (CMAKE_BUILD_TYPE STREQUAL "Release")
 endif ()
 
 if (IOS)
+    set(ZZT_QRCODE_IOS_VERSION "1.0.0" CACHE STRING "iOS framework marketing version (MAJOR.MINOR.PATCH)")
+    set(ZZT_QRCODE_IOS_BUILD "1" CACHE STRING "iOS framework build version (1-3 dot-separated integers)")
+    if (NOT ZZT_QRCODE_IOS_VERSION MATCHES "^[0-9]+[.][0-9]+[.][0-9]+$")
+        message(FATAL_ERROR "ZZT_QRCODE_IOS_VERSION must be numeric MAJOR.MINOR.PATCH, got '${ZZT_QRCODE_IOS_VERSION}'")
+    endif ()
+    if (NOT ZZT_QRCODE_IOS_BUILD MATCHES "^[1-9][0-9]*([.](0|[1-9][0-9]*))?([.](0|[1-9][0-9]*))?$")
+        message(FATAL_ERROR "ZZT_QRCODE_IOS_BUILD must be 1 to 3 dot-separated integers starting with a positive number, got '${ZZT_QRCODE_IOS_BUILD}'")
+    endif ()
+
+    if (CMAKE_OSX_DEPLOYMENT_TARGET)
+        set(ZZT_QRCODE_IOS_MINIMUM_OS_VERSION "${CMAKE_OSX_DEPLOYMENT_TARGET}")
+    elseif (DEPLOYMENT_TARGET)
+        set(ZZT_QRCODE_IOS_MINIMUM_OS_VERSION "${DEPLOYMENT_TARGET}")
+    else ()
+        set(ZZT_QRCODE_IOS_MINIMUM_OS_VERSION "13.0")
+    endif ()
+    if (NOT ZZT_QRCODE_IOS_MINIMUM_OS_VERSION MATCHES "^[0-9]+[.][0-9]+([.][0-9]+)?$")
+        message(FATAL_ERROR "Invalid minimum iOS version: '${ZZT_QRCODE_IOS_MINIMUM_OS_VERSION}'")
+    endif ()
+    if (SDK_NAME STREQUAL "iphonesimulator" OR CMAKE_OSX_SYSROOT MATCHES "iphonesimulator|iPhoneSimulator"
+            OR PLATFORM MATCHES "^SIMULATOR")
+        set(ZZT_QRCODE_IOS_SUPPORTED_PLATFORM "iPhoneSimulator")
+    else ()
+        set(ZZT_QRCODE_IOS_SUPPORTED_PLATFORM "iPhoneOS")
+    endif ()
+
     file(GLOB_RECURSE zzt_public_headers ${CMAKE_CURRENT_SOURCE_DIR}/include/*.h)
     foreach(_header ${zzt_public_headers})
         file(RELATIVE_PATH _rel_path "${CMAKE_CURRENT_SOURCE_DIR}/include" "${_header}")
@@ -157,8 +183,9 @@ if (IOS)
             MACOSX_RPATH TRUE
             INSTALL_NAME_DIR "@rpath"
             MACOSX_FRAMEWORK_IDENTIFIER "xyz.zhuzeitou.qrcode"
-            MACOSX_FRAMEWORK_BUNDLE_VERSION "1.0.0"
-            MACOSX_FRAMEWORK_SHORT_VERSION_STRING "1.0.0"
+            MACOSX_FRAMEWORK_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/ios/Info.plist.in"
+            MACOSX_FRAMEWORK_BUNDLE_VERSION "${ZZT_QRCODE_IOS_BUILD}"
+            MACOSX_FRAMEWORK_SHORT_VERSION_STRING "${ZZT_QRCODE_IOS_VERSION}"
             XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED "NO"
     )
 endif ()

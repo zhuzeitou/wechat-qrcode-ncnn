@@ -2,6 +2,33 @@ name: Reusable iOS Build
 
 on:
   workflow_call:
+    inputs:
+      sdk-version:
+        type: string
+        default: '1.0.0'
+      framework-build-version:
+        type: string
+        default: ''
+      xcframework-artifact-name:
+        type: string
+        default: ios-xcframework
+      distribution-artifact-name:
+        type: string
+        default: ios-swiftpm-distribution
+      dry-run:
+        type: boolean
+        default: true
+    outputs:
+      sdk-version:
+        value: ${{ jobs.package-xcframework.outputs.sdk-version }}
+      framework-version:
+        value: ${{ jobs.package-xcframework.outputs.framework-version }}
+      framework-build-version:
+        value: ${{ jobs.package-xcframework.outputs.framework-build-version }}
+
+env:
+  SDK_VERSION: ${{ inputs.sdk-version }}
+  BUILD_VERSION: ${{ inputs.framework-build-version || github.run_number }}
 
 jobs:
   build:
@@ -25,6 +52,10 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Resolve version
+        id: version
+        run: python3 ios/Distribution/Scripts/versioning.py --version "$SDK_VERSION" --build "$BUILD_VERSION" --github-output "$GITHUB_OUTPUT"
+
       - name: ccache
         uses: hendrikmuhs/ccache-action@v1.2.28
         with:
@@ -39,6 +70,8 @@ jobs:
           -DCMAKE_TOOLCHAIN_FILE=core/third_party/ncnn/toolchains/ios.toolchain.cmake
           -DPLATFORM=${{ matrix.platform }}
           -DDEPLOYMENT_TARGET=13.0
+          -DZZT_QRCODE_IOS_VERSION=${{ steps.version.outputs.framework_short_version }}
+          -DZZT_QRCODE_IOS_BUILD=${{ steps.version.outputs.framework_build_version }}
 
       - name: Build
         run: cmake --build build -j$(sysctl -n hw.ncpu)
@@ -56,7 +89,19 @@ jobs:
     needs: build
     runs-on: macos-latest
     name: Package XCFramework
+    outputs:
+      sdk-version: ${{ steps.version.outputs.sdk_version }}
+      framework-version: ${{ steps.version.outputs.framework_short_version }}
+      framework-build-version: ${{ steps.version.outputs.framework_build_version }}
     steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Resolve version
+        id: version
+        run: python3 ios/Distribution/Scripts/versioning.py --version "$SDK_VERSION" --build "$BUILD_VERSION" --github-output "$GITHUB_OUTPUT"
+
       - name: Download all frameworks
         uses: actions/download-artifact@v8.0.1
         with:
@@ -67,6 +112,14 @@ jobs:
         run: |
           for platform in OS64 SIMULATOR64 SIMULATORARM64; do
             framework="frameworks/_tmp-ios-framework-$platform/zzt_qrcode.framework"
+            plist="$framework/Info.plist"
+            supported=iPhoneOS
+            if [[ $platform == SIMULATOR* ]]; then supported=iPhoneSimulator; fi
+            test "$(plutil -extract CFBundleSupportedPlatforms.0 raw "$plist")" = "$supported"
+            test "$(plutil -extract MinimumOSVersion raw "$plist")" = 13.0
+            test "$(plutil -extract CFBundleIdentifier raw "$plist")" = xyz.zhuzeitou.qrcode
+            test "$(plutil -extract CFBundleVersion raw "$plist")" = "$BUILD_VERSION"
+            test "$(plutil -extract CFBundleShortVersionString raw "$plist")" = "${{ steps.version.outputs.framework_short_version }}"
             test -f "$framework/Headers/zzt_qrcode/qrcode.h"
             test -f "$framework/Modules/module.modulemap"
             test "$(otool -D "$framework/zzt_qrcode" | tail -n 1)" = '@rpath/zzt_qrcode.framework/zzt_qrcode'
@@ -96,7 +149,7 @@ jobs:
       - name: Upload XCFramework
         uses: actions/upload-artifact@v6
         with:
-          name: ios-xcframework
+          name: ${{ inputs.xcframework-artifact-name }}
           path: output/
 
       - name: Cleanup temporary artifacts
