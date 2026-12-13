@@ -358,6 +358,18 @@ To use this library in Unity, you need to compile the native plugins (`.dll` / `
 
 ### C/C++
 
+For raw frames, `zzt_qrcode_detect_and_decode_pixels` assumes top-down
+rows. Use `zzt_qrcode_detect_and_decode_pixels_ex` with
+`ZZT_QRCODE_ROW_ORDER_BOTTOM_UP` for bottom-up buffers such as Unity
+textures. Pass the start of the buffer, a nonnegative byte stride (zero
+means packed), and keep the bytes unchanged until return. Coordinates
+always start at the image's top left. Packed top-down Gray8 is borrowed
+directly; other layouts are normalized while producing grayscale pixels.
+
+Desktop builds with `-DZZT_BUILD_TESTS=ON` include `qrcodebenchmark`.
+Run `qrcodebenchmark --warmup 5 --iterations 20 --json` for synthetic
+workloads; use `--row-order bottom-up` to select bottom-up inputs.
+
 ```cpp
 #include "zzt_qrcode/qrcode.h"
 
@@ -689,6 +701,35 @@ finally
 Use `OnLogEvent` for synchronous delivery without Unity API calls. Use
 `OnLogEventMainThread` for Unity's main thread and keep the subscription alive
 until the posted events have run.
+
+#### Texture and camera input
+
+Call texture APIs on the main thread. `DetectAndDecodeSync(texture)` borrows
+readable mip 0 for supported formats; `DetectAndDecode(texture)` snapshots
+it before returning. Neither modifies the texture. For `NativeArray<byte>`,
+synchronous calls borrow the data and asynchronous calls default to `Copy`.
+Only borrow persistent, worker-readable memory across an asynchronous call.
+Pass `RowOrder.BottomUp` for raw Unity texture data. The wrapper and native
+plugin must be updated together.
+
+For a live camera, retain one processor and call `frames.Submit(webCam)`
+from `Update`. Create it on the Unity main thread:
+
+```csharp
+var frames = new QrcodeFrameProcessor(detector, new QrcodeFrameProcessorOptions {
+    BackpressureStrategy = QrcodeFrameBackpressureStrategy.KeepLatest,
+    MaxFps = 10,
+    DeliverOnMainThread = true
+}, results => Debug.Log($"Decoded {results.Results.Length} codes"));
+```
+
+Unchanged camera frames are skipped by default. `DropIfBusy` (default)
+rejects work during decoding; `KeepLatest` replaces the one waiting frame.
+Camera buffers are reused. Vertical mirroring is accounted for, but preview
+rotation is not. `GetStats()` reports processing time and frame counts.
+Dispose the processor before the detector. For raw arrays, only an accepted
+submission invokes `onRelease`: before returning for `Copy`, after use or
+discard for `Borrow`.
 
 ### iOS (Swift)
 
