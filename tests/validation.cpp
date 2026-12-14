@@ -1302,6 +1302,167 @@ int test_pixels_ex_row_order_and_reentrancy() {
     return 0;
 }
 
+struct RoiTarget {
+    int x, y;
+    bool v2;
+    PixelRegion region;
+};
+
+struct RoiCanvas {
+    int width, height, module;
+    std::vector<RoiTarget> targets;
+
+    std::vector<unsigned char> render(zzt_qrcode_pixel_format_t format, int padding,
+                                      zzt_qrcode_row_order_t order) const {
+        const int step = width * bytes_per_pixel(format) + padding;
+        std::vector<unsigned char> pixels(size_t(step) * height - padding, 255);
+        for (const auto &t : targets)
+            render_qr_onto_canvas(pixels, width, height, step, format, t.v2 ? kQrV2Test : kQrV1Hello,
+                                  t.v2 ? 25 : 21, t.x, t.y, module, 4, false, false,
+                                  order == ZZT_QRCODE_ROW_ORDER_BOTTOM_UP);
+        return pixels;
+    }
+};
+
+// Match by location as well as text: opposite corners have identical payloads.
+int verify_roi_targets(QrProbe &probe, const RoiCanvas &canvas, const PixelRegion &region,
+                       const std::vector<size_t> &indices, const QrProbe *reference) {
+    EXPECT_EQ(probe.count, int(indices.size()), "ROI decoded count");
+    for (auto &points : probe.points) translate_region_points(points, region);
+    for (size_t index : indices) {
+        const auto &target = canvas.targets[index];
+        auto locate = [&](const QrProbe &result) -> const std::vector<float> * {
+            const float center = 7.5f * canvas.module; // quiet zone + top-left finder center
+            for (int i = 0; i < result.count; ++i) {
+                const auto &p = result.points[i];
+                if (p.size() == (target.v2 ? 8u : 6u) &&
+                    result.texts[i] == (target.v2 ? "ZZT-QRCODE-V2-TEST-001" : "HELLO") &&
+                    point_near(p[2], p[3], target.x + center, target.y + center, 2.0f)) return &p;
+            }
+            return nullptr;
+        };
+        const auto *actual = locate(probe);
+        EXPECT_TRUE(actual, "ROI text, point count and top-left finder match placement");
+        if (!reference) continue;
+        const auto *expected = locate(*reference);
+        EXPECT_TRUE(expected, "full-frame QR reference found");
+        for (size_t i = 0; i < actual->size(); i += 2) {
+            EXPECT_TRUE(point_near((*actual)[i], (*actual)[i + 1], (*expected)[i], (*expected)[i + 1], 2.0f),
+                        "translated ROI point matches full-frame point");
+            if (canvas.targets.size() == 2)
+                EXPECT_TRUE(target.v2 ? (*actual)[i + 1] > 260 : (*actual)[i + 1] < 210,
+                            "asymmetric ROI normalized to top-down coordinates");
+        }
+    }
+    return 0;
+}
+
+int test_pixel_roi_evaluation() {
+    constexpr auto gray = ZZT_QRCODE_PIXEL_GRAY, rgba = ZZT_QRCODE_PIXEL_RGBA;
+    constexpr auto top = ZZT_QRCODE_ROW_ORDER_TOP_DOWN, bottom = ZZT_QRCODE_ROW_ORDER_BOTTOM_UP;
+    auto detector = zzt_qrcode_create_detector();
+    EXPECT_TRUE(detector, "create ROI evaluation detector");
+
+    const RoiCanvas single{320, 240, 5, {{36, 28, false, {0, 0, 320, 240}}}};
+    const RoiCanvas pair{640, 480, 5, {{45, 35, false, {25, 15, 195, 190}},
+                                      {410, 275, true, {380, 250, 225, 215}}}};
+    const RoiCanvas corners{400, 360, 4, {{12, 12, false, {0, 0, 160, 160}},
+                                         {256, 12, true, {236, 0, 164, 164}},
+                                         {12, 216, true, {0, 196, 164, 164}},
+                                         {272, 232, false, {240, 200, 160, 160}}}};
+
+    enum class Coverage { Full, Asymmetric, Guarded };
+    auto exercise = [&](const RoiCanvas &canvas, Coverage coverage) {
+        const auto packed = canvas.render(gray, 0, top);
+        zzt_qrcode_result_h result = nullptr;
+        EXPECT_EQ(zzt_qrcode_detect_and_decode_pixels(detector, packed.data(), gray, canvas.width, canvas.height,
+                                                      0, &result), ZZT_QRCODE_OK, "decode full canvas");
+        QrProbe reference;
+        EXPECT_EQ(probe_qr_result(result, reference), 0, "read full-frame reference");
+        EXPECT_EQ(zzt_qrcode_release_result(result), ZZT_QRCODE_OK, "release full-frame reference");
+        std::vector<size_t> indices;
+        for (size_t i = 0; i < canvas.targets.size(); ++i) indices.push_back(i);
+        EXPECT_EQ(verify_roi_targets(reference, canvas, {}, indices, nullptr), 0, "full canvas placements");
+
+        auto layout = [&](zzt_qrcode_pixel_format_t format, int padding, zzt_qrcode_row_order_t order) {
+            const int stride = padding ? canvas.width * bytes_per_pixel(format) + padding : 0;
+            const auto padded = padding ? canvas.render(format, padding, order) : std::vector<unsigned char>{};
+            const auto &pixels = padding ? padded : packed;
+            GuardedReadOnlyCanvas guard;
+            if (coverage == Coverage::Guarded) EXPECT_TRUE(guard.create(pixels), "guard exact last row of ROI canvas");
+            const auto *data = guard.data ? guard.data : pixels.data();
+            const auto before = guard.data ? std::vector<unsigned char>{} : pixels;
+            auto check_view = [&](PixelRegion region, const std::vector<size_t> &targets) {
+                zzt_qrcode_result_h view = nullptr;
+                EXPECT_EQ(detect_and_decode_pixel_region(detector, data, format, canvas.width, canvas.height,
+                                                          stride, order, &region, &view),
+                          ZZT_QRCODE_OK, "decode ROI");
+                QrProbe probe;
+                EXPECT_EQ(probe_qr_result(view, probe), 0, "read ROI result");
+                EXPECT_EQ(zzt_qrcode_release_result(view), ZZT_QRCODE_OK, "release ROI result");
+                return verify_roi_targets(probe, canvas, region, targets, &reference);
+            };
+            for (auto index : indices)
+                EXPECT_EQ(check_view(canvas.targets[index].region, {index}), 0, "isolate QR in ROI");
+            if (coverage == Coverage::Asymmetric && !stride) {
+                EXPECT_EQ(check_view({230, 30, 130, 180}, {}), 0, "empty ROI");
+                EXPECT_EQ(check_view({45, 35, 20, 20}, {}), 0, "20px ROI");
+                EXPECT_EQ(check_view({45, 35, 12, 100}, {}), 0, "narrow ROI");
+            }
+            if (coverage == Coverage::Guarded && !stride)
+                EXPECT_EQ(check_view({0, 196, 400, 164}, {2, 3}), 0, "packed full-width band ends at guard page");
+            if (!guard.data)
+                EXPECT_TRUE(std::memcmp(pixels.data(), before.data(), pixels.size()) == 0, "ROI input unchanged");
+            return 0;
+        };
+
+        EXPECT_EQ(layout(gray, 0, top), 0, "packed top-down ROI");
+        for (auto order : {top, bottom}) {
+            if (coverage == Coverage::Asymmetric) {
+                for (auto format : {gray, ZZT_QRCODE_PIXEL_RGB, ZZT_QRCODE_PIXEL_BGR, rgba,
+                                    ZZT_QRCODE_PIXEL_BGRA, ZZT_QRCODE_PIXEL_ARGB, ZZT_QRCODE_PIXEL_ABGR})
+                    EXPECT_EQ(layout(format, 37, order), 0, "padded asymmetric ROI");
+            } else if (coverage == Coverage::Guarded) {
+                for (auto format : {gray, rgba})
+                    EXPECT_EQ(layout(format, 24, order), 0, "guarded corner ROIs");
+            }
+        }
+        return 0;
+    };
+    EXPECT_EQ(exercise(single, Coverage::Full), 0, "full ROI equivalent to legacy API");
+    EXPECT_EQ(exercise(pair, Coverage::Asymmetric), 0, "asymmetric mixed-version ROI");
+    EXPECT_EQ(exercise(corners, Coverage::Guarded), 0, "read-only edge ROIs");
+
+    const unsigned char pixel = 0;
+    auto invalid = [&](PixelRegion region, const unsigned char *data, zzt_qrcode_pixel_format_t format,
+                       zzt_qrcode_row_order_t order, int stride, int width = 320) {
+        auto result = reinterpret_cast<zzt_qrcode_result_h>(1);
+        EXPECT_EQ(detect_and_decode_pixel_region(detector, data, format, width, 240, stride, order, &region, &result),
+                  ZZT_QRCODE_ERROR_INVALID_ARGUMENT, "invalid ROI or pixel layout");
+        EXPECT_TRUE(!result, "invalid ROI clears output");
+        return 0;
+    };
+    const PixelRegion invalid_regions[] = {
+        {-1, 0, 1, 1}, {0, -1, 1, 1}, {0, 0, 0, 1}, {0, 0, 1, 0}, {0, 0, -1, 1}, {0, 0, 1, -1},
+        {1, 0, 320, 1}, {0, 1, 1, 240}, {320, 0, 1, 1}, {0, 240, 1, 1},
+        {INT_MAX, 0, 1, 1}, {1, 0, INT_MAX, 1}, {0, INT_MAX, 1, 1}, {0, 1, 1, INT_MAX},
+        {INT_MAX / 2 + 10, 0, INT_MAX / 2 + 10, 10}
+    };
+    for (auto region : invalid_regions)
+        EXPECT_EQ(invalid(region, &pixel, gray, top, 0), 0, "reject invalid region");
+    const PixelRegion unit{0, 0, 1, 1};
+    EXPECT_EQ(invalid(unit, nullptr, gray, top, 0), 0, "null input");
+    EXPECT_EQ(invalid(unit, &pixel, static_cast<zzt_qrcode_pixel_format_t>(99), top, 0), 0, "unknown format");
+    EXPECT_EQ(invalid(unit, &pixel, gray, static_cast<zzt_qrcode_row_order_t>(2), 0), 0, "unknown row order");
+    EXPECT_EQ(invalid(unit, &pixel, gray, top, -1), 0, "negative stride");
+    EXPECT_EQ(invalid(unit, &pixel, rgba, top, 1279), 0, "stride shorter than parent row");
+    EXPECT_EQ(invalid(unit, &pixel, rgba, top, 0, INT_MAX), 0, "parent pitch exceeds int");
+    EXPECT_EQ(detect_and_decode_pixel_region(detector, &pixel, gray, 1, 1, 0, top, &unit, nullptr),
+              ZZT_QRCODE_ERROR_INVALID_ARGUMENT, "null ROI output");
+    EXPECT_EQ(zzt_qrcode_release_detector(detector), ZZT_QRCODE_OK, "release ROI evaluation detector");
+    return 0;
+}
+
 int test_remove_updates_snapshot() {
     Capture verbose, warn;
     zzt_qrcode_log_sink_id_t verbose_id = 0, warn_id = 0;
@@ -1586,6 +1747,7 @@ int main() {
     if (int result = test_qrcode_variants_and_scaling()) return result;
     if (int result = test_gray8_zero_copy_and_immutability()) return result;
     if (int result = test_pixels_ex_row_order_and_reentrancy()) return result;
+    if (int result = test_pixel_roi_evaluation()) return result;
     if (int result = test_remove_updates_snapshot()) return result;
     if (int result = test_qrcode_logging_edge_cases()) return result;
     if (int result = test_handle_concurrency_and_null_fast_path()) return result;
