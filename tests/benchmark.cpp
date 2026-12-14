@@ -7,6 +7,7 @@
 #include <cmath>
 #include <fstream>
 #include <iomanip>
+#include <initializer_list>
 #include <iostream>
 #include <numeric>
 #include <stdexcept>
@@ -136,6 +137,65 @@ struct Case {
     std::vector<std::string> expected_texts;
 };
 
+std::vector<Case> roi_scenarios(bool include4k) {
+    struct View {
+        const char* suffix;
+        PixelRegion region{};
+    };
+    constexpr View full{"full"}, square1080{"1080", {420, 0, 1080, 1080}},
+                   square720{"720", {600, 180, 720, 720}}, square640{"640", {640, 220, 640, 640}},
+                   square480{"480", {720, 300, 480, 480}}, square400{"400", {760, 340, 400, 400}};
+    constexpr auto gray = ZZT_QRCODE_PIXEL_GRAY, rgba = ZZT_QRCODE_PIXEL_RGBA;
+    std::vector<Case> cases;
+    // The view changes, never the underlying QR size, placement or contrast.
+    auto group = [&](const char* name, std::initializer_list<QrPlacement> symbols,
+                     std::initializer_list<View> views, Format format = ZZT_QRCODE_PIXEL_GRAY,
+                     int stride = 0, int order = ZZT_QRCODE_ROW_ORDER_TOP_DOWN, int scale = 1) {
+        for (const auto& view : views) {
+            cases.push_back({std::string(name) + "_" + view.suffix, 1920 * scale, 1080 * scale, format,
+                             stride, int(symbols.size()), order, view.region.width != 0, view.region, symbols});
+        }
+    };
+    const auto normal = centered_placement(kQrV1Hello, 21, "HELLO", 960, 540, 18);
+    group("roi_1080p_gray_packed", {normal}, {full, square1080, square720, square640, {"band640", {0, 220, 1920, 640}}});
+    group("roi_1080p_gray_padded", {normal}, {full, square640}, gray, 1984);
+    group("roi_1080p_rgba_packed", {normal}, {full, square640}, rgba);
+    group("roi_1080p_rgba_bottomup", {normal}, {full, square640}, rgba, 0, ZZT_QRCODE_ROW_ORDER_BOTTOM_UP);
+    group("roi_1080p_gray_none", {}, {full, square640});
+    group("roi_1080p_rgba_none", {}, {full, square640}, rgba);
+
+    group("roi_1080p_small_m3", {centered_placement(kQrV1Hello, 21, "HELLO", 960, 540, 3)},
+          {full, square1080, square720, square640, square480, square400});
+    group("roi_1080p_small_m4_offcenter", {centered_placement(kQrV1Hello, 21, "HELLO", 1320, 320, 4)},
+          {full, {"480", {1080, 80, 480, 480}}});
+    group("roi_1080p_small_m2", {centered_placement(kQrV1Hello, 21, "HELLO", 960, 540, 2)}, {full, square400});
+    group("roi_1080p_small_v2_m3", {centered_placement(kQrV2Test, 25, v2_text, 960, 540, 3)},
+          {full, square640, square400});
+
+    const QrPlacement middle{kQrV1Hello, 21, "HELLO", 815, 395, 10};
+    group("roi_1080p_multi", {{kQrV2Test, 25, v2_text, 120, 120, 8}, middle,
+                              {kQrV2Test, 25, v2_text, 1520, 720, 8}},
+          {full, {"center_640", square640.region}, {"empty_corner", {1200, 40, 640, 640}}});
+    group("roi_1080p_edge", {middle},
+          {{"margin", square640.region}, {"quiet_flush", {815, 395, 640, 640}},
+           {"tight_1mod", {845, 425, 640, 640}}, {"zero_quiet", {855, 435, 640, 640}},
+           {"clipped", {925, 395, 640, 640}}});
+    group("roi_1080p_lowcontrast", {centered_placement(kQrV1Hello, 21, "HELLO", 960, 540, 18, true)},
+          {full, square640});
+    group("roi_1080p_small_m4_lowcontrast", {centered_placement(kQrV1Hello, 21, "HELLO", 960, 540, 4, true)},
+          {full, square480});
+
+    if (include4k) {
+        constexpr View square1280{"1280", {1280, 440, 1280, 1280}};
+        const auto large = centered_placement(kQrV1Hello, 21, "HELLO", 1920, 1080, 36);
+        group("roi_4k_gray_packed", {large}, {full, square1280}, gray, 0, ZZT_QRCODE_ROW_ORDER_TOP_DOWN, 2);
+        group("roi_4k_rgba_packed", {large}, {full, square1280}, rgba, 0, ZZT_QRCODE_ROW_ORDER_TOP_DOWN, 2);
+        group("roi_4k_small_m4", {centered_placement(kQrV1Hello, 21, "HELLO", 1920, 1080, 4)},
+              {full, {"640", {1600, 760, 640, 640}}}, gray, 0, ZZT_QRCODE_ROW_ORDER_TOP_DOWN, 2);
+    }
+    return cases;
+}
+
 std::vector<Case> select_cases(const Options& o) {
     using namespace std::string_literals;
     constexpr auto gray = ZZT_QRCODE_PIXEL_GRAY, rgba = ZZT_QRCODE_PIXEL_RGBA;
@@ -152,7 +212,14 @@ std::vector<Case> select_cases(const Options& o) {
         {"1080p_gray_packed_multi",1920,1080,gray,0,2},
         {"1080p_gray_packed_small",1920,1080,gray}, {"1080p_gray_packed_lowcontrast",1920,1080,gray}
     };
-    if (o.smoke) return {all[0], all[1]};
+    if (o.smoke) {
+        all.resize(2);
+        if (!o.has_roi)
+            all.push_back({"roi_480p_smoke_multi_left", 640, 480, gray, 0, 2, ZZT_QRCODE_ROW_ORDER_TOP_DOWN,
+                           true, {20, 120, 240, 240}, {{kQrV1Hello, 21, "HELLO", 60, 168, 5},
+                                                       {kQrV2Test, 25, v2_text, 420, 158, 5}}});
+        return all;
+    }
     if (!o.path.empty()) return {{o.data ? "input-data" : "input",0,0,gray,0,-1}};
     if (o.width || o.height || o.stride) {
         auto format = o.format < 0 ? gray : static_cast<Format>(o.format);
@@ -162,14 +229,16 @@ std::vector<Case> select_cases(const Options& o) {
         const int row_order = o.row_order < 0 ? ZZT_QRCODE_ROW_ORDER_TOP_DOWN : o.row_order;
         return {{"custom_"s + formats[format], o.width, o.height, format, o.stride, 1, row_order}};
     }
-    if (o.include4k) {
+    if (o.scenario == "roi" || o.scenario.compare(0, 4, "roi_") == 0) {
+        all = roi_scenarios(o.include4k || o.scenario != "roi");
+    } else if (o.include4k || o.scenario != "all") {
         all.push_back({"4k_gray_packed_none",3840,2160,gray,0,0});
         all.push_back({"4k_gray_packed_single",3840,2160,gray});
         all.push_back({"4k_rgba_packed_single",3840,2160,rgba});
     }
     all.erase(std::remove_if(all.begin(), all.end(), [&](const Case& c) {
         return (o.format >= 0 && c.format != o.format) || (o.row_order >= 0 && c.row_order != o.row_order) ||
-               (o.scenario != "all" && c.name != o.scenario);
+               (o.scenario != "all" && o.scenario != "roi" && c.name != o.scenario);
     }), all.end());
     if (all.empty()) throw std::invalid_argument("no matching scenarios");
     return all;
