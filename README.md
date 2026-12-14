@@ -148,30 +148,17 @@ lipo -create \
 
 ### iOS (XCFramework / Framework)
 
-**Prebuilt Swift SDK (iOS 13+, Xcode 15+, Swift tools 5.9+).** Download
-`ios-swift-sdk` from a successful [GitHub Actions run](https://github.com/zhuzeitou/wechat-qrcode-ncnn/actions/workflows/main-ci.yml)
-and unzip it. No repository checkout or native build is required.
+Build from source on macOS with Xcode 15+, CMake, Ninja and Python 3.9+.
+The Swift package requires Swift tools 5.9+ and targets iOS 13 or later.
+Run the commands from the repository root after cloning with submodules
+as shown in [Quick Start](#quick-start-standard-build).
 
-1. Keep the entire `ZZTQRCode/` directory together. It contains `Package.swift`,
-   `Sources/ZZTQRCode/`, `Frameworks/zzt_qrcode.xcframework/`, `LICENSE`,
-   `THIRD_PARTY_NOTICES` and `README.md`. The adjacent `sdk-metadata.json` records
-   the source commit, build and slice checksums; the app doesn't need it.
-2. In Xcode, choose **File → Add Package Dependencies… → Add Local…** and select
-   `ZZTQRCode/`, not the directory containing `sdk-metadata.json`. Link the
-   `ZZTQRCode` product to your app target.
-3. Use `import ZZTQRCode` and follow the [Swift examples](#ios-swift).
+#### Build the native XCFramework
 
-For a Swift package, add `.package(path: "../path/to/ZZTQRCode")` to the package
-dependencies and `.product(name: "ZZTQRCode", package: "zztqrcode")` to the
-target dependencies. Adjust the path to the extracted directory.
-
-The separate `ios-xcframework` artifact contains only `zzt_qrcode.xcframework/`
-for Unity, direct C API use and development in this repository.
-
-**Build from source.** Build an XCFramework on macOS with Xcode for device and simulator support.
-For a device-only `.framework`, stop after step 1. Use the same version and
-build number for all three slices. The CMake defaults are
-`-DZZT_QRCODE_IOS_VERSION=1.0.0 -DZZT_QRCODE_IOS_BUILD=1`.
+For a device-only `.framework`, stop after step 1. For Swift, Unity or
+the C API with device and simulator support, complete all four steps.
+Use the same version and build number for all three slices. The CMake
+defaults are `-DZZT_QRCODE_IOS_VERSION=1.0.0 -DZZT_QRCODE_IOS_BUILD=1`.
 
 ```bash
 # 1. Build for iOS Device (arm64)
@@ -205,26 +192,14 @@ bash ios/Distribution/Scripts/package-xcframework.sh \
     --expected-version 1.0.0 --expected-build 1
 ```
 
-**Local repository development (`ios/`).** Copy the built XCFramework into
-the package before opening it in Xcode. Alternatively, extract the matching
-`ios-xcframework` CI artifact into `ios/Frameworks/`. The binary is not in Git.
+The native library is now at `install_ios/zzt_qrcode.xcframework`.
+For Unity or the C API, use it directly. For Swift, choose one of the
+two local package options below.
 
-```bash
-mkdir -p ios/Frameworks
-cp -R ./install_ios/zzt_qrcode.xcframework ios/Frameworks/
-```
+#### Option A: Build a standalone Swift SDK for your app
 
-Add `ios/` as a **local package** in Xcode and link the `ZZTQRCode` product to
-your app target. To run the package tests, choose an installed iPhone simulator
-from `xcrun simctl list devices available` and set `SIM_UDID` to its identifier:
-
-```bash
-cd ios
-xcodebuild test -scheme ZZTQRCode -destination "platform=iOS Simulator,id=$SIM_UDID"
-```
-
-**Package the standalone Swift SDK locally.** From the repository root after
-step 4, use Python 3.9+ and Swift tools 5.9+ with an empty output directory:
+Package the XCFramework and Swift sources together so your app does not
+depend on this checkout. Use a new or empty output directory:
 
 ```bash
 scripts=ios/Distribution/Scripts
@@ -237,7 +212,18 @@ python3 "$scripts/verify-sdk.py" --sdk-dir install_ios/swift-sdk \
     --expected-source-commit "$(git rev-parse HEAD)" --require-swift-dump
 ```
 
-Add `install_ios/swift-sdk/ZZTQRCode/` to your app just like the prebuilt package.
+Keep `install_ios/swift-sdk/ZZTQRCode/` intact. You can copy this directory
+into your app repository. The adjacent `sdk-metadata.json` records the source
+commit, build and checksums for verification; your app does not need it.
+
+- **Xcode:** Choose **File → Add Package Dependencies… → Add Local…**,
+  select the `ZZTQRCode/` directory containing `Package.swift`, and link the
+  `ZZTQRCode` product to your app target.
+- **Swift Package Manager:** Add `.package(path: "../path/to/ZZTQRCode")`
+  to your package dependencies and `.product(name: "ZZTQRCode", package: "zztqrcode")`
+  to your target dependencies. Adjust the path relative to your `Package.swift`.
+
+Use `import ZZTQRCode` and follow the [Swift examples](#ios-swift).
 
 When redistributing the SDK, retain [LICENSE](LICENSE) and
 [THIRD_PARTY_NOTICES](ios/Distribution/THIRD_PARTY_NOTICES). The notices cover
@@ -245,6 +231,25 @@ WeChat QRCode and its models, ZXing, ncnn (BSD-3-Clause), its zlib-licensed
 math headers, and `stb_image`/`stb_image_write`. Each slice includes
 `zzt_qrcode.framework/PrivacyInfo.xcprivacy`. Recognition runs on device;
 your app is responsible for how it uses or shares images and decoded data.
+
+#### Option B: Develop and test the Swift package in this checkout
+
+To edit the Swift sources directly, copy the XCFramework into the repository's
+local package instead of building the standalone SDK:
+
+```bash
+mkdir -p ios/Frameworks
+cp -R install_ios/zzt_qrcode.xcframework ios/Frameworks/
+```
+
+Add `ios/` as a local package in Xcode and link `ZZTQRCode` to your app
+target. To run the package tests, choose an installed iPhone simulator
+from `xcrun simctl list devices available` and set `SIM_UDID` to its identifier:
+
+```bash
+cd ios
+xcodebuild test -scheme ZZTQRCode -destination "platform=iOS Simulator,id=$SIM_UDID"
+```
 
 ### Android
 
@@ -351,7 +356,7 @@ To use this library in Unity, you need to compile the native plugins (`.dll` / `
         *   `x86_64` -> `unity/xyz.zhuzeitou.qrcode/Plugins/Android/x86_64/`
 
 5.  **Build for iOS (XCFramework / Framework)**:
-    *   **Option A (XCFramework)**: Build `zzt_qrcode.xcframework` using the [iOS](#ios-xcframework-framework) section above. Copy the folder to `unity/xyz.zhuzeitou.qrcode/Plugins/iOS/zzt_qrcode.xcframework`.
+    *   **Option A (XCFramework)**: [Build the native XCFramework](#build-the-native-xcframework) and copy `install_ios/zzt_qrcode.xcframework` to `unity/xyz.zhuzeitou.qrcode/Plugins/iOS/zzt_qrcode.xcframework`.
     *   **Option B (.framework)**: If you only need a single architecture (e.g., for device testing), you can just copy the individual `zzt_qrcode.framework` from `install_ios/<arch>/` to `unity/xyz.zhuzeitou.qrcode/Plugins/iOS/zzt_qrcode.framework`. **Note**: Since the project only provides a `.meta` file for the XCFramework, you will need to manually configure the platform settings (iOS, Add to Embedded Binaries: true) for the `.framework` in the Unity Inspector.
 
 ## Usage
@@ -962,7 +967,7 @@ The project is organized into the following directories:
 *   [x] **iOS**: XCFramework and local Swift package for synchronous and async detection from files, encoded data and raw pixels.
 *   [x] **iOS image adapters**: `CGImage`, oriented `UIImage` with `CIImage` fallback, and `CVPixelBuffer` (BGRA, Gray8, NV12 luma; borrow, copy and snapshots).
 *   [x] **Swift logging**: Structured events, runtime and per-detector loggers, and MainActor delivery.
-*   [x] **iOS Swift SDK packaging**: Standalone `ios-swift-sdk` CI artifact (`ZZTQRCode/` local Swift package with XCFramework, third-party notices and `PrivacyInfo.xcprivacy`), verified by external consumer tests.
+*   [x] **iOS Swift SDK packaging**: Build and verify a standalone local `ZZTQRCode/` Swift package with the XCFramework, third-party notices and `PrivacyInfo.xcprivacy`.
 
 ## Acknowledgements
 
