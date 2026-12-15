@@ -221,6 +221,35 @@ class QrcodeDetector internal constructor(
     }
 
     /**
+     * Copies only [region] rows from a pixel array into a tightly packed array, dropping both row
+     * padding and pixels outside the region. Returns `null` when the full-image layout or region
+     * is invalid. Package-internal so frame processors can reuse the same snapshot semantics.
+     */
+    internal fun snapshotPixelArray(
+        pixels: ByteArray,
+        format: PixelFormat,
+        width: Int,
+        height: Int,
+        stride: Int,
+        region: QrcodeRegion
+    ): ByteArray? {
+        if (validatePixelArrayLayout(pixels, format, width, height, stride) != null) return null
+        if (!region.fits(width, height)) return null
+        val bytesPerPixel = format.bytesPerPixel
+        val rowBytes = width.toLong() * bytesPerPixel
+        val rowStep = if (stride == 0) rowBytes else stride.toLong()
+        val roiRowBytes = region.width.toLong() * bytesPerPixel
+        val snapshot = ByteArray((roiRowBytes * region.height).toInt())
+        val row = roiRowBytes.toInt()
+        var source = region.y.toLong() * rowStep + region.x.toLong() * bytesPerPixel
+        for (y in 0 until region.height) {
+            System.arraycopy(pixels, source.toInt(), snapshot, y * row, row)
+            source += rowStep
+        }
+        return snapshot
+    }
+
+    /**
      * Copies the active rows of a direct buffer into a tightly packed array, dropping row
      * padding. Returns `null` when the layout is invalid; the source bounds are never modified.
      * Package-internal so frame processors can reuse the exact same snapshot semantics.
@@ -231,30 +260,66 @@ class QrcodeDetector internal constructor(
         width: Int,
         height: Int,
         stride: Int
+    ): ByteArray? = snapshotDirectPixelBuffer(pixels, format, width, height, stride, null)
+
+    /**
+     * Copies only [region] rows of a direct buffer into a tightly packed array, dropping row
+     * padding and pixels outside the region. Returns `null` when the full-image layout or region
+     * is invalid; the source position and limit are never modified. Package-internal so frame
+     * processors can reuse the same snapshot semantics.
+     */
+    internal fun snapshotDirectPixelBuffer(
+        pixels: ByteBuffer,
+        format: PixelFormat,
+        width: Int,
+        height: Int,
+        stride: Int,
+        region: QrcodeRegion?
     ): ByteArray? {
         if (validateDirectPixelBuffer(pixels, format, width, height, stride) != null) return null
-        val rowBytes = width.toLong() * format.bytesPerPixel
+        if (region != null && !region.fits(width, height)) return null
+        val bytesPerPixel = format.bytesPerPixel
+        val rowBytes = width.toLong() * bytesPerPixel
         val rowStep = if (stride == 0) rowBytes else stride.toLong()
-        val packed = ByteArray((rowBytes * height).toInt())
+        val startRow = region?.y ?: 0
+        val rowCount = region?.height ?: height
+        val packedRowBytes = (region?.width ?: width).toLong() * bytesPerPixel
+        val colOffset = (region?.x ?: 0).toLong() * bytesPerPixel
+        val packed = ByteArray((packedRowBytes * rowCount).toInt())
         val duplicate = pixels.duplicate()
         val start = duplicate.position()
-        if (rowStep == rowBytes) {
+        val row = packedRowBytes.toInt()
+        if (region == null && rowStep == rowBytes) {
             duplicate.limit(start + packed.size)
             duplicate.get(packed)
         } else {
-            val row = rowBytes.toInt()
             val end = duplicate.limit()
-            var source = start
-            for (y in 0 until height) {
+            var source = start + startRow * rowStep + colOffset
+            for (y in 0 until rowCount) {
                 // Restore the original limit before moving past the previous row's slice.
                 duplicate.limit(end)
-                duplicate.position(source)
-                duplicate.limit(source + row)
+                duplicate.position(source.toInt())
+                duplicate.limit((source + row).toInt())
                 duplicate.get(packed, y * row, row)
-                source += rowStep.toInt()
+                source += rowStep
             }
         }
         return packed
+    }
+
+    /**
+     * Decodes an already tightly packed region snapshot and restores full-image points by adding
+     * [originX]/[originY] exactly once. The snapshot is never cropped or translated again.
+     */
+    internal fun detectPackedSnapshotSync(
+        snapshot: ByteArray,
+        format: PixelFormat,
+        width: Int,
+        height: Int,
+        originX: Int,
+        originY: Int
+    ): QrcodeResults = runNativeDecode("detectQRCodeSync(pixels)", originX, originY) { handle ->
+        bridge.detectAndDecodePixels(handle, snapshot, format.nativeValue, width, height, 0)
     }
 
     private fun invalidDirectBuffer(
@@ -284,6 +349,8 @@ class QrcodeDetector internal constructor(
 
     private inline fun runNativeDecode(
         operation: String,
+        originX: Int = 0,
+        originY: Int = 0,
         decode: (Long) -> Long
     ): QrcodeResults {
         val handle = nativeDetector.get()
@@ -302,7 +369,9 @@ class QrcodeDetector internal constructor(
         try {
             result = decode(handle)
             val error = bridge.getLastError()
-            return QrcodeResults.parseResult(result, error, bridge, logRoute)
+            return QrcodeResults.parseResult(
+                result, error, bridge, logRoute, originX, originY
+            )
         } catch (e: Exception) {
             logRoute.log(
                 bridge,
@@ -669,6 +738,24 @@ class QrcodeDetector internal constructor(
     }
 
     /**
+     * Detects and decodes a QR code from an Android Bitmap region asynchronously.
+     *
+     * A null [region] is exactly equivalent to [detectQRCode]. Otherwise the bitmap and region
+     * are validated on the worker through [detectQRCodeSync], and returned points stay in
+     * full-bitmap coordinates.
+     *
+     * @param image    The Android Bitmap image.
+     * @param region   Optional region of interest, or null for the full bitmap.
+     * @param callback The callback to receive the results.
+     */
+    fun detectQRCode(image: Bitmap?, region: QrcodeRegion?, callback: QrcodeCallback?) {
+        if (region == null) return detectQRCode(image, callback)
+        executor.execute {
+            callback?.onResult(detectQRCodeSync(image, region))
+        }
+    }
+
+    /**
      * Detects and decodes a QR code from an Android Bitmap using coroutines.
      *
      * This suspend function runs the detection on the internal thread pool and supports
@@ -679,6 +766,23 @@ class QrcodeDetector internal constructor(
      */
     suspend fun detectQRCode(image: Bitmap?): QrcodeResults = withContext(dispatcher) {
         detectQRCodeSync(image)
+    }
+
+    /**
+     * Detects and decodes a QR code from an Android Bitmap region using coroutines.
+     *
+     * A null [region] is exactly equivalent to [detectQRCode]. Returned points stay in
+     * full-bitmap coordinates.
+     *
+     * @param image  The Android Bitmap image.
+     * @param region Optional region of interest, or null for the full bitmap.
+     * @return The detection results.
+     */
+    suspend fun detectQRCode(image: Bitmap?, region: QrcodeRegion?): QrcodeResults {
+        if (region == null) return detectQRCode(image)
+        return withContext(dispatcher) {
+            detectQRCodeSync(image, region)
+        }
     }
 
     /**
@@ -786,6 +890,87 @@ class QrcodeDetector internal constructor(
     }
 
     /**
+     * Detects and decodes a raw pixel array region asynchronously with [InputOwnership.BORROW].
+     *
+     * A null [region] delegates to the existing full-image overload.
+     */
+    fun detectQRCode(
+        pixels: ByteArray?,
+        format: PixelFormat,
+        width: Int,
+        height: Int,
+        stride: Int,
+        region: QrcodeRegion?,
+        callback: QrcodeCallback?
+    ) = detectQRCode(
+        pixels, format, width, height, stride, region, InputOwnership.BORROW, callback
+    )
+
+    /**
+     * Detects and decodes a raw pixel array region asynchronously.
+     *
+     * A null [region] delegates to the existing full-image overload. [InputOwnership.BORROW]
+     * queues the full-image buffer and region unchanged. [InputOwnership.COPY] validates the
+     * layout and region, checks that the detector is open, snapshots only the region bytes on the
+     * calling thread, and decodes the tightly packed snapshot on the worker.
+     */
+    fun detectQRCode(
+        pixels: ByteArray?,
+        format: PixelFormat,
+        width: Int,
+        height: Int,
+        stride: Int,
+        region: QrcodeRegion?,
+        ownership: InputOwnership,
+        callback: QrcodeCallback?
+    ) {
+        if (region == null) {
+            return detectQRCode(pixels, format, width, height, stride, ownership, callback)
+        }
+        val operation = "detectQRCode(pixels, QrcodeRegion)"
+        if (ownership == InputOwnership.BORROW) {
+            executor.execute {
+                callback?.onResult(
+                    detectQRCodeSync(pixels, format, width, height, stride, region)
+                )
+            }
+            return
+        }
+        val input = pixels
+            ?: return deliverError(
+                callback,
+                QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT)
+            )
+        if (validatePixelArrayLayout(input, format, width, height, stride) != null) {
+            return deliverError(
+                callback,
+                QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT)
+            )
+        }
+        if (!region.fits(width, height)) {
+            return deliverError(
+                callback,
+                rejectInvalidArgument(operation, "region does not fit image bounds")
+            )
+        }
+        if (isClosed) {
+            return deliverError(callback, closedDetector(operation))
+        }
+        val snapshot = snapshotPixelArray(input, format, width, height, stride, region)
+            ?: return deliverError(
+                callback,
+                QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT)
+            )
+        executor.execute {
+            callback?.onResult(
+                detectPackedSnapshotSync(
+                    snapshot, format, region.width, region.height, region.x, region.y
+                )
+            )
+        }
+    }
+
+    /**
      * Detects and decodes a QR code from raw pixel data using coroutines.
      *
      * This suspend function runs the detection on the internal thread pool and supports
@@ -818,6 +1003,66 @@ class QrcodeDetector internal constructor(
         }
         return withContext(dispatcher) {
             detectQRCodeSync(input, format, width, height, if (copy) 0 else stride)
+        }
+    }
+
+    /**
+     * Detects and decodes a raw pixel array region using coroutines with
+     * [InputOwnership.BORROW]. A null [region] delegates to the full-image overload.
+     */
+    suspend fun detectQRCode(
+        pixels: ByteArray?,
+        format: PixelFormat,
+        width: Int,
+        height: Int,
+        stride: Int,
+        region: QrcodeRegion?
+    ): QrcodeResults = detectQRCode(
+        pixels, format, width, height, stride, region, InputOwnership.BORROW
+    )
+
+    /**
+     * Detects and decodes a raw pixel array region using coroutines.
+     *
+     * A null [region] delegates to the full-image overload. Cancellation is checked before any
+     * ROI snapshot is allocated; [InputOwnership.COPY] then validates the layout and region,
+     * checks that the detector is open, and copies only the region bytes before the first
+     * dispatcher switch.
+     */
+    suspend fun detectQRCode(
+        pixels: ByteArray?,
+        format: PixelFormat,
+        width: Int,
+        height: Int,
+        stride: Int,
+        region: QrcodeRegion?,
+        ownership: InputOwnership
+    ): QrcodeResults {
+        if (region == null) {
+            return detectQRCode(pixels, format, width, height, stride, ownership)
+        }
+        currentCoroutineContext().ensureActive()
+        if (ownership == InputOwnership.BORROW) {
+            return withContext(dispatcher) {
+                detectQRCodeSync(pixels, format, width, height, stride, region)
+            }
+        }
+        val operation = "detectQRCode(pixels, QrcodeRegion)"
+        val input = pixels
+            ?: return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT)
+        if (validatePixelArrayLayout(input, format, width, height, stride) != null) {
+            return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT)
+        }
+        if (!region.fits(width, height)) {
+            return rejectInvalidArgument(operation, "region does not fit image bounds")
+        }
+        if (isClosed) return closedDetector(operation)
+        val snapshot = snapshotPixelArray(input, format, width, height, stride, region)
+            ?: return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT)
+        return withContext(dispatcher) {
+            detectPackedSnapshotSync(
+                snapshot, format, region.width, region.height, region.x, region.y
+            )
         }
     }
 
@@ -981,6 +1226,94 @@ class QrcodeDetector internal constructor(
     }
 
     /**
+     * Detects and decodes a direct buffer region asynchronously with [InputOwnership.BORROW].
+     * A null [region] delegates to the existing full-image overload.
+     */
+    fun detectQRCode(
+        pixels: ByteBuffer?, format: PixelFormat?, width: Int, height: Int, stride: Int,
+        region: QrcodeRegion?, callback: QrcodeCallback?
+    ) = detectQRCode(
+        pixels, format, width, height, stride, region, InputOwnership.BORROW, callback
+    )
+
+    /**
+     * Asynchronous direct-buffer region decode.
+     *
+     * A null [region] delegates to the existing full-image overload. [InputOwnership.BORROW]
+     * freezes the submission bounds through a duplicate view (no pixel copy) and queues the full
+     * image plus region. [InputOwnership.COPY] validates the layout and region, checks that the
+     * detector is open, snapshots only the region rows on the calling thread, and decodes the
+     * tightly packed snapshot on the worker.
+     */
+    fun detectQRCode(
+        pixels: ByteBuffer?, format: PixelFormat?, width: Int, height: Int, stride: Int,
+        region: QrcodeRegion?, ownership: InputOwnership, callback: QrcodeCallback?
+    ) {
+        if (region == null) {
+            return detectQRCode(pixels, format, width, height, stride, ownership, callback)
+        }
+        val operation = "detectQRCode(ByteBuffer, QrcodeRegion)"
+        val buffer = pixels
+            ?: return deliverError(
+                callback,
+                invalidDirectBuffer(operation, QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT)
+            )
+        val pixelFormat = format
+            ?: return deliverError(
+                callback,
+                invalidDirectBuffer(
+                    operation, QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT, buffer
+                )
+            )
+        if (ownership != InputOwnership.COPY) {
+            val frozen = buffer.duplicate()
+            val invalid = validateDirectPixelBuffer(frozen, pixelFormat, width, height, stride)
+            if (invalid != null) {
+                return deliverError(callback, invalidDirectBuffer(operation, invalid, frozen))
+            }
+            if (!region.fits(width, height)) {
+                return deliverError(
+                    callback,
+                    rejectInvalidArgument(operation, "region does not fit image bounds")
+                )
+            }
+            executor.execute {
+                callback?.onResult(
+                    detectQRCodeSync(frozen, pixelFormat, width, height, stride, region)
+                )
+            }
+            return
+        }
+        val invalid = validateDirectPixelBuffer(buffer, pixelFormat, width, height, stride)
+        if (invalid != null) {
+            return deliverError(callback, invalidDirectBuffer(operation, invalid, buffer))
+        }
+        if (!region.fits(width, height)) {
+            return deliverError(
+                callback,
+                rejectInvalidArgument(operation, "region does not fit image bounds")
+            )
+        }
+        if (isClosed) {
+            return deliverError(callback, closedDetector(operation))
+        }
+        val snapshot = snapshotDirectPixelBuffer(buffer, pixelFormat, width, height, stride, region)
+            ?: return deliverError(
+                callback,
+                invalidDirectBuffer(
+                    operation, QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT, buffer
+                )
+            )
+        executor.execute {
+            callback?.onResult(
+                detectPackedSnapshotSync(
+                    snapshot, pixelFormat, region.width, region.height, region.x, region.y
+                )
+            )
+        }
+    }
+
+    /**
      * Detects and decodes a QR code from direct buffer pixels using coroutines with
      * [InputOwnership.BORROW] and packed rows.
      */
@@ -1024,6 +1357,73 @@ class QrcodeDetector internal constructor(
             ?: return invalidDirectBuffer("detectQRCode(ByteBuffer)", QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT, buffer)
         return withContext(dispatcher) {
             detectQRCodeSync(snapshot, pixelFormat, width, height, 0)
+        }
+    }
+
+    /**
+     * Detects and decodes a direct buffer region using coroutines with
+     * [InputOwnership.BORROW]. A null [region] delegates to the full-image overload.
+     */
+    suspend fun detectQRCode(
+        pixels: ByteBuffer?, format: PixelFormat?, width: Int, height: Int, stride: Int,
+        region: QrcodeRegion?
+    ): QrcodeResults = detectQRCode(
+        pixels, format, width, height, stride, region, InputOwnership.BORROW
+    )
+
+    /**
+     * Coroutine direct-buffer region decode.
+     *
+     * A null [region] delegates to the full-image overload. Cancellation is checked before any
+     * ROI snapshot is allocated. [InputOwnership.BORROW] freezes the buffer bounds before the
+     * first dispatcher switch and passes the full image plus region. [InputOwnership.COPY]
+     * validates the layout and region, checks that the detector is open, and copies only the
+     * region rows before that switch.
+     */
+    suspend fun detectQRCode(
+        pixels: ByteBuffer?, format: PixelFormat?, width: Int, height: Int, stride: Int,
+        region: QrcodeRegion?, ownership: InputOwnership
+    ): QrcodeResults {
+        if (region == null) {
+            return detectQRCode(pixels, format, width, height, stride, ownership)
+        }
+        currentCoroutineContext().ensureActive()
+        val operation = "detectQRCode(ByteBuffer, QrcodeRegion)"
+        val buffer = pixels
+            ?: return invalidDirectBuffer(
+                operation, QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT
+            )
+        val pixelFormat = format
+            ?: return invalidDirectBuffer(
+                operation, QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT, buffer
+            )
+        if (ownership != InputOwnership.COPY) {
+            val frozen = buffer.duplicate()
+            val invalid = validateDirectPixelBuffer(frozen, pixelFormat, width, height, stride)
+            if (invalid != null) {
+                return invalidDirectBuffer(operation, invalid, frozen)
+            }
+            if (!region.fits(width, height)) {
+                return rejectInvalidArgument(operation, "region does not fit image bounds")
+            }
+            return withContext(dispatcher) {
+                detectQRCodeSync(frozen, pixelFormat, width, height, stride, region)
+            }
+        }
+        val invalid = validateDirectPixelBuffer(buffer, pixelFormat, width, height, stride)
+        if (invalid != null) return invalidDirectBuffer(operation, invalid, buffer)
+        if (!region.fits(width, height)) {
+            return rejectInvalidArgument(operation, "region does not fit image bounds")
+        }
+        if (isClosed) return closedDetector(operation)
+        val snapshot = snapshotDirectPixelBuffer(buffer, pixelFormat, width, height, stride, region)
+            ?: return invalidDirectBuffer(
+                operation, QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT, buffer
+            )
+        return withContext(dispatcher) {
+            detectPackedSnapshotSync(
+                snapshot, pixelFormat, region.width, region.height, region.x, region.y
+            )
         }
     }
 
