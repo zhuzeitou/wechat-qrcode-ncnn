@@ -128,7 +128,8 @@ namespace ZZT.QRCode
         internal static QrcodeResults Parse(Bridge.NativeResult resultPtr, int err)
             => Parse(resultPtr, err, DefaultNativeBridge.Instance);
 
-        internal static QrcodeResults Parse(Bridge.NativeResult resultPtr, int err, INativeBridge bridge)
+        internal static QrcodeResults Parse(Bridge.NativeResult resultPtr, int err, INativeBridge bridge,
+            int originX = 0, int originY = 0)
         {
             if (err != 0)
             {
@@ -207,7 +208,8 @@ namespace ZZT.QRCode
                                 resultPoints = new ResultPoint[pointCount];
                                 for (int j = 0; j < pointCount; j++)
                                 {
-                                    resultPoints[j] = new ResultPoint(points[j * 2], points[j * 2 + 1]);
+                                    resultPoints[j] = new ResultPoint(points[j * 2] + originX,
+                                        points[j * 2 + 1] + originY);
                                 }
                             }
                         }

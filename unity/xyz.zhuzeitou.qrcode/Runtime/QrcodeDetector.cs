@@ -221,11 +221,12 @@ namespace ZZT.QRCode
             return ParseAndRelease(result, err);
         }
 
-        private QrcodeResults ParseAndRelease(Bridge.NativeResult resultPtr, int err)
+        private QrcodeResults ParseAndRelease(Bridge.NativeResult resultPtr, int err, int originX = 0,
+            int originY = 0)
         {
             try
             {
-                return QrcodeResults.Parse(resultPtr, err, _bridge);
+                return QrcodeResults.Parse(resultPtr, err, _bridge, originX, originY);
             }
             finally
             {
@@ -322,16 +323,28 @@ namespace ZZT.QRCode
         internal static bool ValidOrder(RowOrder order) => order == RowOrder.TopDown || order == RowOrder.BottomUp;
 
         internal QrcodeResults DetectAndDecodeInternal(ReadOnlySpan<byte> pixels, PixelFormat format, int width,
-            int height, int stride, RowOrder rowOrder = RowOrder.TopDown)
+            int height, int stride, RowOrder rowOrder = RowOrder.TopDown, QrcodeRegion? region = null,
+            int originX = 0, int originY = 0)
         {
-            if (!ValidOrder(rowOrder) || !ValidatePixelBuffer(pixels.Length, format, width, height, stride, out _, out _))
+            if (!ValidOrder(rowOrder) ||
+                !ValidatePixelBuffer(pixels.Length, format, width, height, stride, out _, out _) ||
+                (region.HasValue && !region.Value.Fits(width, height)))
                 return QrcodeResults.FromErrorCode(QrcodeResults.ErrorCode.ErrorInvalidArgument);
             if (!TryGetLiveDetector(out var detector))
                 return QrcodeResults.FromErrorCode(QrcodeResults.ErrorCode.ErrorInvalidHandle);
 
-            int err = _bridge.DetectAndDecodePixels(detector, pixels, (int)format, width, height, stride,
-                (int)rowOrder, out var result);
-            return ParseAndRelease(result, err);
+            int err;
+            Bridge.NativeResult result;
+            if (region.HasValue)
+            {
+                err = _bridge.DetectAndDecodePixels(detector, pixels, (int)format, width, height, stride,
+                    (int)rowOrder, region.Value, out result);
+                return ParseAndRelease(result, err);
+            }
+
+            err = _bridge.DetectAndDecodePixels(detector, pixels, (int)format, width, height, stride,
+                (int)rowOrder, out result);
+            return ParseAndRelease(result, err, originX, originY);
         }
 
         /// <summary>
@@ -348,6 +361,17 @@ namespace ZZT.QRCode
 
         public QrcodeResults DetectAndDecodeSync(byte[] pixels, PixelFormat format, int width, int height,
             int stride, RowOrder rowOrder) => DetectAndDecodeInternal(pixels, format, width, height, stride, rowOrder);
+
+        /// <summary>
+        /// Detects and decodes only the requested region synchronously. Points use full-image coordinates.
+        /// </summary>
+        public QrcodeResults DetectAndDecodeSync(byte[] pixels, PixelFormat format, int width, int height,
+            int stride, QrcodeRegion region) =>
+            DetectAndDecodeSync(pixels, format, width, height, stride, RowOrder.TopDown, region);
+
+        public QrcodeResults DetectAndDecodeSync(byte[] pixels, PixelFormat format, int width, int height,
+            int stride, RowOrder rowOrder, QrcodeRegion region) =>
+            DetectAndDecodeInternal(pixels, format, width, height, stride, rowOrder, region);
 
         /// <summary>
         /// Decodes borrowed pixels asynchronously. Keep them unchanged until the task finishes.
@@ -392,6 +416,15 @@ namespace ZZT.QRCode
         public QrcodeResults DetectAndDecodeSync(NativeArray<byte> pixels, PixelFormat format, int width,
             int height, int stride = 0, RowOrder rowOrder = RowOrder.TopDown) =>
             DetectAndDecodeInternal(ReadPixels(pixels), format, width, height, stride, rowOrder);
+
+        /// <summary>Borrows the NativeArray in place and decodes only the requested region.</summary>
+        public QrcodeResults DetectAndDecodeSync(NativeArray<byte> pixels, PixelFormat format, int width,
+            int height, QrcodeRegion region) =>
+            DetectAndDecodeSync(pixels, format, width, height, 0, RowOrder.TopDown, region);
+
+        public QrcodeResults DetectAndDecodeSync(NativeArray<byte> pixels, PixelFormat format, int width,
+            int height, int stride, RowOrder rowOrder, QrcodeRegion region) =>
+            DetectAndDecodeInternal(ReadPixels(pixels), format, width, height, stride, rowOrder, region);
 
         /// <summary>Copies active pixels before returning. Only borrow persistent, worker-readable memory
         /// that stays valid and unchanged until completion. Never borrow temporary or texture views.</summary>

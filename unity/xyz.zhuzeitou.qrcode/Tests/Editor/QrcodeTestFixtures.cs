@@ -167,17 +167,114 @@ namespace ZZT.QRCode.Tests
                 }
             }
 
+            byte[] buffer = CreateWhiteCanvas(format, width, height);
+            DrawQrOnCanvas(buffer, matrix, format, width, height, offsetX, offsetY, moduleSize, quietZone,
+                bottomUp);
+            return buffer;
+        }
+
+        internal static byte[] RenderQrPairOnCanvas(
+            string[] first,
+            int firstX,
+            int firstY,
+            string[] second,
+            int secondX,
+            int secondY,
+            QrcodeDetector.PixelFormat format,
+            int width,
+            int height,
+            int moduleSize = 8,
+            int quietZone = 4,
+            bool bottomUp = false)
+        {
+            byte[] buffer = CreateWhiteCanvas(format, width, height);
+            DrawQrOnCanvas(buffer, first, format, width, height, firstX, firstY, moduleSize, quietZone, bottomUp);
+            DrawQrOnCanvas(buffer, second, format, width, height, secondX, secondY, moduleSize, quietZone, bottomUp);
+            return buffer;
+        }
+
+        internal static QrcodeResults.QrcodeResult FindByText(QrcodeResults results, string text)
+        {
+            if (results == null)
+            {
+                return null;
+            }
+
+            for (int i = 0; i < results.Results.Length; i++)
+            {
+                if (results.Results[i].Text == text)
+                {
+                    return results.Results[i];
+                }
+            }
+
+            return null;
+        }
+
+        private static byte[] CreateWhiteCanvas(QrcodeDetector.PixelFormat format, int width, int height)
+        {
+            if (width <= 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(width));
+            }
+
+            if (height <= 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(height));
+            }
+
+            int bpp = GetBytesPerPixel(format);
+            byte[] buffer = new byte[checked(width * height * bpp)];
+            for (int i = 0; i < buffer.Length; i++)
+            {
+                buffer[i] = 0xFF;
+            }
+
+            return buffer;
+        }
+
+        private static void DrawQrOnCanvas(byte[] buffer, string[] matrix, QrcodeDetector.PixelFormat format,
+            int width, int height, int offsetX, int offsetY, int moduleSize, int quietZone, bool bottomUp)
+        {
+            if (matrix == null || matrix.Length == 0)
+            {
+                throw new ArgumentException("QR matrix must be non-empty.", nameof(matrix));
+            }
+
+            if (moduleSize <= 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(moduleSize));
+            }
+
+            if (quietZone < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(quietZone));
+            }
+
+            if (offsetX < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(offsetX));
+            }
+
+            if (offsetY < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(offsetY));
+            }
+
+            int dim = matrix.Length;
+            for (int i = 0; i < dim; i++)
+            {
+                if (matrix[i] == null || matrix[i].Length != dim)
+                {
+                    throw new ArgumentException("QR matrix must be square.", nameof(matrix));
+                }
+            }
+
             int bpp = GetBytesPerPixel(format);
             int blockSize = checked((dim + 2 * quietZone) * moduleSize);
             if (offsetX + blockSize > width || offsetY + blockSize > height)
             {
                 throw new ArgumentException("QR code does not fit on the canvas.", nameof(matrix));
-            }
-
-            byte[] buffer = new byte[checked(width * height * bpp)];
-            for (int i = 0; i < buffer.Length; i++)
-            {
-                buffer[i] = 0xFF;
             }
 
             for (int y = 0; y < blockSize; y++)
@@ -194,8 +291,6 @@ namespace ZZT.QRCode.Tests
                     WritePixel(buffer, rowOffset + (offsetX + x) * bpp, format, black ? (byte)0 : (byte)255);
                 }
             }
-
-            return buffer;
         }
 
         internal static Color32[] RenderQrColor32(
@@ -384,6 +479,7 @@ namespace ZZT.QRCode.Tests
         internal byte[] LastPixels;
         internal int LastStride;
         internal int LastRowOrder;
+        internal QrcodeRegion? LastRegion;
 
         internal int CreateError;
         internal int CreateLoggerError;
@@ -523,6 +619,19 @@ namespace ZZT.QRCode.Tests
             LastPixels = pixels.ToArray();
             LastStride = stride;
             LastRowOrder = rowOrder;
+            LastRegion = null;
+            return 0;
+        }
+
+        public int DetectAndDecodePixels(Bridge.NativeDetector detector, ReadOnlySpan<byte> pixels, int format,
+            int width, int height, int stride, int rowOrder, in QrcodeRegion region,
+            out Bridge.NativeResult result)
+        {
+            BeginDecode(out result);
+            LastPixels = pixels.ToArray();
+            LastStride = stride;
+            LastRowOrder = rowOrder;
+            LastRegion = region;
             return 0;
         }
 

@@ -136,7 +136,7 @@ namespace ZZT.QRCode.Tests
             foreach (string required in new[] {
                          "zzt_qrcode_create_logger", "zzt_qrcode_release_logger",
                          "zzt_qrcode_logger_add_sink", "zzt_qrcode_logger_remove_sink",
-                         "zzt_qrcode_logger_set_sink_level" })
+                         "zzt_qrcode_logger_set_sink_level", "zzt_qrcode_detect_and_decode_pixels_roi" })
                 Assert.IsTrue(entryPoints.Contains(required), required);
             Assert.AreEqual(2, entryPoints.Count(e => e == "zzt_qrcode_create_detector_with_options"));
         }
@@ -150,6 +150,12 @@ namespace ZZT.QRCode.Tests
             Assert.AreEqual(IntPtr.Zero, Marshal.OffsetOf<Bridge.NativeDetectorOptions>(nameof(Bridge.NativeDetectorOptions.struct_size)));
             Assert.AreEqual((IntPtr)IntPtr.Size, Marshal.OffsetOf<Bridge.NativeDetectorOptions>(nameof(Bridge.NativeDetectorOptions.logger)));
             Assert.AreEqual((IntPtr)(IntPtr.Size * 2), Marshal.OffsetOf<Bridge.NativeDetectorOptions>(nameof(Bridge.NativeDetectorOptions.log_flags)));
+
+            Assert.AreEqual(16, Marshal.SizeOf<Bridge.NativeRegion>());
+            Assert.AreEqual((IntPtr)0, Marshal.OffsetOf<Bridge.NativeRegion>(nameof(Bridge.NativeRegion.x)));
+            Assert.AreEqual((IntPtr)4, Marshal.OffsetOf<Bridge.NativeRegion>(nameof(Bridge.NativeRegion.y)));
+            Assert.AreEqual((IntPtr)8, Marshal.OffsetOf<Bridge.NativeRegion>(nameof(Bridge.NativeRegion.width)));
+            Assert.AreEqual((IntPtr)12, Marshal.OffsetOf<Bridge.NativeRegion>(nameof(Bridge.NativeRegion.height)));
 
             Assert.AreEqual(IntPtr.Size == 8 ? 40 : 20, Marshal.SizeOf<Bridge.NativeLogSinkOptions>());
             Assert.AreEqual(IntPtr.Zero, Marshal.OffsetOf<Bridge.NativeLogSinkOptions>(nameof(Bridge.NativeLogSinkOptions.struct_size)));
@@ -168,6 +174,106 @@ namespace ZZT.QRCode.Tests
             Assert.AreEqual((IntPtr)(32 + IntPtr.Size), Marshal.OffsetOf<Bridge.NativeLogEvent>(nameof(Bridge.NativeLogEvent.operation_len)));
             Assert.AreEqual((IntPtr)(IntPtr.Size == 8 ? 48 : 40), Marshal.OffsetOf<Bridge.NativeLogEvent>(nameof(Bridge.NativeLogEvent.message)));
             Assert.AreEqual((IntPtr)(IntPtr.Size == 8 ? 56 : 44), Marshal.OffsetOf<Bridge.NativeLogEvent>(nameof(Bridge.NativeLogEvent.message_len)));
+        }
+
+        [Test]
+        public void RoiSyncValidatesAndRoutesTheFullParentLayout()
+        {
+            var bridge = new FakeNativeBridge();
+            using var detector = new QrcodeDetector(bridge);
+            var pixels = new byte[22]; // 4x4 Gray8 with a 6-byte stride.
+            var region = new QrcodeRegion(1, 1, 2, 2);
+
+            var result = detector.DetectAndDecodeSync(pixels, Format.Gray, 4, 4, 6, region);
+            Assert.AreEqual(Error.OK, result.Error);
+            Assert.AreEqual(1, bridge.DecodeCalls);
+            Assert.AreEqual(region, bridge.LastRegion);
+            Assert.AreEqual(22, bridge.LastPixels.Length);
+            Assert.AreEqual(6, bridge.LastStride);
+            Assert.AreEqual((int)RowOrder.TopDown, bridge.LastRowOrder);
+
+            var array = new NativeArray<byte>(pixels, Allocator.Persistent);
+            try
+            {
+                Assert.AreEqual(Error.OK,
+                    detector.DetectAndDecodeSync(array, Format.Gray, 4, 4, 6, RowOrder.BottomUp, region).Error);
+                Assert.AreEqual(2, bridge.DecodeCalls);
+                Assert.AreEqual(region, bridge.LastRegion);
+                Assert.AreEqual((int)RowOrder.BottomUp, bridge.LastRowOrder);
+            }
+            finally
+            {
+                array.Dispose();
+            }
+
+            foreach (var invalid in new[] {
+                         new QrcodeRegion(-1, 0, 2, 2), new QrcodeRegion(0, 0, 0, 2),
+                         new QrcodeRegion(3, 0, 2, 2), new QrcodeRegion(0, 3, 2, 2),
+                         new QrcodeRegion(0, 0, 4, 5) })
+                Assert.AreEqual(Error.ErrorInvalidArgument,
+                    detector.DetectAndDecodeSync(pixels, Format.Gray, 4, 4, 6, invalid).Error);
+            Assert.AreEqual(Error.ErrorInvalidArgument,
+                detector.DetectAndDecodeSync(new byte[4], Format.Gray, 4, 4, 0,
+                    new QrcodeRegion(0, 0, 2, 2)).Error);
+            Assert.AreEqual(2, bridge.DecodeCalls);
+
+            detector.Dispose();
+            Assert.AreEqual(Error.ErrorInvalidHandle,
+                detector.DetectAndDecodeSync(pixels, Format.Gray, 4, 4, 6, region).Error);
+        }
+
+        [Test]
+        public void NativeRoiSyncDecodesOnlyTheRequestedRegionInFullFrameCoordinates()
+        {
+            using var detector = new QrcodeDetector();
+            const int width = 640;
+            const int height = 480;
+            const int firstX = 24, firstY = 20;
+            const int secondX = 360, secondY = 180;
+            var firstRegion = new QrcodeRegion(firstX - 8, firstY - 8, 232 + 16, 232 + 16);
+            var secondRegion = new QrcodeRegion(secondX - 8, secondY - 8, 264 + 16, 264 + 16);
+
+            foreach (bool bottomUp in new[] { false, true })
+            {
+                var order = bottomUp ? RowOrder.BottomUp : RowOrder.TopDown;
+                byte[] canvas = RenderQrPairOnCanvas(QrV1Hello, firstX, firstY, QrV2Test, secondX, secondY,
+                    Format.RGBA, width, height, 8, 4, bottomUp);
+                var reference = detector.DetectAndDecodeSync(canvas, Format.RGBA, width, height, 0, order);
+                Assert.AreEqual(Error.OK, reference.Error);
+                Assert.AreEqual(2, reference.Results.Length);
+                var referenceHello = FindByText(reference, "HELLO");
+                var referenceV2 = FindByText(reference, "ZZT-QRCODE-V2-TEST-001");
+                Assert.IsNotNull(referenceHello);
+                Assert.IsNotNull(referenceV2);
+
+                foreach (var target in new (QrcodeRegion Region, string Text, int Points)[] {
+                             (firstRegion, "HELLO", 3), (secondRegion, "ZZT-QRCODE-V2-TEST-001", 4) })
+                {
+                    var expected = target.Points == 3 ? referenceHello : referenceV2;
+                    var roi = detector.DetectAndDecodeSync(canvas, Format.RGBA, width, height, 0, order,
+                        target.Region);
+                    Assert.AreEqual(Error.OK, roi.Error, $"{target.Region} {order}");
+                    Assert.AreEqual(1, roi.Results.Length, $"{target.Region} {order}");
+                    Assert.AreEqual(target.Text, roi.Results[0].Text);
+                    Assert.AreEqual(target.Points, roi.Results[0].Points.Length);
+                    AssertPointsMatch(expected.Points, roi.Results[0].Points, 2f);
+                }
+
+                var native = new NativeArray<byte>(canvas, Allocator.Persistent);
+                try
+                {
+                    var roi = detector.DetectAndDecodeSync(native, Format.RGBA, width, height, 0, order,
+                        secondRegion);
+                    Assert.AreEqual(Error.OK, roi.Error);
+                    Assert.AreEqual(1, roi.Results.Length);
+                    Assert.AreEqual("ZZT-QRCODE-V2-TEST-001", roi.Results[0].Text);
+                    AssertPointsMatch(referenceV2.Points, roi.Results[0].Points, 2f);
+                }
+                finally
+                {
+                    native.Dispose();
+                }
+            }
         }
 
         [Test]
