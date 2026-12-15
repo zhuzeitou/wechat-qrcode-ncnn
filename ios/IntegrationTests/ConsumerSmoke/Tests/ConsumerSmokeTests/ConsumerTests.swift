@@ -87,7 +87,8 @@ final class ConsumerTests: XCTestCase {
         let region = QrcodeRegion(x: 1, y: 1, width: 229, height: 229)
         XCTAssertEqual(try decodePixelBufferRegionSync(bgra, region: region), ["HELLO"])
         let snapshotTask = try decodeSnapshotRegionFromSyncCallback(pixelBuffer: bgra, region: region)
-        XCTAssertEqual(try await snapshotTask.value, ["HELLO"])
+        let snapshot = try await snapshotTask.value
+        XCTAssertEqual(snapshot, ["HELLO"])
 
         let borrowed = try await decodePixelBufferRegionAsync(
             makeBuffer: { try ImageTestFixtures.makeNV12PixelBuffer(videoRange: true) },
