@@ -87,6 +87,22 @@ class QrcodeResults private constructor(
             error: Int,
             bridge: NativeBridge,
             logRoute: ManagedLogRoute = ManagedLogRoute.RUNTIME_ONLY
+        ): QrcodeResults = parseResult(result, error, bridge, logRoute, 0, 0)
+
+        /**
+         * Parses a native result, translating every point by ([originX], [originY]).
+         *
+         * Region decodes pass the region origin; full-frame decodes pass `0, 0`. Translation
+         * happens exactly once here while constructing the points, so repeated result reads do
+         * not accumulate offsets.
+         */
+        internal fun parseResult(
+            result: Long,
+            error: Int,
+            bridge: NativeBridge,
+            logRoute: ManagedLogRoute,
+            originX: Int,
+            originY: Int
         ): QrcodeResults {
             var currentError = error
             try {
@@ -131,7 +147,7 @@ class QrcodeResults private constructor(
                                 val point: FloatArray? = points[idx]
                                 val x = if (point != null && point.isNotEmpty()) point[0] else 0f
                                 val y = if (point != null && point.size > 1) point[1] else 0f
-                                ResultPoint(x, y)
+                                ResultPoint(x + originX, y + originY)
                             }
                         } else {
                             emptyArray()

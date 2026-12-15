@@ -82,6 +82,7 @@ public class QrcodeDetectorTest {
         boolean allowLoggerCalls;
         volatile byte[] capturedData;
         volatile byte[] capturedPixels;
+        volatile int[] capturedIntPixels;
         volatile int pixelFormat;
         volatile int pixelWidth;
         volatile int pixelHeight;
@@ -167,6 +168,11 @@ public class QrcodeDetectorTest {
 
         @Override
         public long detectAndDecodePixels(long nativeDetector, int[] pixels, int format, int width, int height, int stride) {
+            capturedIntPixels = pixels == null ? null : Arrays.copyOf(pixels, pixels.length);
+            pixelFormat = format;
+            pixelWidth = width;
+            pixelHeight = height;
+            pixelStride = stride;
             decodeCallCount.incrementAndGet();
             if (decodeRuntimeException != null) throw decodeRuntimeException;
             return nextResultHandle.incrementAndGet();
@@ -1326,5 +1332,416 @@ public class QrcodeDetectorTest {
         assertEquals(LogLevel.ERROR, bridge.logs.get(0).getLevel());
         assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE, bridge.logs.get(0).getErrorCode());
         assertEquals("QrcodeDetector.init", bridge.logs.get(0).getOperation());
+    }
+
+    @Test
+    public void qrcodeRegionValidatesBoundsAndValueSemantics() {
+        QrcodeRegion full = new QrcodeRegion(0, 0, 10, 10);
+        assertEquals(0, full.x);
+        assertEquals(0, full.y);
+        assertEquals(10, full.width);
+        assertEquals(10, full.height);
+        assertEquals(0, full.getX());
+        assertEquals(0, full.getY());
+        assertEquals(10, full.getWidth());
+        assertEquals(10, full.getHeight());
+        assertTrue(full.fits(10, 10));
+        assertTrue(new QrcodeRegion(2, 3, 8, 7).fits(10, 10));
+        assertFalse(new QrcodeRegion(-1, 0, 1, 1).fits(10, 10));
+        assertFalse(new QrcodeRegion(0, -1, 1, 1).fits(10, 10));
+        assertFalse(new QrcodeRegion(0, 0, 0, 1).fits(10, 10));
+        assertFalse(new QrcodeRegion(0, 0, 1, 0).fits(10, 10));
+        assertFalse(new QrcodeRegion(1, 0, 10, 1).fits(10, 10));
+        assertFalse(new QrcodeRegion(0, 1, 1, 10).fits(10, 10));
+        assertFalse(new QrcodeRegion(10, 0, 1, 1).fits(10, 10));
+        assertFalse(new QrcodeRegion(0, 10, 1, 1).fits(10, 10));
+        assertFalse(full.fits(0, 10));
+        assertFalse(full.fits(10, 0));
+        assertFalse(full.fits(-1, 10));
+        assertFalse(full.fits(10, -1));
+
+        QrcodeRegion equal = new QrcodeRegion(2, 3, 8, 7);
+        assertEquals(new QrcodeRegion(2, 3, 8, 7), equal);
+        assertEquals(new QrcodeRegion(2, 3, 8, 7).hashCode(), equal.hashCode());
+        assertNotEquals(equal, new QrcodeRegion(2, 3, 8, 6));
+        assertFalse(equal.equals(null));
+        assertTrue(equal.toString().contains("x=2"));
+    }
+
+    @Test
+    public void syncByteArrayRoiValidatesLayoutAndRegionBeforeNativeCall() {
+        FakeNativeBridge bridge = new FakeNativeBridge();
+        bridge.resultSize = 1;
+        bridge.resultText = "ROI";
+        bridge.resultPoints = new float[][]{{3f, 4f}};
+        QrcodeDetector detector = new QrcodeDetector(bridge, Runnable::run);
+        byte[] pixels = new byte[8 * 4];
+        for (int i = 0; i < pixels.length; i++) {
+            pixels[i] = (byte) (i + 1);
+        }
+        QrcodeRegion region = new QrcodeRegion(1, 1, 2, 1);
+        try {
+            QrcodeResults results = detector.detectQRCodeSync(pixels, PixelFormat.GRAY, 4, 2, 8, region);
+            assertEquals(QrcodeResults.QrcodeErrorCode.OK, results.errorCode);
+            assertArrayEquals(pixels, bridge.capturedPixels);
+            assertEquals(PixelFormat.GRAY.nativeValue(), bridge.pixelFormat);
+            assertEquals(4, bridge.pixelWidth);
+            assertEquals(2, bridge.pixelHeight);
+            assertEquals(8, bridge.pixelStride);
+            assertEquals(1, bridge.lastRoiX);
+            assertEquals(1, bridge.lastRoiY);
+            assertEquals(2, bridge.lastRoiWidth);
+            assertEquals(1, bridge.lastRoiHeight);
+            assertEquals(1, bridge.decodeCallCount.get());
+            assertEquals(1, results.qrcodeResults.length);
+            assertEquals(3f, results.qrcodeResults[0].resultPoints[0].x, 0f);
+            assertEquals(4f, results.qrcodeResults[0].resultPoints[0].y, 0f);
+
+            FakeNativeBridge delegateBridge = new FakeNativeBridge();
+            QrcodeDetector delegateDetector = new QrcodeDetector(delegateBridge, Runnable::run);
+            assertEquals(QrcodeResults.QrcodeErrorCode.OK,
+                    delegateDetector.detectQRCodeSync(pixels, PixelFormat.GRAY, 4, 2, 8, (QrcodeRegion) null).errorCode);
+            assertEquals(1, delegateBridge.decodeCallCount.get());
+            assertEquals(0, delegateBridge.lastRoiWidth);
+            delegateDetector.close();
+
+            int callsBefore = bridge.decodeCallCount.get();
+            int logsBefore = bridge.logs.size();
+            assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                    detector.detectQRCodeSync(pixels, PixelFormat.GRAY, 4, 2, 8, new QrcodeRegion(4, 1, 1, 1)).errorCode);
+            assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                    detector.detectQRCodeSync(pixels, PixelFormat.GRAY, 4, 2, 8, new QrcodeRegion(-1, 0, 1, 1)).errorCode);
+            assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                    detector.detectQRCodeSync(new byte[5], PixelFormat.GRAY, 4, 2, 8, region).errorCode);
+            assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                    detector.detectQRCodeSync(pixels, PixelFormat.GRAY, 4, 2, 3, region).errorCode);
+            assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                    detector.detectQRCodeSync((byte[]) null, PixelFormat.GRAY, 4, 2, 8, region).errorCode);
+            assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                    detector.detectQRCodeSync(pixels, null, 4, 2, 8, region).errorCode);
+            assertEquals(callsBefore, bridge.decodeCallCount.get());
+            assertTrue(bridge.logs.size() > logsBefore);
+            boolean warnFound = false;
+            for (int i = logsBefore; i < bridge.logs.size(); i++) {
+                QrcodeLogEvent event = bridge.logs.get(i);
+                if (event.getLevel() == LogLevel.WARN
+                        && event.getErrorCode() == QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT) {
+                    warnFound = true;
+                    break;
+                }
+            }
+            assertTrue(warnFound);
+        } finally {
+            detector.close();
+        }
+        int callsAfterClose = bridge.decodeCallCount.get();
+        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                detector.detectQRCodeSync(pixels, PixelFormat.GRAY, 4, 2, 8, new QrcodeRegion(-1, 0, 1, 1)).errorCode);
+        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE,
+                detector.detectQRCodeSync(pixels, PixelFormat.GRAY, 4, 2, 8, region).errorCode);
+        assertEquals(callsAfterClose, bridge.decodeCallCount.get());
+    }
+
+    @Test
+    public void syncDirectByteBufferRoiValidatesAndPreservesView() {
+        FakeNativeBridge bridge = new FakeNativeBridge();
+        QrcodeDetector detector = new QrcodeDetector(bridge, Runnable::run);
+        ByteBuffer buffer = ByteBuffer.allocateDirect(16);
+        for (int i = 0; i < 16; i++) {
+            buffer.put(i, (byte) (i + 1));
+        }
+        buffer.position(4);
+        buffer.limit(10);
+        QrcodeRegion region = new QrcodeRegion(1, 0, 1, 1);
+        try {
+            QrcodeResults results = detector.detectQRCodeSync(buffer, PixelFormat.GRAY, 2, 2, 3, region);
+            assertEquals(QrcodeResults.QrcodeErrorCode.OK, results.errorCode);
+            assertSame(buffer, bridge.capturedByteBuffer);
+            assertEquals(4, bridge.bufferOffset);
+            assertEquals(6, bridge.bufferLength);
+            assertEquals(3, bridge.bufferStride);
+            assertArrayEquals(new byte[]{5, 6, 7, 8, 9, 10}, bridge.capturedBufferPixels);
+            assertEquals(1, bridge.lastRoiX);
+            assertEquals(0, bridge.lastRoiY);
+            assertEquals(1, bridge.lastRoiWidth);
+            assertEquals(1, bridge.lastRoiHeight);
+            assertEquals(1, bridge.decodeCallCount.get());
+            assertEquals(4, buffer.position());
+            assertEquals(10, buffer.limit());
+
+            FakeNativeBridge delegateBridge = new FakeNativeBridge();
+            QrcodeDetector delegateDetector = new QrcodeDetector(delegateBridge, Runnable::run);
+            assertEquals(QrcodeResults.QrcodeErrorCode.OK,
+                    delegateDetector.detectQRCodeSync(buffer, PixelFormat.GRAY, 2, 2, 3, (QrcodeRegion) null).errorCode);
+            assertEquals(4, delegateBridge.bufferOffset);
+            assertEquals(6, delegateBridge.bufferLength);
+            assertEquals(1, delegateBridge.decodeCallCount.get());
+            assertEquals(0, delegateBridge.lastRoiWidth);
+            delegateDetector.close();
+
+            int callsBefore = bridge.decodeCallCount.get();
+            assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                    detector.detectQRCodeSync(buffer, PixelFormat.GRAY, 2, 2, 3, new QrcodeRegion(2, 0, 1, 1)).errorCode);
+            assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                    detector.detectQRCodeSync(buffer, PixelFormat.GRAY, 2, 2, 3, new QrcodeRegion(0, 0, 3, 1)).errorCode);
+            assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                    detector.detectQRCodeSync(ByteBuffer.allocate(16), PixelFormat.GRAY, 2, 2, 0, region).errorCode);
+            assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                    detector.detectQRCodeSync(buffer, PixelFormat.GRAY, 2, 2, 1, region).errorCode);
+            assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                    detector.detectQRCodeSync((ByteBuffer) null, PixelFormat.GRAY, 2, 2, 0, region).errorCode);
+            assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                    detector.detectQRCodeSync(buffer, null, 2, 2, 0, region).errorCode);
+            assertEquals(callsBefore, bridge.decodeCallCount.get());
+            assertEquals(4, buffer.position());
+            assertEquals(10, buffer.limit());
+        } finally {
+            detector.close();
+        }
+        int callsAfterClose = bridge.decodeCallCount.get();
+        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                detector.detectQRCodeSync(buffer, PixelFormat.GRAY, 2, 2, 3, new QrcodeRegion(2, 0, 1, 1)).errorCode);
+        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE,
+                detector.detectQRCodeSync(buffer, PixelFormat.GRAY, 2, 2, 3, region).errorCode);
+        assertEquals(callsAfterClose, bridge.decodeCallCount.get());
+    }
+
+    @Test
+    public void syncBitmapRoiRoutesAllModesAndTranslatesIntArgbPoints() {
+        // NATIVE_BITMAP route
+        FakeNativeBridge nativeBridge = new FakeNativeBridge();
+        nativeBridge.nativeBitmapSupported = true;
+        QrcodeDetector nativeDetector = new QrcodeDetector(nativeBridge, Runnable::run);
+        QrcodeRegion region = new QrcodeRegion(2, 1, 3, 4);
+        FakeBitmapAccess nativeAccess = new FakeBitmapAccess(8, 6, 8 * 6 * 4, 8 * 4, null, null);
+        QrcodeResults nativeResults = nativeDetector.decodeBitmapRouted(
+                8, 6, Bitmap.Config.ARGB_8888, region, nativeAccess,
+                (handle, nativeRegion) -> nativeBridge.detectAndDecodeBitmapRoi(
+                        handle, null, nativeRegion.x, nativeRegion.y, nativeRegion.width, nativeRegion.height));
+        assertEquals(QrcodeResults.QrcodeErrorCode.OK, nativeResults.errorCode);
+        assertEquals(1, nativeBridge.bitmapDecodeCalls.get());
+        assertEquals(1, nativeBridge.decodeCallCount.get());
+        assertEquals(2, nativeBridge.lastRoiX);
+        assertEquals(1, nativeBridge.lastRoiY);
+        assertEquals(3, nativeBridge.lastRoiWidth);
+        assertEquals(4, nativeBridge.lastRoiHeight);
+        assertEquals(0, nativeAccess.copyCalls);
+        assertEquals(0, nativeAccess.getPixelsCalls);
+
+        // PIXEL_COPY route (ARGB_8888 -> RGBA and ALPHA_8 -> GRAY)
+        int width = 6;
+        int height = 4;
+        int rowBytes = 32;
+        int byteCount = rowBytes * height;
+        byte[] fullRows = new byte[byteCount];
+        for (int i = 0; i < fullRows.length; i++) {
+            fullRows[i] = (byte) (i + 1);
+        }
+        FakeNativeBridge copyBridge = new FakeNativeBridge();
+        copyBridge.nativeBitmapSupported = false;
+        QrcodeDetector copyDetector = new QrcodeDetector(copyBridge, Runnable::run);
+        FakeBitmapAccess copyAccess = new FakeBitmapAccess(width, height, byteCount, rowBytes, fullRows, null);
+        QrcodeRegion copyRegion = new QrcodeRegion(1, 1, 3, 2);
+        QrcodeResults copyResults = copyDetector.decodeBitmapRouted(width, height,
+                Bitmap.Config.ARGB_8888, copyRegion, copyAccess,
+                (handle, nativeRegion) -> {
+                    throw new AssertionError("unexpected native bitmap call");
+                });
+        assertEquals(QrcodeResults.QrcodeErrorCode.OK, copyResults.errorCode);
+        assertEquals(1, copyAccess.copyCalls);
+        assertEquals(0, copyAccess.getPixelsCalls);
+        assertArrayEquals(fullRows, copyBridge.capturedPixels);
+        assertEquals(PixelFormat.RGBA.nativeValue(), copyBridge.pixelFormat);
+        assertEquals(width, copyBridge.pixelWidth);
+        assertEquals(height, copyBridge.pixelHeight);
+        assertEquals(rowBytes, copyBridge.pixelStride);
+        assertEquals(1, copyBridge.lastRoiX);
+        assertEquals(1, copyBridge.lastRoiY);
+        assertEquals(3, copyBridge.lastRoiWidth);
+        assertEquals(2, copyBridge.lastRoiHeight);
+        assertEquals(1, copyBridge.decodeCallCount.get());
+
+        int grayByteCount = 6 * 4;
+        byte[] grayRows = new byte[grayByteCount];
+        FakeNativeBridge alphaBridge = new FakeNativeBridge();
+        alphaBridge.nativeBitmapSupported = false;
+        QrcodeDetector alphaDetector = new QrcodeDetector(alphaBridge, Runnable::run);
+        FakeBitmapAccess alphaAccess = new FakeBitmapAccess(6, 4, grayByteCount, 6, grayRows, null);
+        QrcodeResults alphaResults = alphaDetector.decodeBitmapRouted(6, 4, Bitmap.Config.ALPHA_8,
+                new QrcodeRegion(0, 0, 2, 2), alphaAccess,
+                (handle, nativeRegion) -> {
+                    throw new AssertionError("unexpected native bitmap call");
+                });
+        assertEquals(QrcodeResults.QrcodeErrorCode.OK, alphaResults.errorCode);
+        assertEquals(1, alphaAccess.copyCalls);
+        assertEquals(0, alphaAccess.getPixelsCalls);
+        assertEquals(PixelFormat.GRAY.nativeValue(), alphaBridge.pixelFormat);
+        assertEquals(6, alphaBridge.pixelStride);
+        assertEquals(0, alphaBridge.lastRoiX);
+        assertEquals(2, alphaBridge.lastRoiWidth);
+
+        // INT_ARGB route: only ROI pixels copied, non-ROI BGRA decode, origin translated once.
+        FakeNativeBridge argbBridge = new FakeNativeBridge();
+        argbBridge.resultSize = 1;
+        argbBridge.resultText = "ROI-INT";
+        argbBridge.resultPoints = new float[][]{{10f, 20f}, {11f, 21f}, {12f, 22f}, {13f, 23f}};
+        QrcodeDetector argbDetector = new QrcodeDetector(argbBridge, Runnable::run);
+        int imageWidth = 8;
+        int imageHeight = 6;
+        int[] fullArgb = new int[imageWidth * imageHeight];
+        for (int i = 0; i < fullArgb.length; i++) {
+            fullArgb[i] = 1000 + i;
+        }
+        FakeBitmapAccess argbAccess = new FakeBitmapAccess(imageWidth, imageHeight,
+                imageWidth * imageHeight * 4, imageWidth * 4, null, fullArgb);
+        QrcodeRegion argbRegion = new QrcodeRegion(2, 1, 3, 2);
+        QrcodeResults argbResults = argbDetector.decodeBitmapRouted(imageWidth, imageHeight,
+                Bitmap.Config.RGB_565, argbRegion, argbAccess,
+                (handle, nativeRegion) -> {
+                    throw new AssertionError("unexpected native bitmap call");
+                });
+        assertEquals(QrcodeResults.QrcodeErrorCode.OK, argbResults.errorCode);
+        assertEquals(0, argbAccess.copyCalls);
+        assertEquals(1, argbAccess.getPixelsCalls);
+        assertEquals(0, argbAccess.lastGetOffset);
+        assertEquals(3, argbAccess.lastGetStride);
+        assertEquals(2, argbAccess.lastGetX);
+        assertEquals(1, argbAccess.lastGetY);
+        assertEquals(3, argbAccess.lastGetWidth);
+        assertEquals(2, argbAccess.lastGetHeight);
+        assertEquals(0, argbBridge.bitmapDecodeCalls.get());
+        assertEquals(1, argbBridge.decodeCallCount.get());
+        assertEquals(PixelFormat.BGRA.nativeValue(), argbBridge.pixelFormat);
+        assertEquals(3, argbBridge.pixelWidth);
+        assertEquals(2, argbBridge.pixelHeight);
+        assertEquals(0, argbBridge.pixelStride);
+        int[] expectedRoi = {
+                fullArgb[1 * imageWidth + 2], fullArgb[1 * imageWidth + 3], fullArgb[1 * imageWidth + 4],
+                fullArgb[2 * imageWidth + 2], fullArgb[2 * imageWidth + 3], fullArgb[2 * imageWidth + 4]
+        };
+        assertArrayEquals(expectedRoi, argbBridge.capturedIntPixels);
+        assertEquals(1, argbResults.qrcodeResults.length);
+        assertEquals(4, argbResults.qrcodeResults[0].resultPoints.length);
+        assertEquals(12f, argbResults.qrcodeResults[0].resultPoints[0].x, 0f);
+        assertEquals(21f, argbResults.qrcodeResults[0].resultPoints[0].y, 0f);
+        assertEquals(13f, argbResults.qrcodeResults[0].resultPoints[1].x, 0f);
+        assertEquals(22f, argbResults.qrcodeResults[0].resultPoints[1].y, 0f);
+        assertEquals(14f, argbResults.qrcodeResults[0].resultPoints[2].x, 0f);
+        assertEquals(23f, argbResults.qrcodeResults[0].resultPoints[2].y, 0f);
+        assertEquals(15f, argbResults.qrcodeResults[0].resultPoints[3].x, 0f);
+        assertEquals(24f, argbResults.qrcodeResults[0].resultPoints[3].y, 0f);
+
+        // Invalid region rejected before any native call or pixel copy; closed handle ordering.
+        FakeNativeBridge invalidBridge = new FakeNativeBridge();
+        QrcodeDetector invalidDetector = new QrcodeDetector(invalidBridge, Runnable::run);
+        FakeBitmapAccess invalidAccess = new FakeBitmapAccess(8, 6, 8 * 6 * 4, 32, null, null);
+        QrcodeResults invalidResults = invalidDetector.decodeBitmapRouted(8, 6, Bitmap.Config.ARGB_8888,
+                new QrcodeRegion(7, 0, 2, 1), invalidAccess,
+                (handle, nativeRegion) -> {
+                    throw new AssertionError("native must not run for invalid ROI");
+                });
+        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT, invalidResults.errorCode);
+        assertEquals(0, invalidAccess.copyCalls);
+        assertEquals(0, invalidAccess.getPixelsCalls);
+        assertEquals(0, invalidBridge.decodeCallCount.get());
+        assertEquals(0, invalidBridge.bitmapDecodeCalls.get());
+        boolean warnFound = false;
+        for (QrcodeLogEvent event : invalidBridge.logs) {
+            if (event.getLevel() == LogLevel.WARN
+                    && event.getErrorCode() == QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT
+                    && event.getMessage().contains("invalid ROI")) {
+                warnFound = true;
+                break;
+            }
+        }
+        assertTrue(warnFound);
+        invalidDetector.close();
+        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                invalidDetector.decodeBitmapRouted(8, 6, Bitmap.Config.ARGB_8888,
+                        new QrcodeRegion(7, 0, 2, 1), invalidAccess,
+                        (handle, nativeRegion) -> {
+                            throw new AssertionError("native must not run for invalid ROI");
+                        }).errorCode);
+        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE,
+                invalidDetector.decodeBitmapRouted(8, 6, Bitmap.Config.ARGB_8888,
+                        new QrcodeRegion(0, 0, 2, 1), invalidAccess,
+                        (handle, nativeRegion) -> {
+                            throw new AssertionError("native must not run for closed detector");
+                        }).errorCode);
+        assertEquals(0, invalidAccess.copyCalls);
+        assertEquals(0, invalidAccess.getPixelsCalls);
+        assertEquals(0, invalidBridge.decodeCallCount.get());
+
+        nativeDetector.close();
+        copyDetector.close();
+        alphaDetector.close();
+        argbDetector.close();
+    }
+
+    private static final class FakeBitmapAccess implements QrcodeDetector.BitmapPixelAccess {
+        final int width;
+        final int height;
+        final int byteCount;
+        final int rowBytes;
+        final byte[] sourceBytes;
+        final int[] argb;
+        int copyCalls;
+        int getPixelsCalls;
+        int lastGetOffset;
+        int lastGetStride;
+        int lastGetX;
+        int lastGetY;
+        int lastGetWidth;
+        int lastGetHeight;
+
+        FakeBitmapAccess(int width, int height, int byteCount, int rowBytes, byte[] sourceBytes, int[] argb) {
+            this.width = width;
+            this.height = height;
+            this.byteCount = byteCount;
+            this.rowBytes = rowBytes;
+            this.sourceBytes = sourceBytes;
+            this.argb = argb;
+        }
+
+        @Override
+        public int getByteCount() {
+            return byteCount;
+        }
+
+        @Override
+        public int getRowBytes() {
+            return rowBytes;
+        }
+
+        @Override
+        public void copyPixelsToBuffer(byte[] destination) {
+            copyCalls++;
+            if (sourceBytes == null) {
+                throw new IllegalStateException("unexpected copyPixelsToBuffer call");
+            }
+            if (destination.length != sourceBytes.length) {
+                throw new IllegalArgumentException("destination size mismatch");
+            }
+            System.arraycopy(sourceBytes, 0, destination, 0, sourceBytes.length);
+        }
+
+        @Override
+        public void getPixels(int[] pixels, int offset, int stride, int x, int y, int width, int height) {
+            getPixelsCalls++;
+            lastGetOffset = offset;
+            lastGetStride = stride;
+            lastGetX = x;
+            lastGetY = y;
+            lastGetWidth = width;
+            lastGetHeight = height;
+            if (argb == null) {
+                throw new IllegalStateException("unexpected getPixels call");
+            }
+            for (int row = 0; row < height; row++) {
+                for (int col = 0; col < width; col++) {
+                    pixels[offset + row * stride + col] = argb[(y + row) * this.width + (x + col)];
+                }
+            }
+        }
     }
 }

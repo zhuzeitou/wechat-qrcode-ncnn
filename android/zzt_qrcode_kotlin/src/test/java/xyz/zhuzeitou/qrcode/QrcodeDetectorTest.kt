@@ -878,6 +878,310 @@ class QrcodeDetectorTest {
     }
 
     @Test
+    fun qrcodeRegionValidatesStrictFullImageBounds() {
+        assertTrue(QrcodeRegion(0, 0, 10, 10).fits(10, 10))
+        assertTrue(QrcodeRegion(9, 9, 1, 1).fits(10, 10))
+        assertTrue(
+            QrcodeRegion(0, 0, Int.MAX_VALUE, Int.MAX_VALUE).fits(Int.MAX_VALUE, Int.MAX_VALUE)
+        )
+        assertFalse(QrcodeRegion(-1, 0, 1, 1).fits(10, 10))
+        assertFalse(QrcodeRegion(0, -1, 1, 1).fits(10, 10))
+        assertFalse(QrcodeRegion(0, 0, 0, 1).fits(10, 10))
+        assertFalse(QrcodeRegion(0, 0, 1, 0).fits(10, 10))
+        assertFalse(QrcodeRegion(10, 0, 1, 1).fits(10, 10))
+        assertFalse(QrcodeRegion(0, 10, 1, 1).fits(10, 10))
+        assertFalse(QrcodeRegion(0, 0, 11, 1).fits(10, 10))
+        assertFalse(QrcodeRegion(0, 0, 1, 11).fits(10, 10))
+        assertEquals(QrcodeRegion(1, 2, 3, 4), QrcodeRegion(1, 2, 3, 4))
+    }
+
+    @Test
+    fun syncByteArrayRoiForwardsFullLayoutAndRegion() {
+        val bridge = FakeNativeBridge()
+        var seenHandle = 0L
+        var seenPixels: ByteArray? = null
+        var seenFormat = -1
+        var seenWidth = -1
+        var seenHeight = -1
+        var seenStride = -1
+        bridge.onDetectPixelsByteRoi = { handle, pixels, format, width, height, stride, _, _, _, _ ->
+            seenHandle = handle
+            seenPixels = pixels
+            seenFormat = format
+            seenWidth = width
+            seenHeight = height
+            seenStride = stride
+            bridge.nextResultHandle.incrementAndGet()
+        }
+        val detector = QrcodeDetector(bridge)
+        val pixels = ByteArray(4 * 4)
+        val result = detector.detectQRCodeSync(
+            pixels, PixelFormat.GRAY, 4, 4, 0, QrcodeRegion(1, 1, 2, 2)
+        )
+        assertEquals(QrcodeResults.QrcodeErrorCode.OK, result.errorCode)
+        assertEquals(1, bridge.decodeCallCount.get())
+        assertTrue(seenPixels === pixels)
+        assertEquals(101L, seenHandle)
+        assertEquals(PixelFormat.GRAY.nativeValue, seenFormat)
+        assertEquals(4, seenWidth)
+        assertEquals(4, seenHeight)
+        assertEquals(0, seenStride)
+        assertEquals(1, bridge.lastRoiX)
+        assertEquals(1, bridge.lastRoiY)
+        assertEquals(2, bridge.lastRoiWidth)
+        assertEquals(2, bridge.lastRoiHeight)
+        detector.close()
+    }
+
+    @Test
+    fun syncDirectBufferRoiForwardsWindowAndRegionWithoutMovingBuffer() {
+        val bridge = FakeNativeBridge()
+        var seenOffset = -1
+        var seenLength = -1
+        bridge.onDetectPixelsBufferRoi = { _, _, _, _, _, _, offset, length, _, _, _, _ ->
+            seenOffset = offset
+            seenLength = length
+            81L
+        }
+        val detector = QrcodeDetector(bridge)
+        val buffer = ByteBuffer.allocateDirect(64)
+        buffer.position(4)
+        buffer.limit(20)
+        val result = detector.detectQRCodeSync(
+            buffer, PixelFormat.GRAY, 4, 4, 0, QrcodeRegion(1, 0, 2, 3)
+        )
+        assertEquals(QrcodeResults.QrcodeErrorCode.OK, result.errorCode)
+        assertEquals(1, bridge.decodeCallCount.get())
+        assertEquals(4, seenOffset)
+        assertEquals(16, seenLength)
+        assertEquals(4, buffer.position())
+        assertEquals(20, buffer.limit())
+        assertEquals(listOf(81L), bridge.releasedResults)
+        assertEquals(1, bridge.lastRoiX)
+        assertEquals(0, bridge.lastRoiY)
+        assertEquals(2, bridge.lastRoiWidth)
+        assertEquals(3, bridge.lastRoiHeight)
+        detector.close()
+    }
+
+    @Test
+    fun syncRoiRejectsInvalidLayoutOrRegionBeforeNative() {
+        val bridge = FakeNativeBridge()
+        val detector = QrcodeDetector(bridge)
+
+        val invalidRegion = detector.detectQRCodeSync(
+            ByteArray(16), PixelFormat.GRAY, 4, 4, 0, QrcodeRegion(3, 0, 2, 1)
+        )
+        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT, invalidRegion.errorCode)
+
+        val invalidLayout = detector.detectQRCodeSync(
+            ByteArray(4), PixelFormat.GRAY, 4, 4, 0, QrcodeRegion(0, 0, 2, 2)
+        )
+        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT, invalidLayout.errorCode)
+
+        val buffer = ByteBuffer.allocateDirect(16)
+        val invalidBufferRegion = detector.detectQRCodeSync(
+            buffer, PixelFormat.GRAY, 4, 4, 0, QrcodeRegion(4, 0, 1, 1)
+        )
+        assertEquals(
+            QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+            invalidBufferRegion.errorCode
+        )
+
+        val nullBuffer = detector.detectQRCodeSync(
+            null as ByteBuffer?, PixelFormat.GRAY, 4, 4, 0, QrcodeRegion(0, 0, 1, 1)
+        )
+        assertEquals(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT, nullBuffer.errorCode)
+
+        assertEquals(0, bridge.decodeCallCount.get())
+        assertTrue(
+            bridge.logs.any {
+                it.level == LogLevel.WARN &&
+                    it.errorCode == QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT &&
+                    it.operation == "detectQRCodeSync(pixels, QrcodeRegion)"
+            }
+        )
+        assertTrue(
+            bridge.logs.any {
+                it.level == LogLevel.WARN &&
+                    it.errorCode == QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT &&
+                    it.operation == "detectQRCodeSync(ByteBuffer, QrcodeRegion)"
+            }
+        )
+        detector.close()
+    }
+
+    @Test
+    fun syncRoiNullRegionDelegatesToExistingOverloads() {
+        val bridge = FakeNativeBridge()
+        var byteCalls = 0
+        var bufferCalls = 0
+        bridge.onDetectPixelsByte = { _, _, _, _, _, _ ->
+            byteCalls++
+            61L
+        }
+        bridge.onDetectPixelsBuffer = { _, _, _, _, _, _, _, _ ->
+            bufferCalls++
+            62L
+        }
+        val detector = QrcodeDetector(bridge)
+
+        val byteResult = detector.detectQRCodeSync(
+            ByteArray(16), PixelFormat.GRAY, 4, 4, 0, null as QrcodeRegion?
+        )
+        assertEquals(QrcodeResults.QrcodeErrorCode.OK, byteResult.errorCode)
+        assertEquals(1, byteCalls)
+
+        val bufferResult = detector.detectQRCodeSync(
+            ByteBuffer.allocateDirect(16), PixelFormat.GRAY, 4, 4, 0, null as QrcodeRegion?
+        )
+        assertEquals(QrcodeResults.QrcodeErrorCode.OK, bufferResult.errorCode)
+        assertEquals(1, bufferCalls)
+        assertEquals(0, bridge.lastRoiWidth)
+        detector.close()
+    }
+
+    @Test
+    fun bitmapRoiRoutingUsesNativeBitmapPixelCopyAndIntArrayPaths() {
+        val bridge = FakeNativeBridge()
+        var nativeCalls = 0
+        var copyCalls = 0
+        var intCalls = 0
+
+        bridge.nativeBitmapSupported = true
+        var result = decodeBitmapRouted(
+            bridge = bridge,
+            handle = 101L,
+            width = 3,
+            height = 2,
+            byteCount = 24,
+            rowStride = 12,
+            nativeFormat = PixelFormat.RGBA,
+            region = QrcodeRegion(1, 0, 2, 2),
+            decodeNativeBitmap = {
+                nativeCalls++
+                71L
+            },
+            copyPixelsToBuffer = { copyCalls++ },
+            decodeIntArray = {
+                intCalls++
+                72L
+            }
+        )
+        assertEquals(71L, result)
+        assertEquals(1, nativeCalls)
+        assertEquals(0, copyCalls)
+        assertEquals(0, intCalls)
+        assertEquals(0, bridge.decodeCallCount.get())
+
+        bridge.nativeBitmapSupported = false
+        var copiedBytes = 0
+        bridge.onDetectPixelsByteRoi = {
+                handle, pixels, format, width, height, stride, x, y, regionWidth, regionHeight ->
+            assertEquals(202L, handle)
+            assertEquals(PixelFormat.GRAY.nativeValue, format)
+            assertEquals(3, width)
+            assertEquals(2, height)
+            assertEquals(12, stride)
+            assertEquals(1, x)
+            assertEquals(0, y)
+            assertEquals(2, regionWidth)
+            assertEquals(2, regionHeight)
+            copiedBytes = pixels.size
+            81L
+        }
+        result = decodeBitmapRouted(
+            bridge = bridge,
+            handle = 202L,
+            width = 3,
+            height = 2,
+            byteCount = 24,
+            rowStride = 12,
+            nativeFormat = PixelFormat.GRAY,
+            region = QrcodeRegion(1, 0, 2, 2),
+            decodeNativeBitmap = {
+                nativeCalls++
+                73L
+            },
+            copyPixelsToBuffer = { copyCalls++ },
+            decodeIntArray = {
+                intCalls++
+                74L
+            }
+        )
+        assertEquals(81L, result)
+        assertEquals(24, copiedBytes)
+        assertEquals(1, bridge.decodeCallCount.get())
+        assertEquals(1, copyCalls)
+        assertEquals(1, nativeCalls)
+        assertEquals(0, intCalls)
+        assertEquals(1, bridge.lastRoiX)
+        assertEquals(0, bridge.lastRoiY)
+        assertEquals(2, bridge.lastRoiWidth)
+        assertEquals(2, bridge.lastRoiHeight)
+
+        result = decodeBitmapRouted(
+            bridge = bridge,
+            handle = 303L,
+            width = 5,
+            height = 5,
+            byteCount = 0,
+            rowStride = 0,
+            nativeFormat = null,
+            region = QrcodeRegion(3, 4, 2, 1),
+            decodeNativeBitmap = {
+                nativeCalls++
+                75L
+            },
+            copyPixelsToBuffer = { copyCalls++ },
+            decodeIntArray = {
+                intCalls++
+                99L
+            }
+        )
+        assertEquals(99L, result)
+        assertEquals(1, intCalls)
+        assertEquals(1, copyCalls)
+        assertEquals(1, nativeCalls)
+    }
+
+    @Test
+    fun regionOriginTranslatesNativePointsExactlyOnce() {
+        val bridge = FakeNativeBridge()
+        bridge.onGetResultSize = { 1 }
+        bridge.onGetResultText = { _, _ -> "V2" }
+        bridge.onGetResultPoints = { _, _ ->
+            arrayOf(floatArrayOf(10f, 20f), floatArrayOf(30f, 40f))
+        }
+        val result = decodeBitmapRouted(
+            bridge = bridge,
+            handle = 303L,
+            width = 2,
+            height = 2,
+            byteCount = 0,
+            rowStride = 0,
+            nativeFormat = null,
+            region = QrcodeRegion(3, 4, 2, 2),
+            decodeNativeBitmap = { 0L },
+            copyPixelsToBuffer = {},
+            decodeIntArray = { 99L }
+        )
+        val parsed = QrcodeResults.parseResult(
+            result,
+            0,
+            bridge,
+            ManagedLogRoute.RUNTIME_ONLY,
+            3,
+            4
+        )
+        val points = parsed.qrcodeResults!!.single().resultPoints
+        assertEquals(13f, points[0].x)
+        assertEquals(24f, points[0].y)
+        assertEquals(33f, points[1].x)
+        assertEquals(44f, points[1].y)
+    }
+
+    @Test
     fun unexpectedRuntimeExceptionMapsToErrorInternalLogsAndReleasesResult() {
         val bridge = FakeNativeBridge()
         bridge.onGetResultSize = { 1 }

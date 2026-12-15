@@ -182,6 +182,45 @@ class QrcodeDetector internal constructor(
     }
 
     /**
+     * Validates a packed or padded pixel array for full-image decoding.
+     *
+     * Returns `null` when [pixels] contains every active row for the supplied layout. Uses the
+     * same division-based bounds check as [validateDirectPixelBuffer] so hostile width/height
+     * combinations cannot overflow. Shared with ROI snapshot helpers.
+     */
+    internal fun validatePixelArrayLayout(
+        pixels: ByteArray,
+        format: PixelFormat,
+        width: Int,
+        height: Int,
+        stride: Int
+    ): QrcodeResults.QrcodeErrorCode? {
+        if (width <= 0 || height <= 0 || stride < 0) {
+            return QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT
+        }
+        val rowBytes = width.toLong() * format.bytesPerPixel
+        val rowStep = if (stride == 0) rowBytes else stride.toLong()
+        if (rowStep < rowBytes) return QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT
+        val size = pixels.size.toLong()
+        if (rowBytes > size) return QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT
+        if (height > 1 && rowStep > (size - rowBytes) / (height - 1)) {
+            return QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT
+        }
+        return null
+    }
+
+    private fun rejectInvalidArgument(operation: String, detail: String): QrcodeResults {
+        logRoute.log(
+            bridge,
+            LogLevel.WARN,
+            QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+            operation,
+            "$operation: $detail"
+        )
+        return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT)
+    }
+
+    /**
      * Copies the active rows of a direct buffer into a tightly packed array, dropping row
      * padding. Returns `null` when the layout is invalid; the source bounds are never modified.
      * Package-internal so frame processors can reuse the exact same snapshot semantics.
@@ -416,7 +455,26 @@ class QrcodeDetector internal constructor(
      * @param image The Android Bitmap image.
      * @return The detection results.
      */
-    fun detectQRCodeSync(image: Bitmap?): QrcodeResults {
+    fun detectQRCodeSync(image: Bitmap?): QrcodeResults = detectQRCodeSyncInternal(image, null)
+
+    /**
+     * Detects and decodes a QR code from an Android Bitmap region synchronously.
+     *
+     * [region] uses top-left full-bitmap pixel coordinates and must lie completely inside the
+     * bitmap; invalid regions are rejected instead of being clamped. A null [region] is exactly
+     * equivalent to [detectQRCodeSync]. Returned points stay in full-bitmap coordinates for every
+     * Bitmap configuration.
+     *
+     * @param image The Android Bitmap image.
+     * @param region Optional region of interest, or null for the full bitmap.
+     * @return The detection results.
+     */
+    fun detectQRCodeSync(image: Bitmap?, region: QrcodeRegion?): QrcodeResults {
+        if (region == null) return detectQRCodeSync(image)
+        return detectQRCodeSyncInternal(image, region)
+    }
+
+    private fun detectQRCodeSyncInternal(image: Bitmap?, region: QrcodeRegion?): QrcodeResults {
         if (image == null) {
             return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT)
         }
@@ -453,6 +511,16 @@ class QrcodeDetector internal constructor(
             )
             return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT)
         }
+        if (region != null && !region.fits(width, height)) {
+            logRoute.log(
+                bridge,
+                LogLevel.WARN,
+                QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                "detectQRCodeSync(Bitmap)",
+                "detectQRCodeSync(Bitmap): region does not fit bitmap bounds"
+            )
+            return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT)
+        }
         val handle = nativeDetector.get()
         if (handle == 0L) {
             logRoute.log(
@@ -485,14 +553,20 @@ class QrcodeDetector internal constructor(
                     QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT
                 )
             }
-            val pixelCount = if (nativeFormat == null) width.toLong() * height.toLong() else 0L
+            val cropWidth = region?.width ?: width
+            val cropHeight = region?.height ?: height
+            val pixelCount = if (nativeFormat == null) {
+                cropWidth.toLong() * cropHeight.toLong()
+            } else {
+                0L
+            }
             if (nativeFormat == null && pixelCount > Int.MAX_VALUE) {
                 logRoute.log(
                     bridge,
                     LogLevel.WARN,
                     QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
                     "detectQRCodeSync(Bitmap)",
-                    "detectQRCodeSync(Bitmap): bitmap pixel count overflow (${width}x${height})"
+                    "detectQRCodeSync(Bitmap): bitmap pixel count overflow (${cropWidth}x${cropHeight})"
                 )
                 return QrcodeResults.fromError(
                     QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT
@@ -506,25 +580,47 @@ class QrcodeDetector internal constructor(
                 byteCount = byteCount,
                 rowStride = if (nativeFormat != null) image.rowBytes.coerceAtLeast(0) else 0,
                 nativeFormat = nativeFormat,
-                decodeNativeBitmap = { bridge.detectAndDecodeBitmap(handle, image) },
+                region = region,
+                decodeNativeBitmap = {
+                    if (region == null) {
+                        bridge.detectAndDecodeBitmap(handle, image)
+                    } else {
+                        bridge.detectAndDecodeBitmapRoi(
+                            handle, image, region.x, region.y, region.width, region.height
+                        )
+                    }
+                },
                 copyPixelsToBuffer = { pixels ->
                     image.copyPixelsToBuffer(ByteBuffer.wrap(pixels))
                 },
                 decodeIntArray = {
                     val pixels = IntArray(pixelCount.toInt())
-                    image.getPixels(pixels, 0, width, 0, 0, width, height)
+                    if (region == null) {
+                        image.getPixels(pixels, 0, width, 0, 0, width, height)
+                    } else {
+                        image.getPixels(
+                            pixels, 0, region.width,
+                            region.x, region.y, region.width, region.height
+                        )
+                    }
                     bridge.detectAndDecodePixels(
                         handle,
                         pixels,
                         PixelFormat.BGRA.nativeValue,
-                        width,
-                        height,
+                        cropWidth,
+                        cropHeight,
                         0
                     )
                 }
             )
             val error = bridge.getLastError()
-            return QrcodeResults.parseResult(result, error, bridge, logRoute)
+            // Only the IntArray crop path reports points relative to the region. Native bitmap and
+            // pixel-copy decodes already return full-image coordinates.
+            val originX = if (nativeFormat == null) region?.x ?: 0 else 0
+            val originY = if (nativeFormat == null) region?.y ?: 0 else 0
+            return QrcodeResults.parseResult(
+                result, error, bridge, logRoute, originX, originY
+            )
         } catch (e: IllegalStateException) {
             logRoute.log(
                 bridge,
@@ -607,6 +703,48 @@ class QrcodeDetector internal constructor(
         }
         return runNativeDecode("detectQRCodeSync(pixels)") { handle ->
             bridge.detectAndDecodePixels(handle, pixels, format.nativeValue, width, height, stride)
+        }
+    }
+
+    /**
+     * Detects and decodes a QR code from a raw pixel array region synchronously.
+     *
+     * [pixels] must still describe the full parent image; [region] uses top-left full-image pixel
+     * coordinates, and only that region is decoded. The pixel layout and region are validated
+     * before any native call; invalid input is rejected with
+     * [QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT] instead of being clamped. Returned
+     * points are already translated to full-image coordinates.
+     *
+     * @param pixels The full-image raw pixel data.
+     * @param format The pixel format.
+     * @param width  The full-image width.
+     * @param height The full-image height.
+     * @param stride The byte distance between row starts, or 0 for packed rows.
+     * @param region Optional region of interest, or null for the full image.
+     * @return The detection results.
+     */
+    fun detectQRCodeSync(
+        pixels: ByteArray?,
+        format: PixelFormat,
+        width: Int,
+        height: Int,
+        stride: Int,
+        region: QrcodeRegion?
+    ): QrcodeResults {
+        if (region == null) return detectQRCodeSync(pixels, format, width, height, stride)
+        val operation = "detectQRCodeSync(pixels, QrcodeRegion)"
+        val input = pixels ?: return rejectInvalidArgument(operation, "null pixel buffer")
+        if (validatePixelArrayLayout(input, format, width, height, stride) != null) {
+            return rejectInvalidArgument(operation, "invalid pixel layout")
+        }
+        if (!region.fits(width, height)) {
+            return rejectInvalidArgument(operation, "region does not fit image bounds")
+        }
+        return runNativeDecode(operation) { handle ->
+            bridge.detectAndDecodePixelsRoi(
+                handle, input, format.nativeValue, width, height, stride,
+                region.x, region.y, region.width, region.height
+            )
         }
     }
 
@@ -719,6 +857,62 @@ class QrcodeDetector internal constructor(
                 stride,
                 buffer.position(),
                 buffer.remaining()
+            )
+        }
+    }
+
+    /**
+     * Detects and decodes a QR code from a direct buffer region synchronously.
+     *
+     * [pixels] keeps describing the full parent image; [region] uses top-left full-image pixel
+     * coordinates and only that region is decoded. The buffer bounds, pixel layout, and region are
+     * validated before any native call. The position and limit are never modified. Invalid input
+     * is rejected with [QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT] instead of being
+     * clamped, and returned points are already translated to full-image coordinates.
+     *
+     * @param pixels The full-image direct pixel buffer, read from its current position.
+     * @param format The pixel format.
+     * @param width  The full-image width.
+     * @param height The full-image height.
+     * @param stride The byte distance between row starts, or 0 for packed rows.
+     * @param region Optional region of interest, or null for the full image.
+     * @return The detection results.
+     */
+    fun detectQRCodeSync(
+        pixels: ByteBuffer?,
+        format: PixelFormat?,
+        width: Int,
+        height: Int,
+        stride: Int,
+        region: QrcodeRegion?
+    ): QrcodeResults {
+        if (region == null) return detectQRCodeSync(pixels, format, width, height, stride)
+        val operation = "detectQRCodeSync(ByteBuffer, QrcodeRegion)"
+        val buffer = pixels
+            ?: return invalidDirectBuffer(operation, QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT)
+        val pixelFormat = format
+            ?: return invalidDirectBuffer(operation, QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT, buffer)
+        val invalid = validateDirectPixelBuffer(buffer, pixelFormat, width, height, stride)
+        if (invalid != null) {
+            return invalidDirectBuffer(operation, invalid, buffer)
+        }
+        if (!region.fits(width, height)) {
+            return rejectInvalidArgument(operation, "region does not fit image bounds")
+        }
+        return runNativeDecode(operation) { handle ->
+            bridge.detectAndDecodePixelsRoi(
+                handle,
+                buffer,
+                pixelFormat.nativeValue,
+                width,
+                height,
+                stride,
+                buffer.position(),
+                buffer.remaining(),
+                region.x,
+                region.y,
+                region.width,
+                region.height
             )
         }
     }
@@ -849,7 +1043,13 @@ class QrcodeDetector internal constructor(
 /**
  * Routes an eligible bitmap pixel decode through the native pixel lock when supported, else falls
  * back to the existing copied ByteArray path. [nativeFormat] is null for formats handled by the
- * IntArray path. Extracted so JVM unit tests can cover routing without a real [Bitmap].
+ * IntArray path, which crops the requested [region] while reading pixels.
+ *
+ * [region] is null for a full-frame decode. Native bitmap and pixel-copy decodes already report
+ * full-image points; the IntArray crop path reports region-relative points, so its caller adds
+ * `region.x`/`region.y` exactly once at the parse site.
+ *
+ * Extracted so JVM unit tests can cover routing without a real [Bitmap].
  */
 internal inline fun decodeBitmapRouted(
     bridge: NativeBridge,
@@ -859,6 +1059,7 @@ internal inline fun decodeBitmapRouted(
     byteCount: Int,
     rowStride: Int,
     nativeFormat: QrcodeDetector.PixelFormat?,
+    region: QrcodeRegion? = null,
     decodeNativeBitmap: () -> Long,
     copyPixelsToBuffer: (ByteArray) -> Unit,
     decodeIntArray: () -> Long
@@ -867,7 +1068,14 @@ internal inline fun decodeBitmapRouted(
     if (bridge.isNativeBitmapSupported()) return decodeNativeBitmap()
     val pixels = ByteArray(byteCount)
     copyPixelsToBuffer(pixels)
-    return bridge.detectAndDecodePixels(
-        handle, pixels, nativeFormat.nativeValue, width, height, rowStride
-    )
+    return if (region == null) {
+        bridge.detectAndDecodePixels(
+            handle, pixels, nativeFormat.nativeValue, width, height, rowStride
+        )
+    } else {
+        bridge.detectAndDecodePixelsRoi(
+            handle, pixels, nativeFormat.nativeValue, width, height, rowStride,
+            region.x, region.y, region.width, region.height
+        )
+    }
 }

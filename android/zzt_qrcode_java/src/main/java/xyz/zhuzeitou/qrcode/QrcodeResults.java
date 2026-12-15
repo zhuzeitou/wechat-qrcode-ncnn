@@ -120,6 +120,11 @@ public class QrcodeResults {
     }
 
     static QrcodeResults parseResult(long result, int error, NativeBridge bridge, ManagedLogRoute logRoute) {
+        return parseResult(result, error, bridge, logRoute, 0, 0);
+    }
+
+    static QrcodeResults parseResult(long result, int error, NativeBridge bridge, ManagedLogRoute logRoute,
+                                     int originX, int originY) {
         ManagedLogRoute route = logRoute != null ? logRoute : ManagedLogRoute.RUNTIME;
         try {
             if (error != QrcodeErrorCode.OK.getValue()) {
@@ -161,10 +166,10 @@ public class QrcodeResults {
                         float[] point = points[j];
                         ResultPoint resultPoint = new ResultPoint();
                         if (point != null && point.length > 0) {
-                            resultPoint.x = point[0];
+                            resultPoint.x = point[0] + originX;
                         }
                         if (point != null && point.length > 1) {
-                            resultPoint.y = point[1];
+                            resultPoint.y = point[1] + originY;
                         }
                         resultPoints[j] = resultPoint;
                     }

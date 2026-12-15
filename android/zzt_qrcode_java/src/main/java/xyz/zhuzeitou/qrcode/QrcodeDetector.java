@@ -432,6 +432,16 @@ public class QrcodeDetector implements AutoCloseable {
                 operation, operation + ": " + detail);
     }
 
+    private boolean regionFitsOrLog(QrcodeRegion region, int width, int height, String operation) {
+        if (region.fits(width, height)) {
+            return true;
+        }
+        logRoute.log(bridge, LogLevel.WARN, QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                operation, operation + ": invalid ROI (" + region.x + ", " + region.y + ", "
+                        + region.width + ", " + region.height + ") for " + width + "x" + height);
+        return false;
+    }
+
     private byte[] copyEncodedImageOrDispatchError(byte[] image, QrcodeCallback callback) {
         if (image == null || image.length == 0) {
             dispatchError(callback, QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT);
@@ -569,12 +579,161 @@ public class QrcodeDetector implements AutoCloseable {
     }
 
     /**
+     * Package-internal seam around the Android {@link Bitmap} pixel accessors used by Bitmap
+     * decoding. Real Android {@link Bitmap} is final, so JVM unit tests exercise all three decode
+     * routes through this interface instead of subclassing {@code Bitmap}.
+     */
+    interface BitmapPixelAccess {
+        int getByteCount();
+
+        int getRowBytes();
+
+        void copyPixelsToBuffer(byte[] destination);
+
+        void getPixels(int[] pixels, int offset, int stride, int x, int y, int width, int height);
+    }
+
+    interface BitmapNativeDecode {
+        long decode(long handle, QrcodeRegion region);
+    }
+
+    private static BitmapPixelAccess bitmapPixelAccess(final Bitmap image) {
+        return new BitmapPixelAccess() {
+            @Override
+            public int getByteCount() {
+                return image.getByteCount();
+            }
+
+            @Override
+            public int getRowBytes() {
+                return image.getRowBytes();
+            }
+
+            @Override
+            public void copyPixelsToBuffer(byte[] destination) {
+                image.copyPixelsToBuffer(ByteBuffer.wrap(destination));
+            }
+
+            @Override
+            public void getPixels(int[] pixels, int offset, int stride, int x, int y, int width, int height) {
+                image.getPixels(pixels, offset, stride, x, y, width, height);
+            }
+        };
+    }
+
+    QrcodeResults decodeBitmapRouted(
+            int width,
+            int height,
+            Bitmap.Config config,
+            QrcodeRegion region,
+            BitmapPixelAccess pixels,
+            BitmapNativeDecode nativeDecode
+    ) {
+        if (region != null && !regionFitsOrLog(region, width, height, "detectQRCodeSync(Bitmap)")) {
+            return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT);
+        }
+        long handle = nativeDetector.get();
+        if (handle == 0L) {
+            logRoute.log(bridge, LogLevel.WARN, QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE,
+                    "detectQRCodeSync(Bitmap)", "detectQRCodeSync(Bitmap): detector handle is invalid or already closed");
+            return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE);
+        }
+
+        long result = 0L;
+        try {
+            BitmapDecodeMode decodeMode = selectBitmapDecodeMode(config, bridge.isNativeBitmapSupported());
+            int originX = 0;
+            int originY = 0;
+            if (decodeMode == BitmapDecodeMode.NATIVE_BITMAP) {
+                // Native path locks the Bitmap pixels in place: zero copy, no Java heap allocation.
+                result = nativeDecode.decode(handle, region);
+            } else if (decodeMode == BitmapDecodeMode.PIXEL_COPY) {
+                int byteCount = pixels.getByteCount();
+                if (byteCount <= 0) {
+                    logRoute.log(bridge, LogLevel.WARN, QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                            "detectQRCodeSync(Bitmap)", "detectQRCodeSync(Bitmap): invalid bitmap byteCount (" + byteCount + ")");
+                    return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT);
+                }
+                byte[] pixelBytes = new byte[byteCount];
+                pixels.copyPixelsToBuffer(pixelBytes);
+                PixelFormat format = config == Bitmap.Config.ALPHA_8 ? PixelFormat.GRAY : PixelFormat.RGBA;
+                int stride = Math.max(0, pixels.getRowBytes());
+                if (region == null) {
+                    result = bridge.detectAndDecodePixels(handle, pixelBytes, format.nativeValue(), width, height, stride);
+                } else {
+                    result = bridge.detectAndDecodePixelsRoi(handle, pixelBytes, format.nativeValue(), width, height,
+                            stride, region.x, region.y, region.width, region.height);
+                }
+            } else {
+                int regionWidth = region == null ? width : region.width;
+                int regionHeight = region == null ? height : region.height;
+                int regionX = region == null ? 0 : region.x;
+                int regionY = region == null ? 0 : region.y;
+                long pixelCount = (long) regionWidth * (long) regionHeight;
+                if (pixelCount > Integer.MAX_VALUE) {
+                    logRoute.log(bridge, LogLevel.WARN, QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                            "detectQRCodeSync(Bitmap)", "detectQRCodeSync(Bitmap): bitmap pixel count overflow ("
+                                    + regionWidth + "x" + regionHeight + ")");
+                    return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT);
+                }
+                int[] argbPixels = new int[(int) pixelCount];
+                pixels.getPixels(argbPixels, 0, regionWidth, regionX, regionY, regionWidth, regionHeight);
+                result = bridge.detectAndDecodePixels(handle, argbPixels, PixelFormat.BGRA.nativeValue(),
+                        regionWidth, regionHeight, 0);
+                originX = regionX;
+                originY = regionY;
+            }
+            int error = bridge.getLastError();
+            return QrcodeResults.parseResult(result, error, bridge, logRoute, originX, originY);
+        } catch (IllegalStateException e) {
+            logRoute.log(bridge, LogLevel.WARN, QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                    "detectQRCodeSync(Bitmap)", "detectQRCodeSync(Bitmap): invalid bitmap state: " + e.getMessage());
+            return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT);
+        } catch (IllegalArgumentException e) {
+            logRoute.log(bridge, LogLevel.WARN, QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                    "detectQRCodeSync(Bitmap)", "detectQRCodeSync(Bitmap): invalid bitmap argument: " + e.getMessage());
+            return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT);
+        } catch (Exception e) {
+            logRoute.log(bridge, LogLevel.ERROR, QrcodeResults.QrcodeErrorCode.ERROR_INTERNAL,
+                    "detectQRCodeSync(Bitmap)", "detectQRCodeSync(Bitmap) failed: " + e.getClass().getSimpleName() + ": " + e.getMessage());
+            return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INTERNAL);
+        } finally {
+            if (result != 0L) {
+                bridge.releaseResult(result);
+            }
+        }
+    }
+
+    /**
      * Detects and decodes a QR code from an Android Bitmap synchronously.
      *
      * @param image The Android Bitmap image.
      * @return The detection results.
      */
     public QrcodeResults detectQRCodeSync(Bitmap image) {
+        return detectQRCodeSyncBitmap(image, null);
+    }
+
+    /**
+     * Detects and decodes a QR code from an Android Bitmap synchronously within a region of
+     * interest.
+     * <p>
+     * When {@code region} is non-null, detection is restricted to the region and returned result
+     * points are in full-image top-left coordinates. Passing {@code null} delegates to
+     * {@link #detectQRCodeSync(Bitmap)}.
+     *
+     * @param image  The Android Bitmap image.
+     * @param region The region of interest, or {@code null} for the full image.
+     * @return The detection results.
+     */
+    public QrcodeResults detectQRCodeSync(Bitmap image, QrcodeRegion region) {
+        if (region == null) {
+            return detectQRCodeSync(image);
+        }
+        return detectQRCodeSyncBitmap(image, region);
+    }
+
+    private QrcodeResults detectQRCodeSyncBitmap(final Bitmap image, final QrcodeRegion region) {
         if (image == null) {
             return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT);
         }
@@ -596,61 +755,11 @@ public class QrcodeDetector implements AutoCloseable {
                     "detectQRCodeSync(Bitmap)", "detectQRCodeSync(Bitmap): HARDWARE bitmap is not readable on CPU");
             return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT);
         }
-        long handle = nativeDetector.get();
-        if (handle == 0L) {
-            logRoute.log(bridge, LogLevel.WARN, QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE,
-                    "detectQRCodeSync(Bitmap)", "detectQRCodeSync(Bitmap): detector handle is invalid or already closed");
-            return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_HANDLE);
-        }
-
-        long result = 0L;
-        try {
-            BitmapDecodeMode decodeMode = selectBitmapDecodeMode(config, bridge.isNativeBitmapSupported());
-            if (decodeMode == BitmapDecodeMode.NATIVE_BITMAP) {
-                // Native path locks the Bitmap pixels in place: zero copy, no Java heap allocation.
-                result = bridge.detectAndDecodeBitmap(handle, image);
-            } else if (decodeMode == BitmapDecodeMode.PIXEL_COPY) {
-                int byteCount = image.getByteCount();
-                if (byteCount <= 0) {
-                    logRoute.log(bridge, LogLevel.WARN, QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
-                            "detectQRCodeSync(Bitmap)", "detectQRCodeSync(Bitmap): invalid bitmap byteCount (" + byteCount + ")");
-                    return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT);
-                }
-                byte[] pixels = new byte[byteCount];
-                image.copyPixelsToBuffer(ByteBuffer.wrap(pixels));
-                PixelFormat format = config == Bitmap.Config.ALPHA_8 ? PixelFormat.GRAY : PixelFormat.RGBA;
-                int stride = Math.max(0, image.getRowBytes());
-                result = bridge.detectAndDecodePixels(handle, pixels, format.nativeValue(), width, height, stride);
-            } else {
-                long pixelCount = (long) width * (long) height;
-                if (pixelCount > Integer.MAX_VALUE) {
-                    logRoute.log(bridge, LogLevel.WARN, QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
-                            "detectQRCodeSync(Bitmap)", "detectQRCodeSync(Bitmap): bitmap pixel count overflow (" + width + "x" + height + ")");
-                    return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT);
-                }
-                int[] pixels = new int[(int) pixelCount];
-                image.getPixels(pixels, 0, width, 0, 0, width, height);
-                result = bridge.detectAndDecodePixels(handle, pixels, PixelFormat.BGRA.nativeValue(), width, height, 0);
-            }
-            int error = bridge.getLastError();
-            return QrcodeResults.parseResult(result, error, bridge, logRoute);
-        } catch (IllegalStateException e) {
-            logRoute.log(bridge, LogLevel.WARN, QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
-                    "detectQRCodeSync(Bitmap)", "detectQRCodeSync(Bitmap): invalid bitmap state: " + e.getMessage());
-            return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT);
-        } catch (IllegalArgumentException e) {
-            logRoute.log(bridge, LogLevel.WARN, QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
-                    "detectQRCodeSync(Bitmap)", "detectQRCodeSync(Bitmap): invalid bitmap argument: " + e.getMessage());
-            return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT);
-        } catch (Exception e) {
-            logRoute.log(bridge, LogLevel.ERROR, QrcodeResults.QrcodeErrorCode.ERROR_INTERNAL,
-                    "detectQRCodeSync(Bitmap)", "detectQRCodeSync(Bitmap) failed: " + e.getClass().getSimpleName() + ": " + e.getMessage());
-            return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INTERNAL);
-        } finally {
-            if (result != 0L) {
-                bridge.releaseResult(result);
-            }
-        }
+        return decodeBitmapRouted(width, height, config, region, bitmapPixelAccess(image),
+                (handle, nativeRegion) -> nativeRegion == null
+                        ? bridge.detectAndDecodeBitmap(handle, image)
+                        : bridge.detectAndDecodeBitmapRoi(handle, image, nativeRegion.x, nativeRegion.y,
+                                nativeRegion.width, nativeRegion.height));
     }
 
     /**
@@ -695,6 +804,40 @@ public class QrcodeDetector implements AutoCloseable {
         }
         return runNativeDecode("detectQRCodeSync(pixels)",
                 handle -> bridge.detectAndDecodePixels(handle, pixels, format.nativeValue(), width, height, stride));
+    }
+
+    /**
+     * Decodes raw pixels synchronously within a region of interest.
+     * <p>
+     * Passing {@code region == null} delegates to
+     * {@link #detectQRCodeSync(byte[], PixelFormat, int, int, int)}. When non-null, the full
+     * parent pixel array layout and region bounds are validated before any native call. Returned
+     * result points are in full-image top-left coordinates.
+     *
+     * @param pixels The raw full-image pixel data.
+     * @param format The pixel format.
+     * @param width  The full image width.
+     * @param height The full image height.
+     * @param stride Distance in bytes between row starts, or 0 for tightly packed rows.
+     * @param region The region of interest, or {@code null} for the full image.
+     * @return The detection results.
+     */
+    public QrcodeResults detectQRCodeSync(byte[] pixels, PixelFormat format, int width, int height, int stride,
+                                          QrcodeRegion region) {
+        if (region == null) {
+            return detectQRCodeSync(pixels, format, width, height, stride);
+        }
+        if (computePackedPixelBytes(pixels, format, width, height, stride) < 0) {
+            logRoute.log(bridge, LogLevel.WARN, QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT,
+                    "detectQRCodeSync(pixels)", "detectQRCodeSync(pixels): invalid pixel array layout");
+            return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT);
+        }
+        if (!regionFitsOrLog(region, width, height, "detectQRCodeSync(pixels)")) {
+            return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT);
+        }
+        return runNativeDecode("detectQRCodeSync(pixels)",
+                handle -> bridge.detectAndDecodePixelsRoi(handle, pixels, format.nativeValue(), width, height,
+                        stride, region.x, region.y, region.width, region.height));
     }
 
     /**
@@ -805,6 +948,42 @@ public class QrcodeDetector implements AutoCloseable {
         return runNativeDecode("detectQRCodeSync(ByteBuffer)",
                 handle -> bridge.detectAndDecodePixels(handle, pixels, format.nativeValue(), width, height, stride,
                         layout.offset, layout.length));
+    }
+
+    /**
+     * Decodes raw pixels from a direct {@link ByteBuffer} synchronously within a region of
+     * interest.
+     * <p>
+     * Passing {@code region == null} delegates to
+     * {@link #detectQRCodeSync(ByteBuffer, PixelFormat, int, int, int)}. When non-null, the direct
+     * full-image buffer layout and region bounds are validated before any native call while the
+     * caller's {@code position()} and {@code limit()} are preserved. Returned result points are in
+     * full-image top-left coordinates.
+     *
+     * @param pixels The direct full-image pixel buffer.
+     * @param format The pixel format.
+     * @param width  The full image width.
+     * @param height The full image height.
+     * @param stride Distance in bytes between row starts, or 0 for tightly packed rows.
+     * @param region The region of interest, or {@code null} for the full image.
+     * @return The detection results.
+     */
+    public QrcodeResults detectQRCodeSync(ByteBuffer pixels, PixelFormat format, int width, int height, int stride,
+                                          QrcodeRegion region) {
+        if (region == null) {
+            return detectQRCodeSync(pixels, format, width, height, stride);
+        }
+        DirectPixelBufferLayout layout = validateDirectPixelBuffer(pixels, format, width, height, stride);
+        if (layout == null) {
+            logInvalidDirectBuffer("detectQRCodeSync(ByteBuffer)", pixels);
+            return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT);
+        }
+        if (!regionFitsOrLog(region, width, height, "detectQRCodeSync(ByteBuffer)")) {
+            return QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INVALID_ARGUMENT);
+        }
+        return runNativeDecode("detectQRCodeSync(ByteBuffer)",
+                handle -> bridge.detectAndDecodePixelsRoi(handle, pixels, format.nativeValue(), width, height,
+                        stride, layout.offset, layout.length, region.x, region.y, region.width, region.height));
     }
 
     /**
