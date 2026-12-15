@@ -46,6 +46,75 @@ final class TrackingPixelBufferAccessor: PixelBufferAccessor, @unchecked Sendabl
 }
 
 final class PixelBufferTests: XCTestCase {
+    func testRegionValidationBeforeLockAndOddRoiFullImagePoints() async throws {
+        let bridge = FakeNativeBridge()
+        let probe = try QrcodeDetector(bridge: bridge)
+        defer { probe.close() }
+        let frame = try ImageTestFixtures.makeCVPixelBuffer(format: kCVPixelFormatType_OneComponent8)
+        let invalid = [
+            QrcodeRegion(x: -1, y: 0, width: 10, height: 10),
+            QrcodeRegion(x: 0, y: -1, width: 10, height: 10),
+            QrcodeRegion(x: 0, y: 0, width: 0, height: 10),
+            QrcodeRegion(x: 0, y: 0, width: 10, height: 0),
+            QrcodeRegion(x: 220, y: 0, width: 20, height: 10),
+            QrcodeRegion(x: 0, y: 220, width: 10, height: 20)
+        ]
+        for region in invalid {
+            let access = TrackingPixelBufferAccessor()
+            XCTAssertThrowsError(try probe.detectSync(pixelBuffer: frame, region: region, accessor: access)) {
+                XCTAssertEqual($0 as? QrcodeError, .invalidArgument)
+            }
+            await expectAsyncError(expected: .invalidArgument, "invalid borrow region") {
+                _ = try await probe.detect(pixelBuffer: frame, region: region, ownership: .borrow, accessor: access)
+            }
+            await expectAsyncError(expected: .invalidArgument, "invalid copy region") {
+                _ = try await probe.detect(pixelBuffer: frame, region: region, ownership: .copy, accessor: access)
+            }
+            XCTAssertEqual(access.lockCount, 0)
+            XCTAssertEqual(access.unlockCount, 0)
+        }
+        XCTAssertEqual(bridge.detectCalls, 0)
+
+        let detector = try QrcodeDetector()
+        defer { detector.close() }
+        let region = QrcodeRegion(x: 1, y: 1, width: 229, height: 229)
+        let frames = [
+            try ImageTestFixtures.makeCVPixelBuffer(format: kCVPixelFormatType_32BGRA),
+            try ImageTestFixtures.makeCVPixelBuffer(format: kCVPixelFormatType_OneComponent8),
+            try ImageTestFixtures.makeNV12PixelBuffer(videoRange: true),
+            try ImageTestFixtures.makeNonContiguousNV12PixelBuffer(videoRange: false)
+        ]
+        for input in frames {
+            let full = try detector.detectSync(pixelBuffer: input)
+            assertFinderCenters(full)
+            let sync = try detector.detectSync(pixelBuffer: input, region: region)
+            assertFinderCenters(sync)
+            assertRegionPointsMatch(sync, full, context: "sync pixel buffer ROI")
+            let borrowed = try await detector.detect(pixelBuffer: input, region: region, ownership: .borrow)
+            assertFinderCenters(borrowed)
+            assertRegionPointsMatch(borrowed, full, context: "borrow pixel buffer ROI")
+            let copied = try await detector.detect(pixelBuffer: input, region: region, ownership: .copy)
+            assertFinderCenters(copied)
+            assertRegionPointsMatch(copied, full, context: "copy pixel buffer ROI")
+        }
+    }
+
+    private func assertRegionPointsMatch(_ actual: [QrcodeResult], _ expected: [QrcodeResult],
+                                         tolerance: CGFloat = 10, context: String,
+                                         file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual(actual.count, expected.count, context, file: file, line: line)
+        for (a, e) in zip(actual, expected) {
+            XCTAssertEqual(a.text, e.text, context, file: file, line: line)
+            XCTAssertEqual(a.resultPoints.count, e.resultPoints.count, context, file: file, line: line)
+            for (index, points) in zip(a.resultPoints, e.resultPoints).enumerated() {
+                XCTAssertEqual(points.0.x, points.1.x, accuracy: tolerance,
+                               "\(context) x[\(index)]", file: file, line: line)
+                XCTAssertEqual(points.0.y, points.1.y, accuracy: tolerance,
+                               "\(context) y[\(index)]", file: file, line: line)
+            }
+        }
+    }
+
     func testPackedAndPaddedRows() throws {
         let detector = try QrcodeDetector()
         defer { detector.close() }
