@@ -134,6 +134,40 @@ static int bytes_per_pixel(zzt_qrcode_pixel_format_t format) {
     }
 }
 
+struct PixelView {
+    const unsigned char* pixels = nullptr;
+    int width = 0;
+    int height = 0;
+    size_t stride = 0;
+    size_t row_bytes = 0;
+    int origin_x = 0;
+    int origin_y = 0;
+};
+
+static bool validate_and_resolve_pixel_view(
+        const unsigned char* pixels, zzt_qrcode_pixel_format_t format, int width, int height,
+        int stride, zzt_qrcode_row_order_t order, PixelView& out_view, const char*& out_reason) {
+    auto invalid = [&](const char* reason) {
+        out_reason = reason;
+        return false;
+    };
+    if (!pixels) return invalid("null pixels pointer");
+    if (width <= 0 || height <= 0) return invalid("invalid dimensions");
+    const int bpp = bytes_per_pixel(format);
+    if (!bpp) return invalid("unsupported pixel format");
+    if (order != ZZT_QRCODE_ROW_ORDER_TOP_DOWN && order != ZZT_QRCODE_ROW_ORDER_BOTTOM_UP)
+        return invalid("invalid row order");
+    const uint64_t row = static_cast<uint64_t>(width) * bpp;
+    if (stride < 0 || (stride && static_cast<uint64_t>(stride) < row)) return invalid("invalid stride");
+    const uint64_t step = stride ? static_cast<uint64_t>(stride) : row;
+    // Check the last active byte and leave room for simpleocv allocation metadata.
+    if (step > SIZE_MAX || static_cast<uint64_t>(width) * height > SIZE_MAX - 16u ||
+        static_cast<uint64_t>(height - 1) * step > SIZE_MAX - row)
+        return invalid("pixel layout overflow");
+    out_view = {pixels, width, height, static_cast<size_t>(step), static_cast<size_t>(row)};
+    return true;
+}
+
 #if defined(_MSC_VER) || defined(__GNUC__) || defined(__clang__)
 #define ZZT_RESTRICT __restrict
 #else
@@ -601,23 +635,12 @@ static zzt_qrcode_error_t detect_and_decode_pixels_impl(
             return ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
         }
         *out_result = nullptr;
-        auto invalid = [&](const char* reason) {
+        PixelView view;
+        const char* reason = nullptr;
+        if (!validate_and_resolve_pixel_view(pixels, format, width, height, stride, order, view, reason)) {
             log_warn_pixels(fn, ZZT_QRCODE_ERROR_INVALID_ARGUMENT, reason, format, width, height, stride);
             return ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
-        };
-        if (!pixels) return invalid("null pixels pointer");
-        if (width <= 0 || height <= 0) return invalid("invalid dimensions");
-        const int bpp = bytes_per_pixel(format);
-        if (!bpp) return invalid("unsupported pixel format");
-        if (order != ZZT_QRCODE_ROW_ORDER_TOP_DOWN && order != ZZT_QRCODE_ROW_ORDER_BOTTOM_UP)
-            return invalid("invalid row order");
-        const uint64_t row = static_cast<uint64_t>(width) * bpp;
-        if (stride < 0 || (stride && static_cast<uint64_t>(stride) < row)) return invalid("invalid stride");
-        const uint64_t step = stride ? static_cast<uint64_t>(stride) : row;
-        // Check the last active byte and leave room for simpleocv allocation metadata.
-        if (step > SIZE_MAX || static_cast<uint64_t>(width) * height > SIZE_MAX - 16u ||
-            static_cast<uint64_t>(height - 1) * step > SIZE_MAX - row)
-            return invalid("pixel layout overflow");
+        }
         if (!detector_ptr) {
             log_warn(fn, ZZT_QRCODE_ERROR_INVALID_HANDLE, "invalid detector handle");
             return ZZT_QRCODE_ERROR_INVALID_HANDLE;
@@ -627,13 +650,13 @@ static zzt_qrcode_error_t detect_and_decode_pixels_impl(
         cv::Mat img;
         TimingGate prep_timing(ZZT_QRCODE_LOG_LEVEL_VERBOSE);
         const bool bottom_up = order == ZZT_QRCODE_ROW_ORDER_BOTTOM_UP;
-        if (!bottom_up && format == ZZT_QRCODE_PIXEL_GRAY && step == row) {
+        if (!bottom_up && format == ZZT_QRCODE_PIXEL_GRAY && view.stride == view.row_bytes) {
             // simpleocv's non-owning constructor takes void*. Gray input is read-only
             // throughout detectAndDecode and no view escapes this synchronous call.
-            img = cv::Mat(height, width, CV_8UC1, const_cast<unsigned char*>(pixels));
-        } else if (scratch.acquire(width, height, img)) {
-            if (bottom_up) prepare_gray_pixels<true>(pixels, format, width, height, size_t(step), img.data);
-            else prepare_gray_pixels<false>(pixels, format, width, height, size_t(step), img.data);
+            img = cv::Mat(view.height, view.width, CV_8UC1, const_cast<unsigned char*>(view.pixels));
+        } else if (scratch.acquire(view.width, view.height, img)) {
+            if (bottom_up) prepare_gray_pixels<true>(view.pixels, format, view.width, view.height, view.stride, img.data);
+            else prepare_gray_pixels<false>(view.pixels, format, view.width, view.height, view.stride, img.data);
         }
         if (prep_timing.enabled) {
             log_verbose([&] {
