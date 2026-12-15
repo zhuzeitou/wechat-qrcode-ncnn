@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "zzt_qrcode/qrcode.h"
+#include "qr_test_fixtures.h"
 #include "opencv2/wechat_qrcode.hpp"
 #include "detector/ssd_detector.hpp"
 #include "scale/super_scale.hpp"
@@ -107,29 +108,7 @@ size_t count_level(const std::vector<LogEvent> &events, int32_t level) {
     return count;
 }
 
-static const char *kQrV1Hello[21] = {
-    "#######..#.##.#######",
-    "#.....#.#...#.#.....#",
-    "#.###.#..#..#.#.###.#",
-    "#.###.#.......#.###.#",
-    "#.###.#.#..##.#.###.#",
-    "#.....#..#.#..#.....#",
-    "#######.#.#.#.#######",
-    ".....................",
-    "#.#.#.#..##.#...#..#.",
-    "##..##..##.#.#.#....#",
-    "####.#######.###.#...",
-    "####.#.#.#.###.#####.",
-    "..##.#####.#.###..#.#",
-    "........#.#...#...#.#",
-    "#######..##.#...#.#..",
-    "#.....#..##...#...###",
-    "#.###.#.##..#.#.#.#.#",
-    "#.###.#....#.#.#.#.#.",
-    "#.###.#.####.###..#.#",
-    "#.....#...####.###.##",
-    "#######.##.#.###..#.#",
-};
+using zzt::test_fixtures::kQrV1Hello;
 
 std::vector<unsigned char> render_qr_gray(int module_size, int quiet_zone, int *out_size) {
     constexpr int kDim = 21;
@@ -255,6 +234,41 @@ int test_mask0_normal() {
 
     EXPECT_EQ(zzt_qrcode_release_detector(detector), ZZT_QRCODE_OK, "release mask 0 detector");
     EXPECT_EQ(zzt_qrcode_remove_runtime_log_sink(sink_id), ZZT_QRCODE_OK, "remove mask 0 runtime sink");
+    return 0;
+}
+
+int test_mask1_ssd_fallback_roi() {
+    using namespace zzt::test_fixtures;
+    FailMaskGuard guard;
+    zzt_qrcode_test_set_model_init_fail_mask(1u);
+    auto detector = zzt_qrcode_create_detector();
+    EXPECT_TRUE(detector, "create fallback ROI detector");
+    constexpr int w = 640, h = 360;
+    constexpr auto gray = ZZT_QRCODE_PIXEL_GRAY;
+    std::vector<unsigned char> pixels(w * h, 255);
+    render_qr_onto_canvas(pixels, w, h, w, gray, kQrV1Hello, 21, 20, 20, 8, 4);
+    render_qr_onto_canvas(pixels, w, h, w, gray, kQrV2Test, 25, 340, 70, 8, 4);
+    const zzt_qrcode_region_t region{340, 70, 264, 264};
+    zzt_qrcode_result_h result = nullptr;
+    EXPECT_EQ(zzt_qrcode_detect_and_decode_pixels_roi(detector, pixels.data(), gray, w, h, 0,
+                                                      ZZT_QRCODE_ROW_ORDER_TOP_DOWN, &region, &result),
+              ZZT_QRCODE_OK, "fallback decode of region");
+    int n = 0;
+    EXPECT_EQ(zzt_qrcode_get_result_size(result, &n), ZZT_QRCODE_OK, "fallback count");
+    EXPECT_EQ(n, 1, "fallback isolates V2");
+    char text[32];
+    n = sizeof(text);
+    EXPECT_EQ(zzt_qrcode_get_result_text(result, 0, text, &n), ZZT_QRCODE_OK, "fallback text");
+    EXPECT_TRUE(!std::strcmp(text, "ZZT-QRCODE-V2-TEST-001"), "selected V2");
+    float points[8];
+    n = 8;
+    EXPECT_EQ(zzt_qrcode_get_result_points(result, 0, points, &n), ZZT_QRCODE_OK, "fallback points");
+    EXPECT_EQ(n, 8, "fallback includes alignment pattern");
+    const float expected[] = {400, 274, 400, 130, 544, 130, 520, 250};
+    for (int i = 0; i < n; ++i)
+        EXPECT_TRUE(points[i] >= expected[i] - 2 && points[i] <= expected[i] + 2, "full-image fallback coordinate");
+    zzt_qrcode_release_result(result);
+    zzt_qrcode_release_detector(detector);
     return 0;
 }
 
@@ -403,6 +417,7 @@ int main() {
     if (int rc = test_direct_model_init_and_bicubic()) return rc;
     if (int rc = test_mask0_normal()) return rc;
     if (int rc = test_mask1_ssd_fallback()) return rc;
+    if (int rc = test_mask1_ssd_fallback_roi()) return rc;
     if (int rc = test_mask2_sr_fallback()) return rc;
     if (int rc = test_mask3_both_fallback()) return rc;
     std::cout << "All model fallback tests passed.\n";

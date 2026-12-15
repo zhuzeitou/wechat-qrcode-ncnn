@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
@@ -1078,6 +1079,7 @@ struct ReentrantDecodeJob {
     int width = 0;
     int height = 0;
     int stride = 0;
+    const zzt_qrcode_region_t *region = nullptr;
     std::atomic<int> invocations{0};
     zzt_qrcode_error_t inner_error = ZZT_QRCODE_ERROR_INTERNAL;
     int inner_count = -1;
@@ -1089,7 +1091,9 @@ void ZZT_QRCODE_CALLBACK reentrant_decode_log(const zzt_qrcode_log_event_t *even
     ReentrantDecodeJob *job = static_cast<ReentrantDecodeJob *>(user_data);
     if (job->invocations.fetch_add(1) != 0) return;
     zzt_qrcode_result_h inner = nullptr;
-    job->inner_error = zzt_qrcode_detect_and_decode_pixels_ex(
+    job->inner_error = job->region ? zzt_qrcode_detect_and_decode_pixels_roi(
+            job->detector, job->pixels, job->format, job->width, job->height, job->stride,
+            ZZT_QRCODE_ROW_ORDER_BOTTOM_UP, job->region, &inner) : zzt_qrcode_detect_and_decode_pixels_ex(
             job->detector, job->pixels, job->format, job->width, job->height, job->stride,
             ZZT_QRCODE_ROW_ORDER_BOTTOM_UP, &inner);
     QrProbe probe;
@@ -1305,7 +1309,7 @@ int test_pixels_ex_row_order_and_reentrancy() {
 struct RoiTarget {
     int x, y;
     bool v2;
-    PixelRegion region;
+    zzt_qrcode_region_t region;
 };
 
 struct RoiCanvas {
@@ -1325,10 +1329,9 @@ struct RoiCanvas {
 };
 
 // Match by location as well as text: opposite corners have identical payloads.
-int verify_roi_targets(QrProbe &probe, const RoiCanvas &canvas, const PixelRegion &region,
+int verify_roi_targets(const QrProbe &probe, const RoiCanvas &canvas,
                        const std::vector<size_t> &indices, const QrProbe *reference) {
     EXPECT_EQ(probe.count, int(indices.size()), "ROI decoded count");
-    for (auto &points : probe.points) translate_region_points(points, region);
     for (size_t index : indices) {
         const auto &target = canvas.targets[index];
         auto locate = [&](const QrProbe &result) -> const std::vector<float> * {
@@ -1382,7 +1385,7 @@ int test_pixel_roi_evaluation() {
         EXPECT_EQ(zzt_qrcode_release_result(result), ZZT_QRCODE_OK, "release full-frame reference");
         std::vector<size_t> indices;
         for (size_t i = 0; i < canvas.targets.size(); ++i) indices.push_back(i);
-        EXPECT_EQ(verify_roi_targets(reference, canvas, {}, indices, nullptr), 0, "full canvas placements");
+        EXPECT_EQ(verify_roi_targets(reference, canvas, indices, nullptr), 0, "full canvas placements");
 
         auto layout = [&](zzt_qrcode_pixel_format_t format, int padding, zzt_qrcode_row_order_t order) {
             const int stride = padding ? canvas.width * bytes_per_pixel(format) + padding : 0;
@@ -1392,15 +1395,22 @@ int test_pixel_roi_evaluation() {
             if (coverage == Coverage::Guarded) EXPECT_TRUE(guard.create(pixels), "guard exact last row of ROI canvas");
             const auto *data = guard.data ? guard.data : pixels.data();
             const auto before = guard.data ? std::vector<unsigned char>{} : pixels;
-            auto check_view = [&](PixelRegion region, const std::vector<size_t> &targets) {
+            auto check_view = [&](zzt_qrcode_region_t region, const std::vector<size_t> &targets) {
                 zzt_qrcode_result_h view = nullptr;
-                EXPECT_EQ(detect_and_decode_pixel_region(detector, data, format, canvas.width, canvas.height,
+                EXPECT_EQ(zzt_qrcode_detect_and_decode_pixels_roi(detector, data, format, canvas.width, canvas.height,
                                                           stride, order, &region, &view),
                           ZZT_QRCODE_OK, "decode ROI");
                 QrProbe probe;
                 EXPECT_EQ(probe_qr_result(view, probe), 0, "read ROI result");
+                for (int i = 0; i < probe.count; ++i) {
+                    float again[8];
+                    int n = 8;
+                    EXPECT_EQ(zzt_qrcode_get_result_points(view, i, again, &n), ZZT_QRCODE_OK, "reread points");
+                    EXPECT_EQ(n, int(probe.points[i].size()), "stable point count");
+                    EXPECT_TRUE(!std::memcmp(again, probe.points[i].data(), n * sizeof(float)), "stable coordinates");
+                }
                 EXPECT_EQ(zzt_qrcode_release_result(view), ZZT_QRCODE_OK, "release ROI result");
-                return verify_roi_targets(probe, canvas, region, targets, &reference);
+                return verify_roi_targets(probe, canvas, targets, &reference);
             };
             for (auto index : indices)
                 EXPECT_EQ(check_view(canvas.targets[index].region, {index}), 0, "isolate QR in ROI");
@@ -1433,16 +1443,89 @@ int test_pixel_roi_evaluation() {
     EXPECT_EQ(exercise(pair, Coverage::Asymmetric), 0, "asymmetric mixed-version ROI");
     EXPECT_EQ(exercise(corners, Coverage::Guarded), 0, "read-only edge ROIs");
 
+    for (auto order : {top, bottom}) {
+        const auto pixels = single.render(gray, 7, order);
+        zzt_qrcode_result_h a = nullptr, b = nullptr;
+        EXPECT_EQ(zzt_qrcode_detect_and_decode_pixels_ex(detector, pixels.data(), gray, single.width, single.height,
+                                                         single.width + 7, order, &a), ZZT_QRCODE_OK, "pixels_ex");
+        EXPECT_EQ(zzt_qrcode_detect_and_decode_pixels_roi(detector, pixels.data(), gray, single.width, single.height,
+                                                          single.width + 7, order, nullptr, &b), ZZT_QRCODE_OK, "null region");
+        QrProbe full, implicit;
+        EXPECT_EQ(probe_qr_result(a, full), 0, "read pixels_ex");
+        EXPECT_EQ(probe_qr_result(b, implicit), 0, "read null region");
+        EXPECT_TRUE(full.count == 1 && full.texts == implicit.texts && full.points == implicit.points,
+                    "null region matches pixels_ex");
+        zzt_qrcode_release_result(a);
+        zzt_qrcode_release_result(b);
+    }
+
+    const auto shared = pair.render(gray, 0, bottom);
+    auto decode = [&](size_t index) {
+        zzt_qrcode_result_h result = nullptr;
+        EXPECT_EQ(zzt_qrcode_detect_and_decode_pixels_roi(detector, shared.data(), gray, pair.width, pair.height,
+                                                          0, bottom, &pair.targets[index].region, &result),
+                  ZZT_QRCODE_OK, "decode independent region");
+        QrProbe probe;
+        EXPECT_EQ(probe_qr_result(result, probe), 0, "read independent result");
+        zzt_qrcode_release_result(result);
+        return verify_roi_targets(probe, pair, {index}, nullptr);
+    };
+    int other = -1;
+    std::thread worker([&] { other = decode(1); });
+    const int first = decode(0);
+    worker.join();
+    EXPECT_TRUE(!first && !other, "concurrent region isolation");
+
+    ReentrantDecodeJob job;
+    job.detector = detector;
+    job.pixels = shared.data();
+    job.width = pair.width;
+    job.height = pair.height;
+    job.region = &pair.targets[1].region;
+    Capture logs;
+    auto sink = options(&logs, ZZT_QRCODE_LOG_LEVEL_VERBOSE);
+    zzt_qrcode_log_sink_id_t id = 0;
+    sink.callback = reentrant_decode_log;
+    sink.user_data = &job;
+    EXPECT_EQ(zzt_qrcode_add_runtime_log_sink(&sink, &id), ZZT_QRCODE_OK, "add ROI reentry");
+    const int outer = decode(0);
+    EXPECT_EQ(zzt_qrcode_remove_runtime_log_sink(id), ZZT_QRCODE_OK, "remove ROI reentry");
+    EXPECT_TRUE(!outer && job.inner_text_ok, "nested V2 did not overwrite outer V1");
+
+    sink = options(&logs, ZZT_QRCODE_LOG_LEVEL_VERBOSE);
+    EXPECT_EQ(zzt_qrcode_add_runtime_log_sink(&sink, &id), ZZT_QRCODE_OK, "capture ROI logs");
+    EXPECT_EQ(decode(1), 0, "logged region");
+    const zzt_qrcode_region_t empty{};
+    auto bad = reinterpret_cast<zzt_qrcode_result_h>(1);
+    EXPECT_EQ(zzt_qrcode_detect_and_decode_pixels_roi(detector, shared.data(), gray, pair.width, pair.height,
+                                                      0, bottom, &empty, &bad), ZZT_QRCODE_ERROR_INVALID_ARGUMENT,
+              "logged invalid region");
+    EXPECT_EQ(zzt_qrcode_remove_runtime_log_sink(id), ZZT_QRCODE_OK, "remove ROI log capture");
+    const char *op = "zzt_qrcode_detect_and_decode_pixels_roi";
+    const auto events = snapshot(logs);
+    EXPECT_EQ(count_events(events, ZZT_QRCODE_LOG_LEVEL_DEBUG, op), 1u, "one ROI completion");
+    EXPECT_EQ(count_events(events, ZZT_QRCODE_LOG_LEVEL_WARN, op), 1u, "one ROI warning");
+    EXPECT_TRUE(count_events(events, ZZT_QRCODE_LOG_LEVEL_VERBOSE, op) && saw(logs, "pixel conversion/prep duration:") &&
+                saw(logs, "roi=(380,250,225,215)"), "ROI preparation timing and bounds");
+    for (const auto *area : {&empty, &pair.targets[0].region}) {
+        bad = reinterpret_cast<zzt_qrcode_result_h>(1);
+        EXPECT_EQ(zzt_qrcode_detect_and_decode_pixels_roi(nullptr, shared.data(), gray, pair.width, pair.height,
+                                                          0, bottom, area, &bad),
+                  area == &empty ? ZZT_QRCODE_ERROR_INVALID_ARGUMENT : ZZT_QRCODE_ERROR_INVALID_HANDLE,
+                  "validate region before handle");
+        EXPECT_TRUE(!bad, "clear output on rejected call");
+    }
+
     const unsigned char pixel = 0;
-    auto invalid = [&](PixelRegion region, const unsigned char *data, zzt_qrcode_pixel_format_t format,
+    auto invalid = [&](zzt_qrcode_region_t region, const unsigned char *data, zzt_qrcode_pixel_format_t format,
                        zzt_qrcode_row_order_t order, int stride, int width = 320) {
         auto result = reinterpret_cast<zzt_qrcode_result_h>(1);
-        EXPECT_EQ(detect_and_decode_pixel_region(detector, data, format, width, 240, stride, order, &region, &result),
+        EXPECT_EQ(zzt_qrcode_detect_and_decode_pixels_roi(detector, data, format, width, 240, stride, order, &region, &result),
                   ZZT_QRCODE_ERROR_INVALID_ARGUMENT, "invalid ROI or pixel layout");
         EXPECT_TRUE(!result, "invalid ROI clears output");
         return 0;
     };
-    const PixelRegion invalid_regions[] = {
+    const zzt_qrcode_region_t invalid_regions[] = {
         {-1, 0, 1, 1}, {0, -1, 1, 1}, {0, 0, 0, 1}, {0, 0, 1, 0}, {0, 0, -1, 1}, {0, 0, 1, -1},
         {1, 0, 320, 1}, {0, 1, 1, 240}, {320, 0, 1, 1}, {0, 240, 1, 1},
         {INT_MAX, 0, 1, 1}, {1, 0, INT_MAX, 1}, {0, INT_MAX, 1, 1}, {0, 1, 1, INT_MAX},
@@ -1450,14 +1533,17 @@ int test_pixel_roi_evaluation() {
     };
     for (auto region : invalid_regions)
         EXPECT_EQ(invalid(region, &pixel, gray, top, 0), 0, "reject invalid region");
-    const PixelRegion unit{0, 0, 1, 1};
+    const zzt_qrcode_region_t unit{0, 0, 1, 1};
     EXPECT_EQ(invalid(unit, nullptr, gray, top, 0), 0, "null input");
     EXPECT_EQ(invalid(unit, &pixel, static_cast<zzt_qrcode_pixel_format_t>(99), top, 0), 0, "unknown format");
     EXPECT_EQ(invalid(unit, &pixel, gray, static_cast<zzt_qrcode_row_order_t>(2), 0), 0, "unknown row order");
     EXPECT_EQ(invalid(unit, &pixel, gray, top, -1), 0, "negative stride");
     EXPECT_EQ(invalid(unit, &pixel, rgba, top, 1279), 0, "stride shorter than parent row");
-    EXPECT_EQ(invalid(unit, &pixel, rgba, top, 0, INT_MAX), 0, "parent pitch exceeds int");
-    EXPECT_EQ(detect_and_decode_pixel_region(detector, &pixel, gray, 1, 1, 0, top, &unit, nullptr),
+#if SIZE_MAX == UINT32_MAX
+    EXPECT_EQ(invalid(unit, &pixel, rgba, top, 0, INT_MAX), 0, "parent pitch exceeds size_t");
+    EXPECT_EQ(invalid(unit, &pixel, gray, top, INT_MAX), 0, "parent span exceeds size_t");
+#endif
+    EXPECT_EQ(zzt_qrcode_detect_and_decode_pixels_roi(detector, &pixel, gray, 1, 1, 0, top, &unit, nullptr),
               ZZT_QRCODE_ERROR_INVALID_ARGUMENT, "null ROI output");
     EXPECT_EQ(zzt_qrcode_release_detector(detector), ZZT_QRCODE_OK, "release ROI evaluation detector");
     return 0;
