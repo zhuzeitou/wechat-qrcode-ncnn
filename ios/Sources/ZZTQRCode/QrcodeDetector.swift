@@ -62,21 +62,26 @@ public final class QrcodeDetector: @unchecked Sendable {
     }
 
     /// The pointer is borrowed only for this call. Stride is in bytes; zero means packed rows.
+    /// Region coordinates are in the full image and use the top-left origin.
     public func detectSync(pixels: UnsafeRawBufferPointer, format: QrcodePixelFormat,
-                           width: Int, height: Int, stride: Int = 0) throws -> [QrcodeResult] {
+                           width: Int, height: Int, stride: Int = 0,
+                           region: QrcodeRegion? = nil) throws -> [QrcodeResult] {
         let op = "QrcodeDetector.detectSync(pixels:)"
         let layout = try validatedLayout(format, width, height, stride, pixels.count, operation: op)
+        try validateRegion(region, layout: layout, operation: op)
         return try executor.runSync {
-            try decodePixels(pixels, layout: layout, operation: op)
+            try decodePixels(pixels, layout: layout, operation: op, region: region)
         }
     }
 
     public func detectSync(pixels: Data, format: QrcodePixelFormat,
-                           width: Int, height: Int, stride: Int = 0) throws -> [QrcodeResult] {
+                           width: Int, height: Int, stride: Int = 0,
+                           region: QrcodeRegion? = nil) throws -> [QrcodeResult] {
         let op = "QrcodeDetector.detectSync(pixels:)"
         let layout = try validatedLayout(format, width, height, stride, pixels.count, operation: op)
+        try validateRegion(region, layout: layout, operation: op)
         return try executor.runSync {
-            try decodePixelData(pixels, layout: layout, operation: op)
+            try decodePixelData(pixels, layout: layout, operation: op, region: region)
         }
     }
 
@@ -102,12 +107,14 @@ public final class QrcodeDetector: @unchecked Sendable {
 
     /// Data uses copy-on-write. Keep bytesNoCopy storage valid and unmodified until this call returns.
     public func detect(pixels: Data, format: QrcodePixelFormat,
-                       width: Int, height: Int, stride: Int = 0) async throws -> [QrcodeResult] {
+                       width: Int, height: Int, stride: Int = 0,
+                       region: QrcodeRegion? = nil) async throws -> [QrcodeResult] {
         try Task.checkCancellation()
         let op = "QrcodeDetector.detect(pixels:)"
         let layout = try validatedLayout(format, width, height, stride, pixels.count, operation: op)
+        try validateRegion(region, layout: layout, operation: op)
         return try await runAsync { cancelled in
-            try self.decodePixelData(pixels, layout: layout, operation: op, isCancelled: cancelled)
+            try self.decodePixelData(pixels, layout: layout, operation: op, isCancelled: cancelled, region: region)
         }
     }
 
@@ -131,6 +138,7 @@ public final class QrcodeDetector: @unchecked Sendable {
     }
 
     func execute(operation: String, isCancelled: () -> Bool = { false },
+                 originX: Int = 0, originY: Int = 0,
                  _ detect: (NativeDetectorHandle) throws -> NativeDetection) throws -> [QrcodeResult] {
         guard let handle = lifetime.tryAcquireLease() else {
             throw logRoute.diagnosed(.invalidHandle, operation: operation, message: "detector is closed")
@@ -142,7 +150,8 @@ public final class QrcodeDetector: @unchecked Sendable {
             if let result { _ = bridge.releaseResult(result) }
             throw CancellationError()
         }
-        return try ResultParser.parseAndRelease(status: status, result: result, bridge: bridge, logRoute: logRoute)
+        return try ResultParser.parseAndRelease(status: status, result: result, bridge: bridge, logRoute: logRoute,
+                                                originX: originX, originY: originY)
     }
 
     private func decode(_ data: Data, using handle: NativeDetectorHandle) -> NativeDetection {
@@ -154,23 +163,34 @@ public final class QrcodeDetector: @unchecked Sendable {
     }
 
     func decodePixelData(_ data: Data, layout: PixelLayout, operation: String,
-                         isCancelled: () -> Bool = { false }) throws -> [QrcodeResult] {
-        try data.withUnsafeBytes { try decodePixels($0, layout: layout, operation: operation, isCancelled: isCancelled) }
+                         isCancelled: () -> Bool = { false },
+                         originX: Int = 0, originY: Int = 0,
+                         region: QrcodeRegion? = nil) throws -> [QrcodeResult] {
+        try data.withUnsafeBytes {
+            try decodePixels($0, layout: layout, operation: operation, isCancelled: isCancelled,
+                             originX: originX, originY: originY, region: region)
+        }
     }
 
     private func decodePixels(_ pixels: UnsafeRawBufferPointer, layout: PixelLayout, operation: String,
-                              isCancelled: () -> Bool = { false }) throws -> [QrcodeResult] {
+                              isCancelled: () -> Bool = { false },
+                              originX: Int = 0, originY: Int = 0,
+                              region: QrcodeRegion? = nil) throws -> [QrcodeResult] {
         guard let base = pixels.bindMemory(to: UInt8.self).baseAddress else {
             throw logRoute.diagnosed(.invalidArgument, operation: operation,
                                       message: layoutError(layout.width, layout.height, layout.nativeStride, pixels.count))
         }
-        return try execute(operation: operation, isCancelled: isCancelled) { detectPixels(base, layout: layout, using: $0) }
+        return try execute(operation: operation, isCancelled: isCancelled, originX: originX, originY: originY) {
+            detectPixels(base, layout: layout, region: region, using: $0)
+        }
     }
 
     func detectPixels(_ pixels: UnsafePointer<UInt8>, layout: PixelLayout,
+                      region: QrcodeRegion? = nil,
                       using handle: NativeDetectorHandle) -> NativeDetection {
         bridge.detectAndDecodePixels(handle, pixels: pixels, format: layout.format, width: Int32(layout.width),
-                                     height: Int32(layout.height), stride: Int32(layout.nativeStride))
+                                     height: Int32(layout.height), stride: Int32(layout.nativeStride),
+                                     region: region)
     }
 
     func ensureOpen(operation: String) throws {
@@ -182,6 +202,15 @@ public final class QrcodeDetector: @unchecked Sendable {
         try ensureOpen(operation: operation)
         return try logRoute.adapting(operation, layoutError(width, height, stride, byteCount)) {
             try PixelLayout(format: format, width: width, height: height, stride: stride, byteCount: byteCount)
+        }
+    }
+
+    private func validateRegion(_ region: QrcodeRegion?, layout: PixelLayout, operation: String) throws {
+        guard let region else { return }
+        try logRoute.adapting(operation, "invalid roi (x=\(region.x), y=\(region.y), width=\(region.width), height=\(region.height))") {
+            guard region.fits(imageWidth: layout.width, imageHeight: layout.height) else {
+                throw QrcodeError.invalidArgument
+            }
         }
     }
 

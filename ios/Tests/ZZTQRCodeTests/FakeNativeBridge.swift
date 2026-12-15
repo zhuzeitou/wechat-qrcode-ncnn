@@ -70,6 +70,7 @@ internal final class FakeNativeBridge: NativeBridge, @unchecked Sendable {
     private var _invalidResultReleases = 0
     private var _invalidDetectorUses = 0
     private var _recordedInputs: [DetectionInput] = []
+    private var _lastRegion: QrcodeRegion?
 
     init(
         createStatus: Int32 = 0,
@@ -130,6 +131,7 @@ internal final class FakeNativeBridge: NativeBridge, @unchecked Sendable {
     var invalidResultReleases: Int { withLock { _invalidResultReleases } }
     var invalidDetectorUses: Int { withLock { _invalidDetectorUses } }
     var recordedInputs: [DetectionInput] { withLock { _recordedInputs } }
+    var lastRegion: QrcodeRegion? { withLock { _lastRegion } }
 
     func createDetector(logger: NativeLoggerHandle?, propagateToRuntime: Bool) -> (status: Int32, handle: NativeDetectorHandle?) {
         withLock { createOptions.append((logger, propagateToRuntime)) }
@@ -182,8 +184,10 @@ internal final class FakeNativeBridge: NativeBridge, @unchecked Sendable {
         format: QrcodePixelFormat,
         width: Int32,
         height: Int32,
-        stride: Int32
+        stride: Int32,
+        region: QrcodeRegion?
     ) -> (status: Int32, result: NativeResultHandle?) {
+        withLock { _lastRegion = region }
         let copiedBytes = copyPixelBytes(
             pixels: pixels,
             format: format,

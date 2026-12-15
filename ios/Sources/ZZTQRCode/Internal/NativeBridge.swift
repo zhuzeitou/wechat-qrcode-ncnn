@@ -19,7 +19,8 @@ protocol NativeBridge: Sendable {
                              length: Int32) -> NativeDetection
     func detectAndDecodePath(_ handle: NativeDetectorHandle, path: UnsafePointer<UInt8>) -> NativeDetection
     func detectAndDecodePixels(_ handle: NativeDetectorHandle, pixels: UnsafePointer<UInt8>,
-                               format: QrcodePixelFormat, width: Int32, height: Int32, stride: Int32) -> NativeDetection
+                               format: QrcodePixelFormat, width: Int32, height: Int32, stride: Int32,
+                               region: QrcodeRegion?) -> NativeDetection
     func releaseResult(_ handle: NativeResultHandle) -> Int32
     func getResultSize(_ handle: NativeResultHandle) -> (status: Int32, size: Int32)
     func getResultText(_ handle: NativeResultHandle, index: Int32,
@@ -31,6 +32,13 @@ protocol NativeBridge: Sendable {
 extension NativeBridge {
     func createDetector() -> (status: Int32, handle: NativeDetectorHandle?) {
         createDetector(logger: nil, propagateToRuntime: false)
+    }
+
+    func detectAndDecodePixels(_ handle: NativeDetectorHandle, pixels: UnsafePointer<UInt8>,
+                               format: QrcodePixelFormat, width: Int32, height: Int32,
+                               stride: Int32) -> NativeDetection {
+        detectAndDecodePixels(handle, pixels: pixels, format: format, width: width, height: height,
+                              stride: stride, region: nil)
     }
 }
 
@@ -71,7 +79,8 @@ struct DefaultNativeBridge: NativeBridge {
     }
 
     func detectAndDecodePixels(_ handle: NativeDetectorHandle, pixels: UnsafePointer<UInt8>,
-                               format: QrcodePixelFormat, width: Int32, height: Int32, stride: Int32) -> NativeDetection {
+                               format: QrcodePixelFormat, width: Int32, height: Int32, stride: Int32,
+                               region: QrcodeRegion?) -> NativeDetection {
         let nativeFormat: zzt_qrcode_pixel_format_t
         switch format {
         case .gray: nativeFormat = ZZT_QRCODE_PIXEL_GRAY
@@ -83,8 +92,18 @@ struct DefaultNativeBridge: NativeBridge {
         case .abgr: nativeFormat = ZZT_QRCODE_PIXEL_ABGR
         }
         var raw: OpaquePointer?
-        let status = zzt_qrcode_detect_and_decode_pixels(handle.rawValue, pixels, nativeFormat,
-                                                        width, height, stride, &raw)
+        let status: zzt_qrcode_error_t
+        if let region {
+            var cRegion = zzt_qrcode_region_t(x: Int32(clamping: region.x), y: Int32(clamping: region.y),
+                                              width: Int32(clamping: region.width),
+                                              height: Int32(clamping: region.height))
+            status = zzt_qrcode_detect_and_decode_pixels_roi(
+                handle.rawValue, pixels, nativeFormat, width, height, stride,
+                ZZT_QRCODE_ROW_ORDER_TOP_DOWN, &cRegion, &raw)
+        } else {
+            status = zzt_qrcode_detect_and_decode_pixels(handle.rawValue, pixels, nativeFormat,
+                                                         width, height, stride, &raw)
+        }
         return (Int32(status.rawValue), raw.map(NativeResultHandle.init))
     }
 

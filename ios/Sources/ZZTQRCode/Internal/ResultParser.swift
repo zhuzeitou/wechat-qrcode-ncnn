@@ -5,7 +5,8 @@ enum ResultParser {
 
     static func parseAndRelease(status: Int32, result: NativeResultHandle?,
                                 bridge: any NativeBridge,
-                                logRoute: ManagedLogRoute = ManagedLogRoute()) throws -> [QrcodeResult] {
+                                logRoute: ManagedLogRoute = ManagedLogRoute(),
+                                originX: Int = 0, originY: Int = 0) throws -> [QrcodeResult] {
         defer { if let result { _ = bridge.releaseResult(result) } }
         try check(status)
         guard let result else {
@@ -25,7 +26,8 @@ enum ResultParser {
 
         return try (0..<count.size).map { index in
             let text = try readText(result, index: index, bridge: bridge, logRoute: logRoute)
-            let points = try readPoints(result, index: index, bridge: bridge, logRoute: logRoute)
+            let points = try readPoints(result, index: index, bridge: bridge, logRoute: logRoute,
+                                        originX: originX, originY: originY)
             return QrcodeResult(text: text, resultPoints: points)
         }
     }
@@ -66,7 +68,8 @@ enum ResultParser {
 
     private static func readPoints(_ result: NativeResultHandle, index: Int32,
                                    bridge: any NativeBridge,
-                                   logRoute: ManagedLogRoute) throws -> [CGPoint] {
+                                   logRoute: ManagedLogRoute,
+                                   originX: Int, originY: Int) throws -> [CGPoint] {
         try readBuffer(
             emptyCount: 0,
             emptyValue: [],
@@ -77,7 +80,8 @@ enum ResultParser {
             query: { bridge.getResultPoints(result, index: index, buffer: $0, bufferSize: &$1) }
         ) { floats, written in
             stride(from: 0, to: written, by: 2).map {
-                CGPoint(x: CGFloat(floats[$0]), y: CGFloat(floats[$0 + 1]))
+                CGPoint(x: CGFloat(floats[$0]) + CGFloat(originX),
+                        y: CGFloat(floats[$0 + 1]) + CGFloat(originY))
             }
         }
     }

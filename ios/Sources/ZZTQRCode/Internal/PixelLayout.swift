@@ -47,4 +47,22 @@ struct PixelLayout: Sendable, Equatable {
         }
         return data
     }
+
+    func copyTightlyPacked(from source: UnsafeRawPointer, region: QrcodeRegion) throws -> (Data, PixelLayout) {
+        guard region.fits(imageWidth: width, imageHeight: height) else { throw QrcodeError.invalidArgument }
+        let packed = try PixelLayout(format: format, width: region.width, height: region.height)
+        let firstRow = source.advanced(by: region.y * effectiveStride)
+        if effectiveStride == rowBytes && region.x == 0 && region.width == width {
+            return (Data(bytes: firstRow, count: packed.tightlyPackedByteCount), packed)
+        }
+        let slot = firstRow.advanced(by: region.x * format.bytesPerPixel)
+        var data = Data(count: packed.tightlyPackedByteCount)
+        data.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
+            for y in 0..<packed.height {
+                bytes.baseAddress!.advanced(by: y * packed.rowBytes).copyMemory(
+                    from: slot.advanced(by: y * effectiveStride), byteCount: packed.rowBytes)
+            }
+        }
+        return (data, packed)
+    }
 }
