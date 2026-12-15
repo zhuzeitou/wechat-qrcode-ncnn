@@ -59,6 +59,14 @@ typedef enum {
     ZZT_QRCODE_ROW_ORDER_BOTTOM_UP = 1
 } zzt_qrcode_row_order_t;
 
+/** Half-open rectangle in full-image pixels, measured from the top left. */
+typedef struct {
+    int x;
+    int y;
+    int width;
+    int height;
+} zzt_qrcode_region_t;
+
 /**
  * Error code enum
  */
@@ -237,6 +245,24 @@ ZZT_QRCODE_API zzt_qrcode_error_t zzt_qrcode_detect_and_decode_pixels(zzt_qrcode
 ZZT_QRCODE_API zzt_qrcode_error_t zzt_qrcode_detect_and_decode_pixels_ex(
         zzt_qrcode_detector_h detector, const unsigned char *pixels, zzt_qrcode_pixel_format_t format,
         int width, int height, int stride, zzt_qrcode_row_order_t row_order, zzt_qrcode_result_h *out_result);
+
+/**
+ * Decode only pixels inside region, without expansion or full-image fallback.
+ * NULL region is equivalent to pixels_ex. Coordinates and returned localization
+ * points always use the full image's top-left origin, even for bottom-up rows.
+ * A region must be nonempty and entirely inside the image; otherwise returns
+ * ZZT_QRCODE_ERROR_INVALID_ARGUMENT and clears *out_result when supplied.
+ *
+ * Pass the full, read-only image and keep it unchanged until return. The caller
+ * guarantees its capacity: (height - 1) * effective_stride + width * bytes_per_pixel.
+ * Stride is nonnegative; zero means packed full-image rows. Last-row padding
+ * is optional. Release a successful result with zzt_qrcode_release_result,
+ * including an empty result (e.g. a region at most 20 pixels on either axis).
+ */
+ZZT_QRCODE_API zzt_qrcode_error_t zzt_qrcode_detect_and_decode_pixels_roi(
+        zzt_qrcode_detector_h detector, const unsigned char *pixels, zzt_qrcode_pixel_format_t format,
+        int width, int height, int stride, zzt_qrcode_row_order_t row_order,
+        const zzt_qrcode_region_t *region, zzt_qrcode_result_h *out_result);
 
 /**
  * Release the result list instance.
