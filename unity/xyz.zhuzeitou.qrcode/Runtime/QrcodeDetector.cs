@@ -564,15 +564,43 @@ namespace ZZT.QRCode
                 : DecodeColors(colors, texture.width, texture.height, RowOrder.BottomUp);
         }
 
-        private Task<QrcodeResults> DecodeColors(Color32[] colors, int width, int height, RowOrder order) =>
+        /// <summary>Call on the main thread. Borrows readable mip 0 and decodes only the requested region.</summary>
+        public QrcodeResults DetectAndDecodeSync(Texture2D texture, QrcodeRegion region)
+        {
+            if (!texture || !texture.isReadable || !region.Fits(texture.width, texture.height))
+                return QrcodeResults.FromErrorCode(QrcodeResults.ErrorCode.ErrorInvalidArgument);
+            var error = GetTextureData(texture, out var raw, out var colors, out var format);
+            if (error != QrcodeResults.ErrorCode.OK) return QrcodeResults.FromErrorCode(error);
+            return colors == null
+                ? DetectAndDecodeSync(raw, format, texture.width, texture.height, 0, RowOrder.BottomUp, region)
+                : DetectAndDecodeInternal(MemoryMarshal.AsBytes(colors.AsSpan()), format, texture.width,
+                    texture.height, 0, RowOrder.BottomUp, region);
+        }
+
+        /// <summary>Call on the main thread. Snapshots only the requested region before scheduling the decode.</summary>
+        public Task<QrcodeResults> DetectAndDecode(Texture2D texture, QrcodeRegion region)
+        {
+            if (!texture || !texture.isReadable || !region.Fits(texture.width, texture.height))
+                return Task.FromResult(QrcodeResults.FromErrorCode(QrcodeResults.ErrorCode.ErrorInvalidArgument));
+            var error = GetTextureData(texture, out var raw, out var colors, out var format);
+            if (error != QrcodeResults.ErrorCode.OK) return Task.FromResult(QrcodeResults.FromErrorCode(error));
+            return colors == null
+                ? DetectAndDecode(raw, format, texture.width, texture.height, region, 0, RowOrder.BottomUp,
+                    InputOwnership.Copy)
+                : DecodeColors(colors, texture.width, texture.height, RowOrder.BottomUp, region);
+        }
+
+        private Task<QrcodeResults> DecodeColors(Color32[] colors, int width, int height, RowOrder order,
+            QrcodeRegion? region = null, int originX = 0, int originY = 0) =>
             RunAsync(() => DetectAndDecodeInternal(MemoryMarshal.AsBytes(colors.AsSpan()), PixelFormat.RGBA,
-                width, height, 0, order));
+                width, height, 0, order, region, originX, originY));
 
         internal static bool ValidCameraSize(int width, int height) =>
             width > 0 && height > 0 && (long)width * height <= int.MaxValue / 4;
 
         private QrcodeResults.ErrorCode ReadCamera(IWebCamFrameSource source, Color32[] buffer,
-            out Color32[] pixels, out int width, out int height, out RowOrder order)
+            out Color32[] pixels, out int width, out int height, out RowOrder order,
+            QrcodeRegion? region = null)
         {
             pixels = null;
             width = height = 0;
@@ -580,7 +608,9 @@ namespace ZZT.QRCode
             if (source == null || !source.IsValid) return QrcodeResults.ErrorCode.ErrorInvalidArgument;
             width = source.Width;
             height = source.Height;
-            if (!ValidCameraSize(width, height) || (buffer != null && buffer.Length < width * height))
+            if (!ValidCameraSize(width, height) ||
+                (region.HasValue && !region.Value.Fits(width, height)) ||
+                (buffer != null && buffer.Length < width * height))
                 return QrcodeResults.ErrorCode.ErrorInvalidArgument;
             if (IsDisposed) return QrcodeResults.ErrorCode.ErrorInvalidHandle;
             try
@@ -607,6 +637,19 @@ namespace ZZT.QRCode
             return DetectAndDecodeInternal(MemoryMarshal.AsBytes(pixels.AsSpan(0, w * h)), PixelFormat.RGBA, w, h, 0, order);
         }
 
+        /// <summary>Read on the main thread and decode only the requested region.</summary>
+        public QrcodeResults DetectAndDecodeSync(WebCamTexture texture, QrcodeRegion region, Color32[] buffer = null) =>
+            DetectAndDecodeSync(new WebCamTextureSource(texture), region, buffer);
+
+        internal QrcodeResults DetectAndDecodeSync(IWebCamFrameSource source, QrcodeRegion region,
+            Color32[] buffer = null)
+        {
+            var error = ReadCamera(source, buffer, out var pixels, out int w, out int h, out var order, region);
+            if (error != QrcodeResults.ErrorCode.OK) return QrcodeResults.FromErrorCode(error);
+            return DetectAndDecodeInternal(MemoryMarshal.AsBytes(pixels.AsSpan(0, w * h)), PixelFormat.RGBA,
+                w, h, 0, order, region);
+        }
+
         /// <summary>Call on the main thread. The caller can reuse buffer immediately after return.</summary>
         public Task<QrcodeResults> DetectAndDecode(WebCamTexture texture, Color32[] buffer = null) =>
             DetectAndDecode(new WebCamTextureSource(texture), buffer);
@@ -617,6 +660,22 @@ namespace ZZT.QRCode
             if (error != QrcodeResults.ErrorCode.OK) return Task.FromResult(QrcodeResults.FromErrorCode(error));
             return buffer == null ? DecodeColors(pixels, w, h, order)
                 : DecodeSnapshot(MemoryMarshal.AsBytes(pixels.AsSpan(0, w * h)), w * 4, w * 4, h, w, PixelFormat.RGBA, order);
+        }
+
+        /// <summary>Read on the main thread and decode only the requested region. The caller can reuse
+        /// the supplied buffer immediately after return; without one the frame is owned by the task.</summary>
+        public Task<QrcodeResults> DetectAndDecode(WebCamTexture texture, QrcodeRegion region,
+            Color32[] buffer = null) => DetectAndDecode(new WebCamTextureSource(texture), region, buffer);
+
+        internal Task<QrcodeResults> DetectAndDecode(IWebCamFrameSource source, QrcodeRegion region,
+            Color32[] buffer = null)
+        {
+            var error = ReadCamera(source, buffer, out var pixels, out int w, out int h, out var order, region);
+            if (error != QrcodeResults.ErrorCode.OK) return Task.FromResult(QrcodeResults.FromErrorCode(error));
+            return buffer == null
+                ? DecodeColors(pixels, w, h, order, region)
+                : DecodeRegionSnapshot(MemoryMarshal.AsBytes(pixels.AsSpan(0, w * h)), PixelFormat.RGBA,
+                    w * 4, h, order, region);
         }
     }
 }

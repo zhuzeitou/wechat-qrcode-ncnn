@@ -417,6 +417,212 @@ namespace ZZT.QRCode.Tests
         }
 
         [Test]
+        public void NativeTextureRoiDecodesSupportedAndFallbackFormats()
+        {
+            using var detector = new QrcodeDetector();
+            const int width = 320;
+            const int height = 240;
+            const int offsetX = 24, offsetY = 20;
+            const int block = 116; // (21 + 2 * 4) * 4
+            var region = new QrcodeRegion(offsetX - 4, offsetY - 4, block + 8, block + 8);
+            byte[] bottomUp = RenderQrOnCanvas(QrV1Hello, Format.RGBA, width, height, offsetX, offsetY,
+                4, 4, true);
+            var reference = detector.DetectAndDecodeSync(bottomUp, Format.RGBA, width, height, 0,
+                RowOrder.BottomUp);
+            CheckQr(reference);
+            AssertPointsNormalizedTopDown(reference.Results[0].Points, 140f);
+
+            foreach (var format in new[] { TextureFormat.RGBA32, TextureFormat.RGB565 })
+            {
+                var texture = new Texture2D(width, height, format, false);
+                try
+                {
+                    texture.LoadRawTextureData(format == TextureFormat.RGB565
+                        ? PackRgbaToRgb565(bottomUp)
+                        : bottomUp);
+                    texture.Apply(false, false);
+                    byte[] before = texture.GetRawTextureData();
+
+                    var sync = detector.DetectAndDecodeSync(texture, region);
+                    CheckQr(sync);
+                    AssertPointsMatch(reference.Results[0].Points, sync.Results[0].Points, 2f);
+                    Assert.IsTrue(before.SequenceEqual(texture.GetRawTextureData()));
+
+                    var async = detector.DetectAndDecode(texture, region);
+                    UnityEngine.Object.DestroyImmediate(texture);
+                    var asyncResult = WaitResult(async);
+                    CheckQr(asyncResult);
+                    AssertPointsMatch(reference.Results[0].Points, asyncResult.Results[0].Points, 2f);
+                }
+                finally
+                {
+                    if (texture) UnityEngine.Object.DestroyImmediate(texture);
+                }
+            }
+        }
+
+        [Test]
+        public void RoiValidationRejectsBeforeReadingTexturesOrCameras()
+        {
+            var bridge = new FakeNativeBridge();
+            using var detector = new QrcodeDetector(bridge);
+            var texture = new Texture2D(4, 2, TextureFormat.RGBA32, false);
+            try
+            {
+                var invalid = new QrcodeRegion(3, 0, 2, 2);
+                var source = new FakeWebCamFrameSource { Width = 4, Height = 2, Frame = new Color32[8] };
+
+                Assert.AreEqual(Error.ErrorInvalidArgument, detector.DetectAndDecodeSync(texture, invalid).Error);
+                Assert.AreEqual(Error.ErrorInvalidArgument,
+                    WaitResult(detector.DetectAndDecode(texture, invalid)).Error);
+                Assert.AreEqual(Error.ErrorInvalidArgument, detector.DetectAndDecodeSync(source, invalid).Error);
+                Assert.AreEqual(Error.ErrorInvalidArgument,
+                    WaitResult(detector.DetectAndDecode(source, invalid)).Error);
+                Assert.AreEqual(0, source.GetPixels32CallCount);
+                Assert.AreEqual(0, bridge.DecodeCalls);
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(texture);
+            }
+
+            var unreadable = new Texture2D(4, 2, TextureFormat.RGBA32, false);
+            unreadable.Apply(false, true);
+            try
+            {
+                Assert.AreEqual(Error.ErrorInvalidArgument,
+                    detector.DetectAndDecodeSync(unreadable, new QrcodeRegion(0, 0, 2, 2)).Error);
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(unreadable);
+            }
+
+            var disposed = new QrcodeDetector(new FakeNativeBridge());
+            disposed.Dispose();
+            var aliveSource = new FakeWebCamFrameSource { Width = 4, Height = 2, Frame = new Color32[8] };
+            Assert.AreEqual(Error.ErrorInvalidHandle,
+                disposed.DetectAndDecodeSync(aliveSource, new QrcodeRegion(0, 0, 2, 2)).Error);
+            Assert.AreEqual(Error.ErrorInvalidHandle,
+                WaitResult(disposed.DetectAndDecode(aliveSource, new QrcodeRegion(0, 0, 2, 2))).Error);
+            Assert.AreEqual(0, aliveSource.GetPixels32CallCount);
+        }
+
+        [Test]
+        public void NativeWebCamRoiHonorsMirroringBufferReuseAndPublicOverloads()
+        {
+            using var detector = new QrcodeDetector();
+            const int width = 320;
+            const int height = 240;
+            const int offsetX = 24, offsetY = 20;
+            const int block = 116;
+            var region = new QrcodeRegion(offsetX - 4, offsetY - 4, block + 8, block + 8);
+            int count = checked(width * height);
+
+            var source = new FakeWebCamFrameSource
+            {
+                Width = width,
+                Height = height,
+                VideoVerticallyMirrored = false,
+                Frame = RenderQrColor32(QrV1Hello, width, height, offsetX, offsetY, 4, 4, true)
+            };
+            var reference = detector.DetectAndDecodeSync(source, new Color32[count]);
+            CheckQr(reference);
+
+            var sync = detector.DetectAndDecodeSync(source, region, new Color32[count]);
+            CheckQr(sync);
+            AssertPointsMatch(reference.Results[0].Points, sync.Results[0].Points, 2f);
+
+            source.VideoVerticallyMirrored = true;
+            source.Frame = RenderQrColor32(QrV1Hello, width, height, offsetX, offsetY, 4, 4, false);
+            var mirrorReference = detector.DetectAndDecodeSync(source, new Color32[count]);
+            CheckQr(mirrorReference);
+
+            var mirrorBuffer = new Color32[count];
+            var mirrorSync = detector.DetectAndDecodeSync(source, region, mirrorBuffer);
+            CheckQr(mirrorSync);
+            AssertPointsMatch(mirrorReference.Results[0].Points, mirrorSync.Results[0].Points, 2f);
+
+            var asyncBuffer = new Color32[count];
+            var asyncTask = detector.DetectAndDecode(source, region, asyncBuffer);
+            Array.Clear(asyncBuffer, 0, asyncBuffer.Length);
+            var asyncResult = WaitResult(asyncTask);
+            CheckQr(asyncResult);
+            AssertPointsMatch(mirrorReference.Results[0].Points, asyncResult.Results[0].Points, 2f);
+
+            var ownedResult = WaitResult(detector.DetectAndDecode(source, region));
+            CheckQr(ownedResult);
+            AssertPointsMatch(mirrorReference.Results[0].Points, ownedResult.Results[0].Points, 2f);
+
+            var camera = new WebCamTexture(width, height) { videoVerticallyMirrored = true };
+            try
+            {
+                camera.SetPixels32(source.Frame);
+                var cameraSync = detector.DetectAndDecodeSync(camera, region);
+                CheckQr(cameraSync);
+                AssertPointsMatch(mirrorReference.Results[0].Points, cameraSync.Results[0].Points, 2f);
+
+                var cameraAsync = detector.DetectAndDecode(camera, region, new Color32[count]);
+                CheckQr(WaitResult(cameraAsync));
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(camera);
+            }
+        }
+
+        [Test]
+        public void AsyncCameraRoiSnapshotsOnlyRegionBeforeReturn()
+        {
+            var bridge = new FakeNativeBridge { Size = 1, Text = "HELLO", Points = new float[6] };
+            using var detector = new QrcodeDetector(bridge);
+            const int width = 4;
+            const int height = 4;
+            var frame = new Color32[checked(width * height)];
+            for (int i = 0; i < frame.Length; i++)
+            {
+                frame[i] = new Color32((byte)i, (byte)i, (byte)i, 255);
+            }
+
+            var source = new FakeWebCamFrameSource
+            {
+                Width = width,
+                Height = height,
+                VideoVerticallyMirrored = false,
+                Frame = frame
+            };
+            var region = new QrcodeRegion(1, 1, 2, 2);
+            var buffer = new Color32[frame.Length];
+            var task = detector.DetectAndDecode(source, region, buffer);
+            Array.Clear(buffer, 0, buffer.Length);
+
+            CheckQr(WaitResult(task));
+            Assert.AreEqual(1, source.GetPixels32CallCount);
+            Assert.IsTrue(ReferenceEquals(buffer, source.LastBuffer));
+            Assert.AreEqual((int)RowOrder.BottomUp, bridge.LastRowOrder);
+            Assert.IsNull(bridge.LastRegion);
+            Assert.AreEqual(0, bridge.LastStride);
+
+            byte[] frameBytes = MemoryMarshal.AsBytes(frame.AsSpan()).ToArray();
+            var expected = new byte[checked(region.Width * region.Height * 4)];
+            int firstRow = height - region.Y - region.Height;
+            int rowBytes = region.Width * 4;
+            for (int y = 0; y < region.Height; y++)
+            {
+                Buffer.BlockCopy(frameBytes, (firstRow + y) * width * 4 + region.X * 4, expected, y * rowBytes,
+                    rowBytes);
+            }
+
+            Assert.IsTrue(expected.SequenceEqual(bridge.LastPixels));
+
+            var ownedResult = WaitResult(detector.DetectAndDecode(source, region));
+            CheckQr(ownedResult);
+            Assert.AreEqual(region, bridge.LastRegion);
+            Assert.AreEqual((int)RowOrder.BottomUp, bridge.LastRowOrder);
+            Assert.AreEqual(checked(width * height * 4), bridge.LastPixels.Length);
+        }
+
+        [Test]
         public void ResultParsingPreservesEmbeddedNullAndAllPointPairs()
         {
             var bridge = new FakeNativeBridge { Text = "A\0B你好\U0001F389" };
