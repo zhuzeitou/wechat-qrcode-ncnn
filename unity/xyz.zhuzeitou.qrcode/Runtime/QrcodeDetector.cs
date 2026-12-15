@@ -286,6 +286,14 @@ namespace ZZT.QRCode
                 : DetectAndDecodeInternal(snapshot.AsSpan(0, length), format, width, height, 0, rowOrder), snapshot);
         }
 
+        private Task<QrcodeResults> DecodeRegionSnapshot(ReadOnlySpan<byte> source, PixelFormat format, int step,
+            int height, RowOrder rowOrder, QrcodeRegion region)
+        {
+            byte[] snapshot = RentRegionSnapshot(source, format, height, step, rowOrder, region, out int length);
+            return RunAsync(() => DetectAndDecodeInternal(snapshot.AsSpan(0, length), format, region.Width,
+                region.Height, 0, rowOrder, region: null, originX: region.X, originY: region.Y), snapshot);
+        }
+
         internal static byte[] RentSnapshot(ReadOnlySpan<byte> source, int rowBytes, int step, int height, out int length)
         {
             length = checked(rowBytes * height);
@@ -295,6 +303,25 @@ namespace ZZT.QRCode
             else
                 for (int y = 0; y < height; y++)
                     source.Slice(y * step, rowBytes).CopyTo(snapshot.AsSpan(y * rowBytes, rowBytes));
+            return snapshot;
+        }
+
+        // Copies only the region rows, preserving row order so native can fuse the flip.
+        internal static byte[] RentRegionSnapshot(ReadOnlySpan<byte> source, PixelFormat format, int imageHeight,
+            int step, RowOrder rowOrder, QrcodeRegion region, out int length)
+        {
+            int bpp = GetBpp(format);
+            int roiRowBytes = checked(region.Width * bpp);
+            int columnOffset = checked(region.X * bpp);
+            length = checked(roiRowBytes * region.Height);
+            int firstRow = rowOrder == RowOrder.BottomUp
+                ? imageHeight - region.Y - region.Height
+                : region.Y;
+
+            byte[] snapshot = ArrayPool<byte>.Shared.Rent(length);
+            for (int y = 0; y < region.Height; y++)
+                source.Slice((firstRow + y) * step + columnOffset, roiRowBytes)
+                    .CopyTo(snapshot.AsSpan(y * roiRowBytes, roiRowBytes));
             return snapshot;
         }
 
@@ -404,6 +431,27 @@ namespace ZZT.QRCode
             return DecodeSnapshot(pixels, rowBytes, step, height, width, format, rowOrder);
         }
 
+        /// <summary>Decodes only the requested region asynchronously. Borrow keeps the array unchanged
+        /// until the task finishes; Copy snapshots only the region before returning.</summary>
+        public Task<QrcodeResults> DetectAndDecode(byte[] pixels, PixelFormat format, int width, int height,
+            int stride, QrcodeRegion region, InputOwnership ownership = InputOwnership.Borrow) =>
+            DetectAndDecode(pixels, format, width, height, stride, RowOrder.TopDown, region, ownership);
+
+        public Task<QrcodeResults> DetectAndDecode(byte[] pixels, PixelFormat format, int width, int height,
+            int stride, RowOrder rowOrder, QrcodeRegion region, InputOwnership ownership = InputOwnership.Borrow)
+        {
+            if (ownership == InputOwnership.Borrow)
+                return RunAsync(() => DetectAndDecodeSync(pixels, format, width, height, stride, rowOrder, region));
+            if (ownership != InputOwnership.Copy || pixels == null || !ValidOrder(rowOrder) ||
+                !ValidatePixelBuffer(pixels.Length, format, width, height, stride, out _, out int step) ||
+                !region.Fits(width, height))
+                return Task.FromResult(QrcodeResults.FromErrorCode(QrcodeResults.ErrorCode.ErrorInvalidArgument));
+            if (!TryGetLiveDetector(out _))
+                return Task.FromResult(QrcodeResults.FromErrorCode(QrcodeResults.ErrorCode.ErrorInvalidHandle));
+
+            return DecodeRegionSnapshot(pixels, format, step, height, rowOrder, region);
+        }
+
         // Only consume this view while its Unity owner is valid. Never capture the pointer in a Task.
         internal static unsafe ReadOnlySpan<byte> ReadPixels(NativeArray<byte> pixels)
         {
@@ -442,6 +490,29 @@ namespace ZZT.QRCode
             var bytes = ReadPixels(pixels);
             if (bytes.IsEmpty) return Task.FromResult(QrcodeResults.FromErrorCode(QrcodeResults.ErrorCode.ErrorInvalidArgument));
             return DecodeSnapshot(bytes, row, step, height, width, format, rowOrder);
+        }
+
+        /// <summary>Borrows the NativeArray in place or copies only the region before returning.
+        /// Only borrow persistent, worker-readable memory that stays valid until completion.</summary>
+        public Task<QrcodeResults> DetectAndDecode(NativeArray<byte> pixels, PixelFormat format, int width,
+            int height, QrcodeRegion region, int stride = 0, RowOrder rowOrder = RowOrder.TopDown,
+            InputOwnership ownership = InputOwnership.Copy)
+        {
+            if (!pixels.IsCreated || !ValidOrder(rowOrder) ||
+                !ValidatePixelBuffer(pixels.Length, format, width, height, stride, out _, out int step) ||
+                !region.Fits(width, height))
+                return Task.FromResult(QrcodeResults.FromErrorCode(QrcodeResults.ErrorCode.ErrorInvalidArgument));
+            if (IsDisposed)
+                return Task.FromResult(QrcodeResults.FromErrorCode(QrcodeResults.ErrorCode.ErrorInvalidHandle));
+            if (ownership == InputOwnership.Borrow)
+                return RunAsync(() => DetectAndDecodeSync(pixels, format, width, height, stride, rowOrder, region));
+            if (ownership != InputOwnership.Copy)
+                return Task.FromResult(QrcodeResults.FromErrorCode(QrcodeResults.ErrorCode.ErrorInvalidArgument));
+
+            var bytes = ReadPixels(pixels);
+            if (bytes.IsEmpty)
+                return Task.FromResult(QrcodeResults.FromErrorCode(QrcodeResults.ErrorCode.ErrorInvalidArgument));
+            return DecodeRegionSnapshot(bytes, format, step, height, rowOrder, region);
         }
 
         internal static bool IsTextureAccessError(Exception error) =>

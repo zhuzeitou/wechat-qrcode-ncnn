@@ -277,6 +277,146 @@ namespace ZZT.QRCode.Tests
         }
 
         [Test]
+        public void RoiCopySnapshotsOnlyRegionBytesAndPreservesRowOrder()
+        {
+            var bridge = new FakeNativeBridge();
+            using var detector = new QrcodeDetector(bridge);
+            var pixels = new byte[22]; // 4x4 Gray8 with a 6-byte stride.
+            for (int i = 0; i < pixels.Length; i++)
+            {
+                pixels[i] = (byte)i;
+            }
+
+            var topDown = detector.DetectAndDecode(pixels, Format.Gray, 4, 4, 6,
+                new QrcodeRegion(1, 1, 2, 2), Ownership.Copy);
+            Array.Clear(pixels, 0, pixels.Length);
+
+            Assert.AreEqual(Error.OK, WaitResult(topDown).Error);
+            Assert.IsTrue(new byte[] { 7, 8, 13, 14 }.SequenceEqual(bridge.LastPixels));
+            Assert.AreEqual(0, bridge.LastStride);
+            Assert.AreEqual((int)RowOrder.TopDown, bridge.LastRowOrder);
+            Assert.IsNull(bridge.LastRegion);
+            Assert.IsTrue(bridge.LastPixels.Length < 22);
+
+            for (int i = 0; i < pixels.Length; i++)
+            {
+                pixels[i] = (byte)i;
+            }
+
+            var bottomUp = detector.DetectAndDecode(pixels, Format.Gray, 4, 4, 6, RowOrder.BottomUp,
+                new QrcodeRegion(1, 0, 2, 2), Ownership.Copy);
+            Array.Clear(pixels, 0, pixels.Length);
+
+            Assert.AreEqual(Error.OK, WaitResult(bottomUp).Error);
+            Assert.IsTrue(new byte[] { 13, 14, 19, 20 }.SequenceEqual(bridge.LastPixels));
+            Assert.AreEqual((int)RowOrder.BottomUp, bridge.LastRowOrder);
+        }
+
+        [Test]
+        public void NativeRoiBorrowAndCopyMatchFullFrameCoordinates()
+        {
+            using var detector = new QrcodeDetector();
+            const int width = 640;
+            const int height = 480;
+            const int secondX = 360, secondY = 180;
+            var region = new QrcodeRegion(secondX - 8, secondY - 8, 264 + 16, 264 + 16);
+
+            foreach (bool bottomUp in new[] { false, true })
+            {
+                var order = bottomUp ? RowOrder.BottomUp : RowOrder.TopDown;
+                byte[] canvas = RenderQrPairOnCanvas(QrV1Hello, 24, 20, QrV2Test, secondX, secondY,
+                    Format.RGBA, width, height, 8, 4, bottomUp);
+                var reference = detector.DetectAndDecodeSync(canvas, Format.RGBA, width, height, 0, order);
+                var referenceV2 = FindByText(reference, "ZZT-QRCODE-V2-TEST-001");
+                Assert.IsNotNull(referenceV2);
+
+                var borrow = WaitResult(detector.DetectAndDecode(canvas, Format.RGBA, width, height, 0, order,
+                    region, Ownership.Borrow));
+                Assert.AreEqual(Error.OK, borrow.Error);
+                Assert.AreEqual(1, borrow.Results.Length);
+                AssertPointsMatch(referenceV2.Points, borrow.Results[0].Points, 2f);
+
+                var native = new NativeArray<byte>(canvas, Allocator.Persistent);
+                try
+                {
+                    var nativeBorrow = WaitResult(detector.DetectAndDecode(native, Format.RGBA, width, height,
+                        region, 0, order, Ownership.Borrow));
+                    Assert.AreEqual(Error.OK, nativeBorrow.Error);
+                    AssertPointsMatch(referenceV2.Points, nativeBorrow.Results[0].Points, 2f);
+
+                    var nativeCopy = detector.DetectAndDecode(native, Format.RGBA, width, height, region, 0,
+                        order, Ownership.Copy);
+                    for (int i = 0; i < native.Length; i++)
+                    {
+                        native[i] = 0;
+                    }
+
+                    var nativeCopyResult = WaitResult(nativeCopy);
+                    Assert.AreEqual(Error.OK, nativeCopyResult.Error);
+                    Assert.AreEqual("ZZT-QRCODE-V2-TEST-001", nativeCopyResult.Results[0].Text);
+                    AssertPointsMatch(referenceV2.Points, nativeCopyResult.Results[0].Points, 2f);
+                }
+                finally
+                {
+                    native.Dispose();
+                }
+
+                var copy = detector.DetectAndDecode(canvas, Format.RGBA, width, height, 0, order, region,
+                    Ownership.Copy);
+                Array.Clear(canvas, 0, canvas.Length);
+                var copyResult = WaitResult(copy);
+                Assert.AreEqual(Error.OK, copyResult.Error);
+                Assert.AreEqual(1, copyResult.Results.Length);
+                Assert.AreEqual("ZZT-QRCODE-V2-TEST-001", copyResult.Results[0].Text);
+                AssertPointsMatch(referenceV2.Points, copyResult.Results[0].Points, 2f);
+            }
+        }
+
+        [Test]
+        public void RoiCopyRejectsInvalidAndDisposedInputsBeforeSnapshot()
+        {
+            var bridge = new FakeNativeBridge();
+            var detector = new QrcodeDetector(bridge);
+            var pixels = new byte[4];
+            try
+            {
+                Assert.AreEqual(Error.ErrorInvalidArgument,
+                    WaitResult(detector.DetectAndDecode(pixels, Format.Gray, 2, 2, 0,
+                        new QrcodeRegion(3, 0, 1, 1), Ownership.Copy)).Error);
+                Assert.AreEqual(Error.ErrorInvalidArgument,
+                    WaitResult(detector.DetectAndDecode((byte[])null, Format.Gray, 2, 2, 0,
+                        new QrcodeRegion(0, 0, 1, 1), Ownership.Copy)).Error);
+                Assert.AreEqual(Error.ErrorInvalidArgument,
+                    WaitResult(detector.DetectAndDecode(pixels, Format.Gray, 2, 2, 0,
+                        new QrcodeRegion(0, 0, 1, 1), (Ownership)99)).Error);
+                Assert.AreEqual(0, bridge.DecodeCalls);
+
+                detector.Dispose();
+                Assert.AreEqual(Error.ErrorInvalidHandle,
+                    WaitResult(detector.DetectAndDecode(pixels, Format.Gray, 2, 2, 0,
+                        new QrcodeRegion(0, 0, 1, 1), Ownership.Copy)).Error);
+
+                var array = new NativeArray<byte>(pixels, Allocator.Persistent);
+                try
+                {
+                    Assert.AreEqual(Error.ErrorInvalidHandle,
+                        WaitResult(detector.DetectAndDecode(array, Format.Gray, 2, 2,
+                            new QrcodeRegion(0, 0, 1, 1), 0, RowOrder.TopDown, Ownership.Copy)).Error);
+                }
+                finally
+                {
+                    array.Dispose();
+                }
+
+                Assert.AreEqual(0, bridge.DecodeCalls);
+            }
+            finally
+            {
+                detector.Dispose();
+            }
+        }
+
+        [Test]
         public void ResultParsingPreservesEmbeddedNullAndAllPointPairs()
         {
             var bridge = new FakeNativeBridge { Text = "A\0B你好\U0001F389" };
