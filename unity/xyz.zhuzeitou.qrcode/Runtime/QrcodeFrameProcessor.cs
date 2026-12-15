@@ -69,6 +69,8 @@ namespace ZZT.QRCode
             internal PixelFormat Format;
             internal int Width, Height, Stride;
             internal RowOrder Order;
+            internal QrcodeRegion? Region;
+            internal int OriginX, OriginY;
             internal byte[] Bytes;
             internal NativeArray<byte> Native;
             internal Color32[] Colors;
@@ -79,11 +81,14 @@ namespace ZZT.QRCode
             internal QrcodeResults Decode(QrcodeDetector detector)
             {
                 if (Native.IsCreated)
-                    return detector.DetectAndDecodeSync(Native, Format, Width, Height, Stride, Order);
+                    return Region.HasValue
+                        ? detector.DetectAndDecodeSync(Native, Format, Width, Height, Stride, Order, Region.Value)
+                        : detector.DetectAndDecodeSync(Native, Format, Width, Height, Stride, Order);
                 ReadOnlySpan<byte> pixels = Colors != null
                     ? MemoryMarshal.AsBytes(Colors.AsSpan(0, Width * Height))
                     : SnapshotLength > 0 ? Bytes.AsSpan(0, SnapshotLength) : Bytes.AsSpan();
-                return detector.DetectAndDecodeInternal(pixels, Format, Width, Height, Stride, Order);
+                return detector.DetectAndDecodeInternal(pixels, Format, Width, Height, Stride, Order, Region,
+                    OriginX, OriginY);
             }
         }
 
@@ -182,12 +187,24 @@ namespace ZZT.QRCode
             int stride = 0, RowOrder rowOrder = RowOrder.TopDown, InputOwnership ownership = InputOwnership.Copy,
             Action onRelease = null) => SubmitPixels(null, pixels, format, width, height, stride, rowOrder, ownership, onRelease);
 
+        public QrcodeFrameSubmitResult Submit(byte[] pixels, PixelFormat format, int width, int height,
+            int stride, QrcodeRegion region, RowOrder rowOrder = RowOrder.TopDown,
+            InputOwnership ownership = InputOwnership.Borrow, Action onRelease = null) =>
+            SubmitPixels(pixels, default, format, width, height, stride, rowOrder, ownership, onRelease, region);
+
+        public QrcodeFrameSubmitResult Submit(NativeArray<byte> pixels, PixelFormat format, int width, int height,
+            QrcodeRegion region, int stride = 0, RowOrder rowOrder = RowOrder.TopDown,
+            InputOwnership ownership = InputOwnership.Copy, Action onRelease = null) =>
+            SubmitPixels(null, pixels, format, width, height, stride, rowOrder, ownership, onRelease, region);
+
         private QrcodeFrameSubmitResult SubmitPixels(byte[] bytes, NativeArray<byte> native, PixelFormat format,
-            int width, int height, int stride, RowOrder order, InputOwnership ownership, Action release)
+            int width, int height, int stride, RowOrder order, InputOwnership ownership, Action release,
+            QrcodeRegion? region = null)
         {
             int length = bytes?.Length ?? (native.IsCreated ? native.Length : 0);
             if (!ValidOrder(order) || (ownership != InputOwnership.Copy && ownership != InputOwnership.Borrow) ||
-                !ValidatePixelBuffer(length, format, width, height, stride, out int row, out int step)) return Reject();
+                !ValidatePixelBuffer(length, format, width, height, stride, out int row, out int step) ||
+                (region.HasValue && !region.Value.Fits(width, height))) return Reject();
             var status = Reserve();
             if (status != Accepted) return status;
             var frame = new Frame { Width = width, Height = height, Format = format, Order = order };
@@ -196,6 +213,7 @@ namespace ZZT.QRCode
                 frame.Bytes = bytes;
                 frame.Native = native;
                 frame.Stride = stride;
+                frame.Region = region;
                 frame.Release = release;
                 return Install(frame);
             }
@@ -203,16 +221,35 @@ namespace ZZT.QRCode
             {
                 ReadOnlySpan<byte> source = bytes == null ? ReadPixels(native) : bytes;
                 if (source.IsEmpty) return Cancel();
-                frame.Bytes = RentSnapshot(source, row, step, height, out frame.SnapshotLength);
+                if (region.HasValue)
+                {
+                    frame.Bytes = RentRegionSnapshot(source, format, height, step, order, region.Value,
+                        out frame.SnapshotLength);
+                    frame.Width = region.Value.Width;
+                    frame.Height = region.Value.Height;
+                    frame.Stride = 0;
+                    frame.OriginX = region.Value.X;
+                    frame.OriginY = region.Value.Y;
+                }
+                else
+                {
+                    frame.Bytes = RentSnapshot(source, row, step, height, out frame.SnapshotLength);
+                }
             }
             catch (Exception e) when (IsTextureAccessError(e)) { return Cancel(); }
             catch (OutOfMemoryException) { Cancel(); throw; }
             return Install(frame, release);
         }
 
-        public QrcodeFrameSubmitResult Submit(Texture2D texture)
+        public QrcodeFrameSubmitResult Submit(Texture2D texture) => SubmitTexture(texture, null);
+
+        public QrcodeFrameSubmitResult Submit(Texture2D texture, QrcodeRegion region) =>
+            SubmitTexture(texture, region);
+
+        private QrcodeFrameSubmitResult SubmitTexture(Texture2D texture, QrcodeRegion? region)
         {
-            if (!texture || !texture.isReadable) return Reject();
+            if (!texture || !texture.isReadable ||
+                (region.HasValue && !region.Value.Fits(texture.width, texture.height))) return Reject();
             var status = Reserve();
             if (status != Accepted) return status;
             var frame = new Frame { Order = RowOrder.BottomUp };
@@ -222,12 +259,25 @@ namespace ZZT.QRCode
                 if (error != QrcodeResults.ErrorCode.OK) return Cancel();
                 frame.Width = texture.width;
                 frame.Height = texture.height;
-                if (frame.Colors == null)
+                bool usesColors = frame.Colors != null;
+                ReadOnlySpan<byte> source = usesColors
+                    ? MemoryMarshal.AsBytes(frame.Colors.AsSpan())
+                    : ReadPixels(raw);
+                if (!ValidatePixelBuffer(source.Length, frame.Format, frame.Width, frame.Height, 0,
+                    out int row, out int step)) return Cancel();
+                if (region.HasValue)
                 {
-                    var pixels = ReadPixels(raw);
-                    if (!ValidatePixelBuffer(pixels.Length, frame.Format, frame.Width, frame.Height, 0,
-                        out int row, out int step)) return Cancel();
-                    frame.Bytes = RentSnapshot(pixels, row, step, frame.Height, out frame.SnapshotLength);
+                    frame.Bytes = RentRegionSnapshot(source, frame.Format, frame.Height, step,
+                        RowOrder.BottomUp, region.Value, out frame.SnapshotLength);
+                    frame.Colors = null;
+                    frame.Width = region.Value.Width;
+                    frame.Height = region.Value.Height;
+                    frame.OriginX = region.Value.X;
+                    frame.OriginY = region.Value.Y;
+                }
+                else if (!usesColors)
+                {
+                    frame.Bytes = RentSnapshot(source, row, step, frame.Height, out frame.SnapshotLength);
                 }
             }
             catch (Exception e) when (IsTextureAccessError(e)) { return Cancel(); }
@@ -238,11 +288,19 @@ namespace ZZT.QRCode
         public QrcodeFrameSubmitResult Submit(WebCamTexture texture) => SubmitCamera(new WebCamTextureSource(texture));
         internal QrcodeFrameSubmitResult Submit(IWebCamFrameSource source) => source == null ? Reject() : SubmitCamera(source);
 
-        private QrcodeFrameSubmitResult SubmitCamera<T>(T source) where T : IWebCamFrameSource
+        public QrcodeFrameSubmitResult Submit(WebCamTexture texture, QrcodeRegion region) =>
+            SubmitCamera(new WebCamTextureSource(texture), region);
+
+        internal QrcodeFrameSubmitResult Submit(IWebCamFrameSource source, QrcodeRegion region) =>
+            source == null ? Reject() : SubmitCamera(source, region);
+
+        private QrcodeFrameSubmitResult SubmitCamera<T>(T source, QrcodeRegion? region = null)
+            where T : IWebCamFrameSource
         {
             if (!source.IsValid) return Reject();
             int width = source.Width, height = source.Height;
-            if (!ValidCameraSize(width, height)) return Reject();
+            if (!ValidCameraSize(width, height) ||
+                (region.HasValue && !region.Value.Fits(width, height))) return Reject();
             if (_skipUnchanged && !source.DidUpdateThisFrame) return Reject(DroppedUnchanged);
             var status = Reserve();
             if (status != Accepted) return status;
@@ -264,7 +322,14 @@ namespace ZZT.QRCode
                     _secondSpare = null;
                 }
             }
-            var frame = new Frame { Width = width, Height = height, Format = PixelFormat.RGBA, Camera = true };
+            var frame = new Frame
+            {
+                Width = width,
+                Height = height,
+                Format = PixelFormat.RGBA,
+                Camera = true,
+                Region = region
+            };
             try
             {
                 int count = width * height;

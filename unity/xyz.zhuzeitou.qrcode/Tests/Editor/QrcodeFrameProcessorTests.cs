@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -51,6 +52,17 @@ namespace ZZT.QRCode.Tests
 
         private static FakeNativeBridge HelloBridge() =>
             new FakeNativeBridge { Size = 1, Text = "HELLO", Points = new float[6] };
+
+        private static void AssertPointsMatch(QrcodeResults.ResultPoint[] expected,
+            QrcodeResults.ResultPoint[] actual, float tolerance)
+        {
+            Assert.AreEqual(expected.Length, actual.Length);
+            for (int i = 0; i < expected.Length; i++)
+            {
+                Assert.IsTrue(Math.Abs(expected[i].X - actual[i].X) <= tolerance, $"Point {i} X differs.");
+                Assert.IsTrue(Math.Abs(expected[i].Y - actual[i].Y) <= tolerance, $"Point {i} Y differs.");
+            }
+        }
 
         [Test]
         public void OptionsRejectInvalidMaxFpsAndStatsStartAtZero()
@@ -674,6 +686,274 @@ namespace ZZT.QRCode.Tests
             processor.Dispose();
             Assert.IsFalse(detector.IsDisposed, "The processor must not dispose the borrowed detector.");
             CheckQr(detector.DetectAndDecodeSync(RenderQrPixels(QrV1Hello, Format.Gray), Format.Gray, 232, 232, 0));
+        }
+
+        [Test]
+        public void RoiRejectionsAndDropsDoNotCopyOrRelease()
+        {
+            var bridge = HelloBridge();
+            using var detector = new QrcodeDetector(bridge);
+            var scheduler = new QueuedScheduler();
+            var collector = new ResultCollector();
+            using var processor = Create(detector, new QrcodeFrameProcessorOptions
+            {
+                SkipUnchangedWebCamFrames = false
+            }, collector.Callback, scheduler);
+
+            var invalid = new QrcodeRegion(3, 0, 2, 2);
+            int released = 0;
+            byte[] pixels = new byte[4];
+            Assert.AreEqual(QrcodeFrameSubmitResult.RejectedInvalidArgument, processor.Submit(
+                pixels, Format.Gray, 2, 2, 0, invalid, RowOrder.TopDown, Ownership.Borrow, () => released++));
+            Assert.AreEqual(0, released);
+
+            var source = new FakeWebCamFrameSource { Width = 2, Height = 2, Frame = new Color32[4] };
+            Assert.AreEqual(QrcodeFrameSubmitResult.RejectedInvalidArgument, processor.Submit(source, invalid));
+            Assert.AreEqual(0, source.GetPixels32CallCount);
+
+            var array = new NativeArray<byte>(pixels, Allocator.Persistent);
+            try
+            {
+                Assert.AreEqual(QrcodeFrameSubmitResult.RejectedInvalidArgument,
+                    processor.Submit(array, Format.Gray, 2, 2, invalid));
+            }
+            finally
+            {
+                array.Dispose();
+            }
+
+            var texture = new Texture2D(2, 2, TextureFormat.RGBA32, false);
+            try
+            {
+                Assert.AreEqual(QrcodeFrameSubmitResult.RejectedInvalidArgument, processor.Submit(texture, invalid));
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(texture);
+            }
+
+            Assert.AreEqual(0, bridge.DecodeCalls);
+            Assert.AreEqual(0, scheduler.PendingCount);
+            var stats = processor.GetStats();
+            Assert.AreEqual(4L, stats.SubmittedFrames);
+            Assert.AreEqual(0L, stats.DroppedFrames);
+
+            using var entered = new ManualResetEventSlim(false);
+            using var release = new ManualResetEventSlim(false);
+            var busyBridge = HelloBridge();
+            busyBridge.OnDecode = () =>
+            {
+                entered.Set();
+                release.Wait(EventTimeout);
+            };
+            using var busyDetector = new QrcodeDetector(busyBridge);
+            var busyScheduler = new QueuedScheduler();
+            using var busyProcessor = Create(busyDetector, new QrcodeFrameProcessorOptions(), _ => { },
+                busyScheduler);
+            int busyReleased = 0;
+            var busyPixels = new byte[16];
+            var busyRegion = new QrcodeRegion(0, 0, 2, 2);
+            Assert.AreEqual(QrcodeFrameSubmitResult.Accepted, busyProcessor.Submit(
+                busyPixels, Format.Gray, 4, 4, 0, busyRegion, RowOrder.TopDown, Ownership.Borrow,
+                () => busyReleased++));
+            var worker = busyScheduler.StartNext();
+            Assert.IsTrue(entered.Wait(EventTimeout));
+            Assert.AreEqual(QrcodeFrameSubmitResult.DroppedBusy, busyProcessor.Submit(
+                busyPixels, Format.Gray, 4, 4, 0, busyRegion, RowOrder.TopDown, Ownership.Copy,
+                () => busyReleased++));
+            Assert.AreEqual(0, busyReleased);
+            release.Set();
+            busyScheduler.Join(worker);
+            busyScheduler.RunAll();
+            Assert.AreEqual(1, busyReleased);
+
+            var clock = new FakeClock();
+            var throttleBridge = HelloBridge();
+            using var throttleDetector = new QrcodeDetector(throttleBridge);
+            var throttleScheduler = new QueuedScheduler();
+            using var throttleProcessor = Create(throttleDetector, new QrcodeFrameProcessorOptions
+            {
+                MaxFps = 10.0
+            }, _ => { }, throttleScheduler, () => clock.Now);
+            int throttleReleased = 0;
+            Assert.AreEqual(QrcodeFrameSubmitResult.Accepted, throttleProcessor.Submit(
+                busyPixels, Format.Gray, 4, 4, 0, busyRegion, RowOrder.TopDown, Ownership.Borrow, () => { }));
+            throttleScheduler.RunAll();
+            clock.Now = 99_999L;
+            Assert.AreEqual(QrcodeFrameSubmitResult.DroppedThrottled, throttleProcessor.Submit(
+                busyPixels, Format.Gray, 4, 4, 0, busyRegion, RowOrder.TopDown, Ownership.Copy,
+                () => throttleReleased++));
+            Assert.AreEqual(0, throttleReleased);
+
+            throttleProcessor.Dispose();
+            int closedReleased = 0;
+            Assert.AreEqual(QrcodeFrameSubmitResult.DroppedClosed, throttleProcessor.Submit(
+                busyPixels, Format.Gray, 4, 4, 0, busyRegion, RowOrder.TopDown, Ownership.Copy,
+                () => closedReleased++));
+            Assert.AreEqual(0, closedReleased);
+        }
+
+        [Test]
+        public void RoiCopySnapshotsOnlyRegionBytesAndReleaseContracts()
+        {
+            var bridge = HelloBridge();
+            using var detector = new QrcodeDetector(bridge);
+            var scheduler = new QueuedScheduler();
+            var collector = new ResultCollector();
+            using var processor = Create(detector, new QrcodeFrameProcessorOptions(), collector.Callback, scheduler);
+
+            var pixels = new byte[22]; // 4x4 Gray8 with a 6-byte stride.
+            for (int i = 0; i < pixels.Length; i++)
+            {
+                pixels[i] = (byte)i;
+            }
+
+            var region = new QrcodeRegion(1, 1, 2, 2);
+            int copyReleased = 0;
+            Assert.AreEqual(QrcodeFrameSubmitResult.Accepted, processor.Submit(
+                pixels, Format.Gray, 4, 4, 6, region, RowOrder.TopDown, Ownership.Copy, () => copyReleased++));
+            Assert.AreEqual(1, copyReleased, "Copy must release the caller buffer immediately.");
+            Array.Clear(pixels, 0, pixels.Length);
+            scheduler.RunAll();
+
+            CheckQr(collector[0]);
+            Assert.IsTrue(new byte[] { 7, 8, 13, 14 }.SequenceEqual(bridge.LastPixels));
+            Assert.AreEqual(0, bridge.LastStride);
+
+            int borrowReleased = 0;
+            Assert.AreEqual(QrcodeFrameSubmitResult.Accepted, processor.Submit(
+                pixels, Format.Gray, 4, 4, 6, region, RowOrder.TopDown, Ownership.Borrow,
+                () => borrowReleased++));
+            Assert.AreEqual(0, borrowReleased);
+            scheduler.RunAll();
+            Assert.AreEqual(1, borrowReleased);
+            Assert.AreEqual(2, collector.Count);
+        }
+
+        [Test]
+        public void KeepLatestSwitchesRoiAndDecodesTheLatestRealNativeFrame()
+        {
+            using var detector = new QrcodeDetector();
+            var scheduler = new QueuedScheduler();
+            var collector = new ResultCollector();
+            using var processor = Create(detector, new QrcodeFrameProcessorOptions
+            {
+                BackpressureStrategy = QrcodeFrameBackpressureStrategy.KeepLatest
+            }, collector.Callback, scheduler);
+
+            const int width = 640;
+            const int height = 480;
+            byte[] canvas = RenderQrPairOnCanvas(QrV1Hello, 24, 20, QrV2Test, 360, 180, Format.RGBA,
+                width, height, 8, 4, false);
+            var first = new QrcodeRegion(16, 12, 248, 248);
+            var replaced = new QrcodeRegion(0, 0, 64, 64);
+            var latest = new QrcodeRegion(352, 172, 280, 280);
+
+            Assert.AreEqual(QrcodeFrameSubmitResult.Accepted, processor.Submit(
+                canvas, Format.RGBA, width, height, 0, first, RowOrder.TopDown, Ownership.Copy));
+            Assert.AreEqual(QrcodeFrameSubmitResult.Accepted, processor.Submit(
+                canvas, Format.RGBA, width, height, 0, replaced, RowOrder.TopDown, Ownership.Copy));
+            Assert.AreEqual(QrcodeFrameSubmitResult.Accepted, processor.Submit(
+                canvas, Format.RGBA, width, height, 0, latest, RowOrder.TopDown, Ownership.Copy));
+
+            var stats = processor.GetStats();
+            Assert.AreEqual(1L, stats.ReplacedFrames);
+            Assert.AreEqual(0L, stats.DroppedFrames);
+
+            scheduler.RunAll();
+            Assert.AreEqual(2, collector.Count);
+            Assert.AreEqual(Error.OK, collector[0].Error);
+            Assert.AreEqual("HELLO", collector[0].Results[0].Text);
+            Assert.AreEqual(Error.OK, collector[1].Error);
+            Assert.AreEqual("ZZT-QRCODE-V2-TEST-001", collector[1].Results[0].Text);
+            foreach (var point in collector[1].Results[0].Points)
+            {
+                Assert.IsTrue(point.X >= 340f && point.Y >= 160f,
+                    $"Point {point} is not in full-frame coordinates.");
+            }
+        }
+
+        [Test]
+        public void TextureAndCameraRoiSubmissionsDecodeFullFrameCoordinates()
+        {
+            using var detector = new QrcodeDetector();
+            var scheduler = new QueuedScheduler();
+            var collector = new ResultCollector();
+            using var processor = Create(detector, new QrcodeFrameProcessorOptions
+            {
+                SkipUnchangedWebCamFrames = false
+            }, collector.Callback, scheduler);
+
+            const int width = 320;
+            const int height = 240;
+            const int offsetX = 24, offsetY = 20, block = 116;
+            var region = new QrcodeRegion(offsetX - 4, offsetY - 4, block + 8, block + 8);
+            byte[] bottomUp = RenderQrOnCanvas(QrV1Hello, Format.RGBA, width, height, offsetX, offsetY,
+                4, 4, true);
+            var reference = detector.DetectAndDecodeSync(bottomUp, Format.RGBA, width, height, 0,
+                RowOrder.BottomUp);
+            CheckQr(reference);
+
+            var texture = new Texture2D(width, height, TextureFormat.RGBA32, false);
+            try
+            {
+                texture.LoadRawTextureData(bottomUp);
+                texture.Apply(false, false);
+                byte[] before = texture.GetRawTextureData();
+                Assert.AreEqual(QrcodeFrameSubmitResult.Accepted, processor.Submit(texture, region));
+                scheduler.RunAll();
+                Assert.AreEqual(1, collector.Count);
+                CheckQr(collector[0]);
+                AssertPointsMatch(reference.Results[0].Points, collector[0].Results[0].Points, 2f);
+                Assert.IsTrue(before.SequenceEqual(texture.GetRawTextureData()));
+
+                Assert.AreEqual(QrcodeFrameSubmitResult.Accepted, processor.Submit(texture, region));
+                scheduler.RunAll();
+                Assert.AreEqual(2, collector.Count);
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(texture);
+            }
+
+            var source = new FakeWebCamFrameSource
+            {
+                Width = width,
+                Height = height,
+                VideoVerticallyMirrored = false,
+                Frame = RenderQrColor32(QrV1Hello, width, height, offsetX, offsetY, 4, 4, true)
+            };
+            Assert.AreEqual(QrcodeFrameSubmitResult.Accepted, processor.Submit(source, region));
+            scheduler.RunAll();
+            Assert.AreEqual(3, collector.Count);
+            CheckQr(collector[2]);
+            var firstBuffer = source.LastBuffer;
+
+            Assert.AreEqual(QrcodeFrameSubmitResult.Accepted, processor.Submit(source, region));
+            scheduler.RunAll();
+            Assert.AreEqual(4, collector.Count);
+            Assert.IsTrue(ReferenceEquals(firstBuffer, source.LastBuffer), "The camera buffer was not recycled.");
+
+            source.VideoVerticallyMirrored = true;
+            source.Frame = RenderQrColor32(QrV1Hello, width, height, offsetX, offsetY, 4, 4, false);
+            Assert.AreEqual(QrcodeFrameSubmitResult.Accepted, processor.Submit(source, region));
+            scheduler.RunAll();
+            Assert.AreEqual(5, collector.Count);
+            CheckQr(collector[4]);
+
+            var camera = new WebCamTexture(width, height) { videoVerticallyMirrored = true };
+            try
+            {
+                camera.SetPixels32(source.Frame);
+                Assert.AreEqual(QrcodeFrameSubmitResult.Accepted, processor.Submit(camera, region));
+                scheduler.RunAll();
+                Assert.AreEqual(6, collector.Count);
+                CheckQr(collector[5]);
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(camera);
+            }
         }
 
         private sealed class ResultCollector

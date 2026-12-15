@@ -740,6 +740,24 @@ Only borrow persistent, worker-readable memory across an asynchronous call.
 Pass `RowOrder.BottomUp` for raw Unity texture data. The wrapper and native
 plugin must be updated together.
 
+To scan part of a frame, pass a `QrcodeRegion` in full-image top-left pixels.
+Regions exclude the right and bottom edges; empty or out-of-bounds rectangles
+are rejected rather than clipped, so leave quiet space around the code.
+Returned points remain in full-image coordinates. `Copy` snapshots only the
+region; `Borrow` keeps the full frame and passes the region to native.
+
+```csharp
+var region = new QrcodeRegion(640, 220, 640, 640);
+var results = detector.DetectAndDecodeSync(texture, region);
+var task = detector.DetectAndDecode(cameraBytes, QrcodeDetector.PixelFormat.Gray,
+    width, height, stride, region);
+```
+
+For a live processor, call `frames.Submit(webCam, region)`.
+`WebCamTexture` still uploads the full frame to `GetPixels32`; the region
+limits native decoding only. ROI camera submissions follow the same release
+and drop rules below.
+
 For a live camera, retain one processor and call `frames.Submit(webCam)`
 from `Update`. Create it on the Unity main thread:
 
