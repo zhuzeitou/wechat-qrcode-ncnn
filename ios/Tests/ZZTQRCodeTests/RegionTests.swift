@@ -157,6 +157,42 @@ final class RegionTests: XCTestCase {
         assertPointsMatch(try XCTUnwrap(roi.first), reference, tolerance: 8, context: "async V2 ROI")
     }
 
+    func testSnapshotRegionOriginTranslationWithoutDoubleOffset() async throws {
+        let detector = try QrcodeDetector()
+        defer { detector.close() }
+        let canvas = TestFixtures.renderMultiQrCanvas()
+        let full = try detector.detectSync(pixels: canvas.data, format: .gray,
+                                           width: canvas.width, height: canvas.height,
+                                           stride: canvas.stride)
+        let fullV2 = try XCTUnwrap(full.first { $0.text == "ZZT-QRCODE-V2-TEST-001" })
+        let layout = try PixelLayout(format: .gray, width: canvas.width, height: canvas.height,
+                                     stride: canvas.stride)
+        let (cropped, croppedLayout) = try canvas.data.withUnsafeBytes { raw in
+            try layout.copyTightlyPacked(from: raw.baseAddress!, region: v2Box)
+        }
+        let snapshot = QrcodePixelSnapshot(data: cropped, layout: croppedLayout,
+                                           originX: v2Box.x, originY: v2Box.y)
+        XCTAssertEqual(snapshot.width, v2Box.width)
+        XCTAssertEqual(snapshot.height, v2Box.height)
+        XCTAssertEqual(snapshot.originX, v2Box.x)
+        XCTAssertEqual(snapshot.originY, v2Box.y)
+
+        let sync = try detector.detectSync(snapshot: snapshot)
+        XCTAssertEqual(sync.map(\.text), ["ZZT-QRCODE-V2-TEST-001"])
+        assertPointsMatch(try XCTUnwrap(sync.first), fullV2, tolerance: 8, context: "sync snapshot ROI")
+        let async = try await detector.detect(snapshot: snapshot)
+        XCTAssertEqual(async, sync)
+        let topLeft = try XCTUnwrap(sync.first?.topLeft)
+        XCTAssertEqual(topLeft.x, 710, accuracy: 16)
+        XCTAssertEqual(topLeft.y, 240, accuracy: 16)
+
+        let fullSnapshot = QrcodePixelSnapshot(data: canvas.data, layout: layout)
+        XCTAssertEqual(fullSnapshot.originX, 0)
+        XCTAssertEqual(fullSnapshot.originY, 0)
+        let fullSnapshotResults = try detector.detectSync(snapshot: fullSnapshot)
+        XCTAssertEqual(Set(fullSnapshotResults.map(\.text)), Set(full.map(\.text)))
+    }
+
     func testInvalidRegionRejectedBeforeNativeCall() throws {
         let bridge = FakeNativeBridge(rows: [.init(text: "UNUSED")])
         let detector = try QrcodeDetector(bridge: bridge)

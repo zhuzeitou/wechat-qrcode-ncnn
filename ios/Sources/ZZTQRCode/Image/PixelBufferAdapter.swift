@@ -76,7 +76,7 @@ enum PixelBufferAdapter {
         return PixelBufferDescriptor(layout: layout, planeIndex: plane)
     }
 
-    static func copyTightlyPacked(_ buffer: CVPixelBuffer, region: QrcodeRegion?,
+    static func copyTightlyPacked(_ buffer: CVPixelBuffer, region: QrcodeRegion? = nil,
                                   accessor: any PixelBufferAccessor) throws -> (Data, PixelLayout, Int, Int) {
         let descriptor = try validate(buffer, region: region, accessor: accessor)
         let source = descriptor.layout
@@ -91,11 +91,6 @@ enum PixelBufferAdapter {
             layout.copyTightlyPacked(from: pixels)
         }
         return (data, packed, 0, 0)
-    }
-
-    static func copyTightlyPacked(_ buffer: CVPixelBuffer, accessor: any PixelBufferAccessor) throws -> (Data, PixelLayout) {
-        let (data, layout, _, _) = try copyTightlyPacked(buffer, region: nil, accessor: accessor)
-        return (data, layout)
     }
 
     static func withLockedPixels<T>(_ buffer: CVPixelBuffer, descriptor: PixelBufferDescriptor,
@@ -144,16 +139,17 @@ extension QrcodeDetector {
         try ensureOpen(operation: op)
         switch ownership {
         case .copy:
-            let (data, layout, originX, originY) = try logRoute.adapting(
+            let snapshot = try logRoute.adapting(
                 op, "cannot copy pixel buffer (format=\(CVPixelBufferGetPixelFormatType(pixelBuffer)))"
             ) {
-                try PixelBufferAdapter.copyTightlyPacked(pixelBuffer, region: region, accessor: accessor)
+                try QrcodePixelSnapshot(copying: pixelBuffer, region: region, accessor: accessor)
             }
             try Task.checkCancellation()
             try ensureOpen(operation: op)
             return try await runAsync { cancelled in
-                try self.decodePixelData(data, layout: layout, operation: op, isCancelled: cancelled,
-                                         originX: originX, originY: originY)
+                try self.decodePixelData(snapshot.data, layout: snapshot.layout, operation: op,
+                                         isCancelled: cancelled, originX: snapshot.originX,
+                                         originY: snapshot.originY)
             }
         case .borrow:
             let descriptor = try validatedBuffer(pixelBuffer, region: region, accessor: accessor, operation: op)

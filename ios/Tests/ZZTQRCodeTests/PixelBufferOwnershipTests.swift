@@ -54,6 +54,62 @@ final class PixelBufferOwnershipTests: XCTestCase {
         }
     }
 
+    func testSnapshotCopyingRegionStoresDimensionsOriginAndSurvivesMutation() async throws {
+        let detector = try QrcodeDetector()
+        defer { detector.close() }
+        let frame = try ImageTestFixtures.makeCVPixelBuffer(format: kCVPixelFormatType_32BGRA, extraStride: 64)
+        let region = QrcodeRegion(x: 1, y: 1, width: 229, height: 229)
+        let snapshot = try QrcodePixelSnapshot(copying: frame, region: region)
+        XCTAssertEqual(snapshot.format, .bgra)
+        XCTAssertEqual(snapshot.width, region.width)
+        XCTAssertEqual(snapshot.height, region.height)
+        XCTAssertEqual(snapshot.bytesPerRow, region.width * 4)
+        XCTAssertEqual(snapshot.data.count, region.width * region.height * 4)
+        XCTAssertEqual(snapshot.originX, region.x)
+        XCTAssertEqual(snapshot.originY, region.y)
+        assertFinderCenters(try detector.detectSync(snapshot: snapshot))
+
+        eraseFrame(frame)
+        assertFinderCenters(try detector.detectSync(snapshot: snapshot))
+        assertFinderCenters(try await detector.detect(snapshot: snapshot))
+    }
+
+    func testPixelBufferRoiBorrowCopyAndSnapshotParity() async throws {
+        let detector = try QrcodeDetector()
+        defer { detector.close() }
+        let frame = try ImageTestFixtures.makeNV12PixelBuffer(videoRange: true)
+        let region = QrcodeRegion(x: 1, y: 1, width: 229, height: 229)
+        let syncBorrow = try detector.detectSync(pixelBuffer: frame, region: region)
+        let borrow = try await detector.detect(pixelBuffer: frame, region: region, ownership: .borrow)
+        let copy = try await detector.detect(pixelBuffer: frame, region: region, ownership: .copy)
+        let snapshot = try QrcodePixelSnapshot(copying: frame, region: region)
+        let syncSnapshot = try detector.detectSync(snapshot: snapshot)
+        let asyncSnapshot = try await detector.detect(snapshot: snapshot)
+        for results in [syncBorrow, borrow, copy, syncSnapshot, asyncSnapshot] {
+            assertFinderCenters(results)
+        }
+        assertRoiPointsMatch(syncBorrow, borrow, context: "sync borrow vs async borrow")
+        assertRoiPointsMatch(syncBorrow, copy, context: "borrow vs copy")
+        assertRoiPointsMatch(syncBorrow, syncSnapshot, context: "borrow vs sync snapshot")
+        assertRoiPointsMatch(syncBorrow, asyncSnapshot, context: "borrow vs async snapshot")
+    }
+
+    private func assertRoiPointsMatch(_ actual: [QrcodeResult], _ expected: [QrcodeResult],
+                                      tolerance: CGFloat = 10, context: String,
+                                      file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual(actual.count, expected.count, context, file: file, line: line)
+        for (a, e) in zip(actual, expected) {
+            XCTAssertEqual(a.text, e.text, context, file: file, line: line)
+            XCTAssertEqual(a.resultPoints.count, e.resultPoints.count, context, file: file, line: line)
+            for (index, points) in zip(a.resultPoints, e.resultPoints).enumerated() {
+                XCTAssertEqual(points.0.x, points.1.x, accuracy: tolerance,
+                               "\(context) x[\(index)]", file: file, line: line)
+                XCTAssertEqual(points.0.y, points.1.y, accuracy: tolerance,
+                               "\(context) y[\(index)]", file: file, line: line)
+            }
+        }
+    }
+
     func testCopyCompletesBeforeEnqueueAndStripsPadding() async throws {
         let entered = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
         let access = TrackingPixelBufferAccessor { eraseFrame($0) }
