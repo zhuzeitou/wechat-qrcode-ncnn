@@ -221,10 +221,14 @@ jlong zzt_qrcode_detect_and_decode_data_jni(JNIEnv *env, jclass clazz, jlong nat
     return handle_to_jlong(result);
 }
 
-static zzt_qrcode_result_h
-zzt_qrcode_detect_and_decode_pixels_jni(zzt_qrcode_detector_h detector, const unsigned char *pixels,
-                                        uint64_t pixel_len, zzt_qrcode_pixel_format_t format,
-                                        int width, int height, int stride) {
+static int region_fits(const zzt_qrcode_region_t *r, int width, int height) {
+    return !r || (r->x >= 0 && r->y >= 0 && r->width > 0 && r->height > 0 &&
+                  r->width <= width - r->x && r->height <= height - r->y);
+}
+
+static zzt_qrcode_result_h detect_pixels_common(
+        zzt_qrcode_detector_h detector, const unsigned char *pixels, uint64_t pixel_len,
+        zzt_qrcode_pixel_format_t format, int width, int height, int stride, const zzt_qrcode_region_t *region) {
     if (width <= 0 || height <= 0 || stride < 0) {
         last_error = ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
         return NULL;
@@ -259,78 +263,78 @@ zzt_qrcode_detect_and_decode_pixels_jni(zzt_qrcode_detector_h detector, const un
     uint64_t row_bytes = (stride == 0) ? min_row_bytes : (uint64_t) stride;
     uint64_t required_bytes = (uint64_t) (height - 1) * row_bytes + min_row_bytes;
 
-    if (required_bytes > pixel_len) {
+    if (required_bytes > pixel_len || !region_fits(region, width, height)) {
         last_error = ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
         return NULL;
     }
 
     zzt_qrcode_result_h result = NULL;
-    last_error = zzt_qrcode_detect_and_decode_pixels(detector, pixels, format, width, height, stride, &result);
+    last_error = region
+            ? zzt_qrcode_detect_and_decode_pixels_roi(detector, pixels, format, width, height, stride,
+                                                       ZZT_QRCODE_ROW_ORDER_TOP_DOWN, region, &result)
+            : zzt_qrcode_detect_and_decode_pixels(detector, pixels, format, width, height, stride, &result);
 
     return result;
 }
 
-jlong zzt_qrcode_detect_and_decode_pixels_byte_jni(JNIEnv *env, jclass clazz, jlong native_detector, jbyteArray data,
-                                                   jint format, jint width, jint height, jint stride) {
-    if (data == NULL) {
-        last_error = ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
-        return 0;
-    }
-
-    jsize data_len = (*env)->GetArrayLength(env, data);
-    if (data_len <= 0) {
-        last_error = ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
-        return 0;
-    }
+static jlong detect_pixels_byte_common(JNIEnv *env, jlong detector, jbyteArray data, jint format,
+                                       jint width, jint height, jint stride, const zzt_qrcode_region_t *region) {
+    last_error = ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
+    if (!data) return 0;
+    const jsize length = (*env)->GetArrayLength(env, data);
+    if (!length) return 0;
     jbyte *pixels = (*env)->GetByteArrayElements(env, data, NULL);
-
-    if (pixels == NULL) {
-        last_error = ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
-        return 0;
-    }
-
-    zzt_qrcode_result_h result = zzt_qrcode_detect_and_decode_pixels_jni(jlong_to_detector(native_detector),
-                                                                         (const unsigned char *) pixels,
-                                                                         (uint64_t) data_len,
-                                                                         format, width, height, stride);
-
+    if (!pixels) return 0;
+    zzt_qrcode_result_h result = detect_pixels_common(jlong_to_detector(detector), (const unsigned char *) pixels,
+                                                       length, format, width, height, stride, region);
     (*env)->ReleaseByteArrayElements(env, data, pixels, JNI_ABORT);
-
     return handle_to_jlong(result);
 }
 
-jlong zzt_qrcode_detect_and_decode_pixels_int_jni(JNIEnv *env, jclass clazz, jlong native_detector, jintArray data,
-                                                  jint format, jint width, jint height, jint stride) {
-    if (data == NULL) {
-        last_error = ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
-        return 0;
-    }
-
-    jsize data_len = (*env)->GetArrayLength(env, data);
-    if (data_len <= 0) {
-        last_error = ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
-        return 0;
-    }
-    jint *pixels = (*env)->GetIntArrayElements(env, data, NULL);
-
-    if (pixels == NULL) {
-        last_error = ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
-        return 0;
-    }
-
-    zzt_qrcode_result_h result = zzt_qrcode_detect_and_decode_pixels_jni(jlong_to_detector(native_detector),
-                                                                         (const unsigned char *) pixels,
-                                                                         (uint64_t) data_len * (uint64_t) sizeof(jint),
-                                                                         format, width, height, stride);
-
-    (*env)->ReleaseIntArrayElements(env, data, pixels, JNI_ABORT);
-
-    return handle_to_jlong(result);
-}
-
-static jlong detect_pixels_buffer(JNIEnv *env, jclass clazz, jlong detector, jobject buffer,
-                                  jint format, jint width, jint height, jint stride, jint offset, jint length) {
+static jlong detect_pixels_byte(JNIEnv *env, jclass clazz, jlong detector, jbyteArray data, jint format,
+                                jint width, jint height, jint stride) {
     (void) clazz;
+    return detect_pixels_byte_common(env, detector, data, format, width, height, stride, NULL);
+}
+
+static jlong detect_pixels_byte_roi(JNIEnv *env, jclass clazz, jlong detector, jbyteArray data, jint format,
+                                    jint width, jint height, jint stride, jint x, jint y, jint w, jint h) {
+    (void) clazz;
+    const zzt_qrcode_region_t region = {x, y, w, h};
+    return detect_pixels_byte_common(env, detector, data, format, width, height, stride, &region);
+}
+
+static jlong detect_pixels_int_common(JNIEnv *env, jlong detector, jintArray data, jint format,
+                                      jint width, jint height, jint stride, const zzt_qrcode_region_t *region) {
+    last_error = ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
+    if (!data) return 0;
+    const jsize length = (*env)->GetArrayLength(env, data);
+    if (!length) return 0;
+    jint *pixels = (*env)->GetIntArrayElements(env, data, NULL);
+    if (!pixels) return 0;
+    zzt_qrcode_result_h result = detect_pixels_common(jlong_to_detector(detector), (const unsigned char *) pixels,
+                                                       (uint64_t) length * sizeof(jint), format, width, height,
+                                                       stride, region);
+    (*env)->ReleaseIntArrayElements(env, data, pixels, JNI_ABORT);
+    return handle_to_jlong(result);
+}
+
+static jlong detect_pixels_int(JNIEnv *env, jclass clazz, jlong detector, jintArray data, jint format,
+                               jint width, jint height, jint stride) {
+    (void) clazz;
+    return detect_pixels_int_common(env, detector, data, format, width, height, stride, NULL);
+}
+
+static jlong detect_pixels_int_roi(JNIEnv *env, jclass clazz, jlong detector, jintArray data, jint format,
+                                   jint width, jint height, jint stride, jint x, jint y, jint w, jint h) {
+    (void) clazz;
+    const zzt_qrcode_region_t region = {x, y, w, h};
+    return detect_pixels_int_common(env, detector, data, format, width, height, stride, &region);
+}
+
+static jlong detect_pixels_buffer_common(JNIEnv *env, jlong detector, jobject buffer, jint format,
+                                         jint width, jint height, jint stride, jint offset, jint length,
+                                         const zzt_qrcode_region_t *region) {
     last_error = ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
     if (!buffer || offset < 0 || length <= 0) return 0;
     const jlong capacity = (*env)->GetDirectBufferCapacity(env, buffer);
@@ -339,8 +343,22 @@ static jlong detect_pixels_buffer(JNIEnv *env, jclass clazz, jlong detector, job
     if (!base) return 0;
 
     // JNI gives the start of this view (including slice offsets), not its current position.
-    return handle_to_jlong(zzt_qrcode_detect_and_decode_pixels_jni(
-            jlong_to_detector(detector), base + offset, (uint64_t) length, format, width, height, stride));
+    return handle_to_jlong(detect_pixels_common(jlong_to_detector(detector), base + offset, length,
+                                                format, width, height, stride, region));
+}
+
+static jlong detect_pixels_buffer(JNIEnv *env, jclass clazz, jlong detector, jobject buffer,
+                                  jint format, jint width, jint height, jint stride, jint offset, jint length) {
+    (void) clazz;
+    return detect_pixels_buffer_common(env, detector, buffer, format, width, height, stride, offset, length, NULL);
+}
+
+static jlong detect_pixels_buffer_roi(JNIEnv *env, jclass clazz, jlong detector, jobject buffer,
+                                      jint format, jint width, jint height, jint stride, jint offset, jint length,
+                                      jint x, jint y, jint w, jint h) {
+    (void) clazz;
+    const zzt_qrcode_region_t region = {x, y, w, h};
+    return detect_pixels_buffer_common(env, detector, buffer, format, width, height, stride, offset, length, &region);
 }
 
 static jboolean is_native_bitmap_supported(JNIEnv *env, jclass clazz) {
@@ -353,8 +371,7 @@ static jboolean is_native_bitmap_supported(JNIEnv *env, jclass clazz) {
 #endif
 }
 
-static jlong detect_bitmap(JNIEnv *env, jclass clazz, jlong detector, jobject bitmap) {
-    (void) clazz;
+static jlong detect_bitmap_common(JNIEnv *env, jlong detector, jobject bitmap, const zzt_qrcode_region_t *region) {
     last_error = ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
 #ifdef __ANDROID__
     AndroidBitmapInfo info;
@@ -369,7 +386,7 @@ static jlong detect_bitmap(JNIEnv *env, jclass clazz, jlong detector, jobject bi
     }
     const uint64_t row = (uint64_t) info.width * (format == ZZT_QRCODE_PIXEL_GRAY ? 1 : 4);
     const uint64_t length = (uint64_t) info.stride * (info.height - 1) + row;
-    if (info.stride < row || length > SIZE_MAX) return 0;
+    if (info.stride < row || length > SIZE_MAX || !region_fits(region, (int) info.width, (int) info.height)) return 0;
     zzt_qrcode_detector_h handle = jlong_to_detector(detector);
     if (!handle) {
         last_error = ZZT_QRCODE_ERROR_INVALID_HANDLE;
@@ -380,8 +397,8 @@ static jlong detect_bitmap(JNIEnv *env, jclass clazz, jlong detector, jobject bi
     if (AndroidBitmap_lockPixels(env, bitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS) return 0;
     zzt_qrcode_result_h result = NULL;
     if (pixels) {
-        result = zzt_qrcode_detect_and_decode_pixels_jni(handle, pixels, length, format,
-                (int) info.width, (int) info.height, (int) info.stride);
+        result = detect_pixels_common(handle, pixels, length, format,
+                (int) info.width, (int) info.height, (int) info.stride, region);
     }
     const zzt_qrcode_error_t status = last_error;
     if (AndroidBitmap_unlockPixels(env, bitmap) != ANDROID_BITMAP_RESULT_SUCCESS) {
@@ -395,8 +412,21 @@ static jlong detect_bitmap(JNIEnv *env, jclass clazz, jlong detector, jobject bi
     (void) env;
     (void) detector;
     (void) bitmap;
+    (void) region;
     return 0;
 #endif
+}
+
+static jlong detect_bitmap(JNIEnv *env, jclass clazz, jlong detector, jobject bitmap) {
+    (void) clazz;
+    return detect_bitmap_common(env, detector, bitmap, NULL);
+}
+
+static jlong detect_bitmap_roi(JNIEnv *env, jclass clazz, jlong detector, jobject bitmap,
+                               jint x, jint y, jint w, jint h) {
+    (void) clazz;
+    const zzt_qrcode_region_t region = {x, y, w, h};
+    return detect_bitmap_common(env, detector, bitmap, &region);
 }
 
 void zzt_qrcode_release_result_jni(JNIEnv *env, jclass clazz, jlong native_result) {
@@ -729,8 +759,12 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
             {"releaseDetector", "(J)V", (void *) zzt_qrcode_release_detector_jni},
             {"detectAndDecodePath", "(JLjava/lang/String;)J", (void *) zzt_qrcode_detect_and_decode_path_jni},
             {"detectAndDecodeData", "(J[B)J", (void *) zzt_qrcode_detect_and_decode_data_jni},
-            {"detectAndDecodePixels", "(J[BIIII)J", (void *) zzt_qrcode_detect_and_decode_pixels_byte_jni},
-            {"detectAndDecodePixels", "(J[IIIII)J", (void *) zzt_qrcode_detect_and_decode_pixels_int_jni},
+            {"detectAndDecodePixels", "(J[BIIII)J", (void *) detect_pixels_byte},
+            {"detectAndDecodePixels", "(J[IIIII)J", (void *) detect_pixels_int},
+            {"detectAndDecodePixelsRoi", "(J[BIIIIIIII)J", (void *) detect_pixels_byte_roi},
+            {"detectAndDecodePixelsRoi", "(J[IIIIIIIII)J", (void *) detect_pixels_int_roi},
+            {"detectAndDecodePixelsRoi", "(JLjava/nio/ByteBuffer;IIIIIIIIII)J", (void *) detect_pixels_buffer_roi},
+            {"detectAndDecodeBitmapRoi", "(JLandroid/graphics/Bitmap;IIII)J", (void *) detect_bitmap_roi},
             {"detectAndDecodePixels", "(JLjava/nio/ByteBuffer;IIIIII)J", (void *) detect_pixels_buffer},
             {"isNativeBitmapSupported", "()Z", (void *) is_native_bitmap_supported},
             {"detectAndDecodeBitmap", "(JLandroid/graphics/Bitmap;)J", (void *) detect_bitmap},

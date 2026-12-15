@@ -91,6 +91,10 @@ public class QrcodeDetectorTest {
         volatile int bufferOffset;
         volatile int bufferLength;
         volatile int bufferStride;
+        volatile int lastRoiX;
+        volatile int lastRoiY;
+        volatile int lastRoiWidth;
+        volatile int lastRoiHeight;
         volatile Bitmap capturedBitmap;
         final AtomicInteger bitmapDecodeCalls = new AtomicInteger(0);
         volatile boolean nativeBitmapSupported;
@@ -187,8 +191,74 @@ public class QrcodeDetectorTest {
         }
 
         @Override
+        public long detectAndDecodePixelsRoi(long nativeDetector, byte[] pixels, int format, int width, int height,
+                                             int stride, int x, int y, int regionWidth, int regionHeight) {
+            capturedPixels = pixels == null ? null : Arrays.copyOf(pixels, pixels.length);
+            pixelFormat = format;
+            pixelWidth = width;
+            pixelHeight = height;
+            pixelStride = stride;
+            lastRoiX = x;
+            lastRoiY = y;
+            lastRoiWidth = regionWidth;
+            lastRoiHeight = regionHeight;
+            decodeCallCount.incrementAndGet();
+            if (decodeRuntimeException != null) throw decodeRuntimeException;
+            return nextResultHandle.incrementAndGet();
+        }
+
+        @Override
+        public long detectAndDecodePixelsRoi(long nativeDetector, int[] pixels, int format, int width, int height,
+                                             int stride, int x, int y, int regionWidth, int regionHeight) {
+            lastRoiX = x;
+            lastRoiY = y;
+            lastRoiWidth = regionWidth;
+            lastRoiHeight = regionHeight;
+            decodeCallCount.incrementAndGet();
+            if (decodeRuntimeException != null) throw decodeRuntimeException;
+            return nextResultHandle.incrementAndGet();
+        }
+
+        @Override
+        public long detectAndDecodePixelsRoi(long nativeDetector, ByteBuffer pixels, int format, int width, int height,
+                                             int stride, int offset, int length, int x, int y, int regionWidth,
+                                             int regionHeight) {
+            capturedByteBuffer = pixels;
+            bufferOffset = offset;
+            bufferLength = length;
+            bufferStride = stride;
+            lastRoiX = x;
+            lastRoiY = y;
+            lastRoiWidth = regionWidth;
+            lastRoiHeight = regionHeight;
+            ByteBuffer snapshot = pixels.duplicate();
+            snapshot.position(offset);
+            snapshot.limit(offset + length);
+            byte[] copied = new byte[length];
+            snapshot.get(copied);
+            capturedBufferPixels = copied;
+            decodeCallCount.incrementAndGet();
+            if (decodeRuntimeException != null) throw decodeRuntimeException;
+            return nextResultHandle.incrementAndGet();
+        }
+
+        @Override
         public long detectAndDecodeBitmap(long nativeDetector, Bitmap bitmap) {
             capturedBitmap = bitmap;
+            bitmapDecodeCalls.incrementAndGet();
+            decodeCallCount.incrementAndGet();
+            if (decodeRuntimeException != null) throw decodeRuntimeException;
+            return nextResultHandle.incrementAndGet();
+        }
+
+        @Override
+        public long detectAndDecodeBitmapRoi(long nativeDetector, Bitmap bitmap, int x, int y, int regionWidth,
+                                            int regionHeight) {
+            capturedBitmap = bitmap;
+            lastRoiX = x;
+            lastRoiY = y;
+            lastRoiWidth = regionWidth;
+            lastRoiHeight = regionHeight;
             bitmapDecodeCalls.incrementAndGet();
             decodeCallCount.incrementAndGet();
             if (decodeRuntimeException != null) throw decodeRuntimeException;

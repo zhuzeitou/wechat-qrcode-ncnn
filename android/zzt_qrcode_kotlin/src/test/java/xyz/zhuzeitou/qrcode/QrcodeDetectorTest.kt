@@ -62,8 +62,37 @@ class QrcodeDetectorTest {
             { _, _, _, _, _, _ -> nextResultHandle.incrementAndGet() }
         var onDetectPixelsBuffer: (Long, ByteBuffer, Int, Int, Int, Int, Int, Int) -> Long =
             { _, _, _, _, _, _, _, _ -> nextResultHandle.incrementAndGet() }
+        var onDetectPixelsByteRoi: (Long, ByteArray, Int, Int, Int, Int, Int, Int, Int, Int) -> Long =
+            { _, _, _, _, _, _, _, _, _, _ -> nextResultHandle.incrementAndGet() }
+        var onDetectPixelsIntRoi: (Long, IntArray, Int, Int, Int, Int, Int, Int, Int, Int) -> Long =
+            { _, _, _, _, _, _, _, _, _, _ -> nextResultHandle.incrementAndGet() }
+        var onDetectPixelsBufferRoi:
+            (Long, ByteBuffer, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int) -> Long =
+            { _, _, _, _, _, _, _, _, _, _, _, _ -> nextResultHandle.incrementAndGet() }
+        var onDetectBitmapRoi: (Long, Bitmap, Int, Int, Int, Int) -> Long =
+            { _, _, _, _, _, _ -> nextResultHandle.incrementAndGet() }
         var onDetectBitmap: (Long, Bitmap) -> Long =
             { _, _ -> nextResultHandle.incrementAndGet() }
+
+        @Volatile
+        var lastRoiX: Int = 0
+
+        @Volatile
+        var lastRoiY: Int = 0
+
+        @Volatile
+        var lastRoiWidth: Int = 0
+
+        @Volatile
+        var lastRoiHeight: Int = 0
+
+        private fun recordRegion(x: Int, y: Int, regionWidth: Int, regionHeight: Int) {
+            lastRoiX = x
+            lastRoiY = y
+            lastRoiWidth = regionWidth
+            lastRoiHeight = regionHeight
+        }
+
         var nativeBitmapSupported = false
 
         var lastErrorCode: Int = initialErrorCode
@@ -130,6 +159,79 @@ class QrcodeDetectorTest {
             return onDetectPixelsBuffer(
                 nativeDetector, pixels, format, width, height, stride, offset, length
             )
+        }
+
+        override fun detectAndDecodePixelsRoi(
+            nativeDetector: Long,
+            pixels: ByteArray,
+            format: Int,
+            width: Int,
+            height: Int,
+            stride: Int,
+            x: Int,
+            y: Int,
+            regionWidth: Int,
+            regionHeight: Int
+        ): Long {
+            decodeCallCount.incrementAndGet()
+            recordRegion(x, y, regionWidth, regionHeight)
+            return onDetectPixelsByteRoi(
+                nativeDetector, pixels, format, width, height, stride, x, y, regionWidth, regionHeight
+            )
+        }
+
+        override fun detectAndDecodePixelsRoi(
+            nativeDetector: Long,
+            pixels: IntArray,
+            format: Int,
+            width: Int,
+            height: Int,
+            stride: Int,
+            x: Int,
+            y: Int,
+            regionWidth: Int,
+            regionHeight: Int
+        ): Long {
+            decodeCallCount.incrementAndGet()
+            recordRegion(x, y, regionWidth, regionHeight)
+            return onDetectPixelsIntRoi(
+                nativeDetector, pixels, format, width, height, stride, x, y, regionWidth, regionHeight
+            )
+        }
+
+        override fun detectAndDecodePixelsRoi(
+            nativeDetector: Long,
+            pixels: ByteBuffer,
+            format: Int,
+            width: Int,
+            height: Int,
+            stride: Int,
+            offset: Int,
+            length: Int,
+            x: Int,
+            y: Int,
+            regionWidth: Int,
+            regionHeight: Int
+        ): Long {
+            decodeCallCount.incrementAndGet()
+            recordRegion(x, y, regionWidth, regionHeight)
+            return onDetectPixelsBufferRoi(
+                nativeDetector, pixels, format, width, height, stride, offset, length,
+                x, y, regionWidth, regionHeight
+            )
+        }
+
+        override fun detectAndDecodeBitmapRoi(
+            nativeDetector: Long,
+            bitmap: Bitmap,
+            x: Int,
+            y: Int,
+            regionWidth: Int,
+            regionHeight: Int
+        ): Long {
+            decodeCallCount.incrementAndGet()
+            recordRegion(x, y, regionWidth, regionHeight)
+            return onDetectBitmapRoi(nativeDetector, bitmap, x, y, regionWidth, regionHeight)
         }
 
         override fun detectAndDecodeBitmap(nativeDetector: Long, bitmap: Bitmap): Long {

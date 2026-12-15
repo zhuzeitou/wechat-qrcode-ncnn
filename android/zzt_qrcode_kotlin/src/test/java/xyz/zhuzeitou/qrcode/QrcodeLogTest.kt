@@ -269,6 +269,52 @@ class QrcodeLogTest {
             offset: Int,
             length: Int
         ): Long = throw AssertionError("unexpected detectAndDecodePixels(ByteBuffer)")
+        override fun detectAndDecodePixelsRoi(
+            nativeDetector: Long,
+            pixels: ByteArray,
+            format: Int,
+            width: Int,
+            height: Int,
+            stride: Int,
+            x: Int,
+            y: Int,
+            regionWidth: Int,
+            regionHeight: Int
+        ): Long = throw AssertionError("unexpected detectAndDecodePixelsRoi(ByteArray)")
+        override fun detectAndDecodePixelsRoi(
+            nativeDetector: Long,
+            pixels: IntArray,
+            format: Int,
+            width: Int,
+            height: Int,
+            stride: Int,
+            x: Int,
+            y: Int,
+            regionWidth: Int,
+            regionHeight: Int
+        ): Long = throw AssertionError("unexpected detectAndDecodePixelsRoi(IntArray)")
+        override fun detectAndDecodePixelsRoi(
+            nativeDetector: Long,
+            pixels: ByteBuffer,
+            format: Int,
+            width: Int,
+            height: Int,
+            stride: Int,
+            offset: Int,
+            length: Int,
+            x: Int,
+            y: Int,
+            regionWidth: Int,
+            regionHeight: Int
+        ): Long = throw AssertionError("unexpected detectAndDecodePixelsRoi(ByteBuffer)")
+        override fun detectAndDecodeBitmapRoi(
+            nativeDetector: Long,
+            bitmap: Bitmap,
+            x: Int,
+            y: Int,
+            regionWidth: Int,
+            regionHeight: Int
+        ): Long = throw AssertionError("unexpected detectAndDecodeBitmapRoi")
         override fun detectAndDecodeBitmap(nativeDetector: Long, bitmap: Bitmap): Long =
             throw AssertionError("unexpected detectAndDecodeBitmap")
         override fun isNativeBitmapSupported(): Boolean =
@@ -297,7 +343,7 @@ class QrcodeLogTest {
     ) = QrcodeLogEvent(level, errorCode, operation, message, detectorId, resultId)
 
     @Test
-    fun nativeLibHasExact20NativeMethodsAnd2StaticCallbacksWithoutMangling() {
+    fun nativeLibHasExact24NativeMethodsAnd2StaticCallbacksWithoutMangling() {
         val clazz = Class.forName("xyz.zhuzeitou.qrcode.NativeLib", false, QrcodeLogTest::class.java.classLoader)
         val nonSynthetic = clazz.declaredMethods.filter { !it.isSynthetic }
         assertTrue(
@@ -330,6 +376,41 @@ class QrcodeLogTest {
                 java.lang.Long.TYPE
             ),
             MethodSignature(
+                "detectAndDecodePixelsRoi",
+                listOf(
+                    java.lang.Long.TYPE, ByteArray::class.java,
+                    Integer.TYPE, Integer.TYPE, Integer.TYPE, Integer.TYPE,
+                    Integer.TYPE, Integer.TYPE, Integer.TYPE, Integer.TYPE
+                ),
+                java.lang.Long.TYPE
+            ),
+            MethodSignature(
+                "detectAndDecodePixelsRoi",
+                listOf(
+                    java.lang.Long.TYPE, IntArray::class.java,
+                    Integer.TYPE, Integer.TYPE, Integer.TYPE, Integer.TYPE,
+                    Integer.TYPE, Integer.TYPE, Integer.TYPE, Integer.TYPE
+                ),
+                java.lang.Long.TYPE
+            ),
+            MethodSignature(
+                "detectAndDecodePixelsRoi",
+                listOf(
+                    java.lang.Long.TYPE, ByteBuffer::class.java,
+                    Integer.TYPE, Integer.TYPE, Integer.TYPE, Integer.TYPE, Integer.TYPE, Integer.TYPE,
+                    Integer.TYPE, Integer.TYPE, Integer.TYPE, Integer.TYPE
+                ),
+                java.lang.Long.TYPE
+            ),
+            MethodSignature(
+                "detectAndDecodeBitmapRoi",
+                listOf(
+                    java.lang.Long.TYPE, Bitmap::class.java,
+                    Integer.TYPE, Integer.TYPE, Integer.TYPE, Integer.TYPE
+                ),
+                java.lang.Long.TYPE
+            ),
+            MethodSignature(
                 "detectAndDecodeBitmap",
                 listOf(java.lang.Long.TYPE, Bitmap::class.java),
                 java.lang.Long.TYPE
@@ -352,7 +433,7 @@ class QrcodeLogTest {
         )
 
         val nativeMethods = nonSynthetic.filter { Modifier.isNative(it.modifiers) }
-        assertEquals(20, nativeMethods.size)
+        assertEquals(24, nativeMethods.size)
         nativeMethods.forEach { assertTrue("${it.name} must be static", Modifier.isStatic(it.modifiers)) }
         val actualNative = nativeMethods.map {
             MethodSignature(it.name, it.parameterTypes.toList(), it.returnType)

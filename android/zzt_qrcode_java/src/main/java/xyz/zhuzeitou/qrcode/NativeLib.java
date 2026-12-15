@@ -44,7 +44,11 @@ public class NativeLib {
     public static native long detectAndDecodePixels(long nativeDetector, byte[] pixels, int format, int width, int height, int stride);
     public static native long detectAndDecodePixels(long nativeDetector, int[] pixels, int format, int width, int height, int stride);
     public static native long detectAndDecodePixels(long nativeDetector, ByteBuffer pixels, int format, int width, int height, int stride, int offset, int length);
+    public static native long detectAndDecodePixelsRoi(long nativeDetector, byte[] pixels, int format, int width, int height, int stride, int x, int y, int regionWidth, int regionHeight);
+    public static native long detectAndDecodePixelsRoi(long nativeDetector, int[] pixels, int format, int width, int height, int stride, int x, int y, int regionWidth, int regionHeight);
+    public static native long detectAndDecodePixelsRoi(long nativeDetector, ByteBuffer pixels, int format, int width, int height, int stride, int offset, int length, int x, int y, int regionWidth, int regionHeight);
     public static native long detectAndDecodeBitmap(long nativeDetector, Bitmap bitmap);
+    public static native long detectAndDecodeBitmapRoi(long nativeDetector, Bitmap bitmap, int x, int y, int regionWidth, int regionHeight);
     public static native boolean isNativeBitmapSupported();
     public static native void releaseResult(long nativeResult);
     public static native int getResultSize(long nativeResult);

@@ -288,8 +288,33 @@ public class QrcodeLogTest {
         }
 
         @Override
+        public long detectAndDecodePixelsRoi(long nativeDetector, byte[] pixels, int format, int width, int height,
+                                             int stride, int x, int y, int regionWidth, int regionHeight) {
+            throw new AssertionError("Unexpected detectAndDecodePixelsRoi(byte[])");
+        }
+
+        @Override
+        public long detectAndDecodePixelsRoi(long nativeDetector, int[] pixels, int format, int width, int height,
+                                             int stride, int x, int y, int regionWidth, int regionHeight) {
+            throw new AssertionError("Unexpected detectAndDecodePixelsRoi(int[])");
+        }
+
+        @Override
+        public long detectAndDecodePixelsRoi(long nativeDetector, java.nio.ByteBuffer pixels, int format, int width,
+                                             int height, int stride, int offset, int length, int x, int y,
+                                             int regionWidth, int regionHeight) {
+            throw new AssertionError("Unexpected detectAndDecodePixelsRoi(ByteBuffer)");
+        }
+
+        @Override
         public long detectAndDecodeBitmap(long nativeDetector, android.graphics.Bitmap bitmap) {
             throw new AssertionError("Unexpected detectAndDecodeBitmap");
+        }
+
+        @Override
+        public long detectAndDecodeBitmapRoi(long nativeDetector, android.graphics.Bitmap bitmap, int x, int y,
+                                             int regionWidth, int regionHeight) {
+            throw new AssertionError("Unexpected detectAndDecodeBitmapRoi");
         }
 
         @Override
@@ -441,7 +466,7 @@ public class QrcodeLogTest {
     }
 
     @Test
-    public void nativeLibReflectionMatches20Plus2Contract() throws Exception {
+    public void nativeLibReflectionMatches24Plus2Contract() throws Exception {
         Class<?> cls = Class.forName("xyz.zhuzeitou.qrcode.NativeLib", false, QrcodeLogTest.class.getClassLoader());
         int nativeCount = 0;
         for (Method m : cls.getDeclaredMethods()) {
@@ -449,7 +474,7 @@ public class QrcodeLogTest {
                 nativeCount++;
             }
         }
-        assertEquals(20, nativeCount);
+        assertEquals(24, nativeCount);
 
         assertStaticMethod(cls, true, long.class, "createDetector");
         assertStaticMethod(cls, true, void.class, "releaseDetector", long.class);
@@ -458,7 +483,11 @@ public class QrcodeLogTest {
         assertStaticMethod(cls, true, long.class, "detectAndDecodePixels", long.class, byte[].class, int.class, int.class, int.class, int.class);
         assertStaticMethod(cls, true, long.class, "detectAndDecodePixels", long.class, int[].class, int.class, int.class, int.class, int.class);
         assertStaticMethod(cls, true, long.class, "detectAndDecodePixels", long.class, ByteBuffer.class, int.class, int.class, int.class, int.class, int.class, int.class);
+        assertStaticMethod(cls, true, long.class, "detectAndDecodePixelsRoi", long.class, byte[].class, int.class, int.class, int.class, int.class, int.class, int.class, int.class, int.class);
+        assertStaticMethod(cls, true, long.class, "detectAndDecodePixelsRoi", long.class, int[].class, int.class, int.class, int.class, int.class, int.class, int.class, int.class, int.class);
+        assertStaticMethod(cls, true, long.class, "detectAndDecodePixelsRoi", long.class, ByteBuffer.class, int.class, int.class, int.class, int.class, int.class, int.class, int.class, int.class, int.class, int.class);
         assertStaticMethod(cls, true, long.class, "detectAndDecodeBitmap", long.class, Bitmap.class);
+        assertStaticMethod(cls, true, long.class, "detectAndDecodeBitmapRoi", long.class, Bitmap.class, int.class, int.class, int.class, int.class);
         assertStaticMethod(cls, true, boolean.class, "isNativeBitmapSupported");
         assertStaticMethod(cls, true, void.class, "releaseResult", long.class);
         assertStaticMethod(cls, true, int.class, "getResultSize", long.class);

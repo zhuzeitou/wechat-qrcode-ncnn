@@ -13,7 +13,11 @@ interface NativeBridge {
     long detectAndDecodePixels(long nativeDetector, byte[] pixels, int format, int width, int height, int stride);
     long detectAndDecodePixels(long nativeDetector, int[] pixels, int format, int width, int height, int stride);
     long detectAndDecodePixels(long nativeDetector, ByteBuffer pixels, int format, int width, int height, int stride, int offset, int length);
+    long detectAndDecodePixelsRoi(long nativeDetector, byte[] pixels, int format, int width, int height, int stride, int x, int y, int regionWidth, int regionHeight);
+    long detectAndDecodePixelsRoi(long nativeDetector, int[] pixels, int format, int width, int height, int stride, int x, int y, int regionWidth, int regionHeight);
+    long detectAndDecodePixelsRoi(long nativeDetector, ByteBuffer pixels, int format, int width, int height, int stride, int offset, int length, int x, int y, int regionWidth, int regionHeight);
     long detectAndDecodeBitmap(long nativeDetector, Bitmap bitmap);
+    long detectAndDecodeBitmapRoi(long nativeDetector, Bitmap bitmap, int x, int y, int regionWidth, int regionHeight);
     boolean isNativeBitmapSupported();
     void releaseResult(long nativeResult);
     int getResultSize(long nativeResult);
@@ -69,8 +73,28 @@ interface NativeBridge {
         }
 
         @Override
+        public long detectAndDecodePixelsRoi(long nativeDetector, byte[] pixels, int format, int width, int height, int stride, int x, int y, int regionWidth, int regionHeight) {
+            return NativeLib.detectAndDecodePixelsRoi(nativeDetector, pixels, format, width, height, stride, x, y, regionWidth, regionHeight);
+        }
+
+        @Override
+        public long detectAndDecodePixelsRoi(long nativeDetector, int[] pixels, int format, int width, int height, int stride, int x, int y, int regionWidth, int regionHeight) {
+            return NativeLib.detectAndDecodePixelsRoi(nativeDetector, pixels, format, width, height, stride, x, y, regionWidth, regionHeight);
+        }
+
+        @Override
+        public long detectAndDecodePixelsRoi(long nativeDetector, ByteBuffer pixels, int format, int width, int height, int stride, int offset, int length, int x, int y, int regionWidth, int regionHeight) {
+            return NativeLib.detectAndDecodePixelsRoi(nativeDetector, pixels, format, width, height, stride, offset, length, x, y, regionWidth, regionHeight);
+        }
+
+        @Override
         public long detectAndDecodeBitmap(long nativeDetector, Bitmap bitmap) {
             return NativeLib.detectAndDecodeBitmap(nativeDetector, bitmap);
+        }
+
+        @Override
+        public long detectAndDecodeBitmapRoi(long nativeDetector, Bitmap bitmap, int x, int y, int regionWidth, int regionHeight) {
+            return NativeLib.detectAndDecodeBitmapRoi(nativeDetector, bitmap, x, y, regionWidth, regionHeight);
         }
 
         @Override

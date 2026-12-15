@@ -35,6 +35,52 @@ internal interface NativeBridge {
         offset: Int,
         length: Int
     ): Long
+    fun detectAndDecodePixelsRoi(
+        nativeDetector: Long,
+        pixels: ByteArray,
+        format: Int,
+        width: Int,
+        height: Int,
+        stride: Int,
+        x: Int,
+        y: Int,
+        regionWidth: Int,
+        regionHeight: Int
+    ): Long
+    fun detectAndDecodePixelsRoi(
+        nativeDetector: Long,
+        pixels: IntArray,
+        format: Int,
+        width: Int,
+        height: Int,
+        stride: Int,
+        x: Int,
+        y: Int,
+        regionWidth: Int,
+        regionHeight: Int
+    ): Long
+    fun detectAndDecodePixelsRoi(
+        nativeDetector: Long,
+        pixels: ByteBuffer,
+        format: Int,
+        width: Int,
+        height: Int,
+        stride: Int,
+        offset: Int,
+        length: Int,
+        x: Int,
+        y: Int,
+        regionWidth: Int,
+        regionHeight: Int
+    ): Long
+    fun detectAndDecodeBitmapRoi(
+        nativeDetector: Long,
+        bitmap: Bitmap,
+        x: Int,
+        y: Int,
+        regionWidth: Int,
+        regionHeight: Int
+    ): Long
     fun detectAndDecodeBitmap(nativeDetector: Long, bitmap: Bitmap): Long
     fun isNativeBitmapSupported(): Boolean
     fun releaseResult(nativeResult: Long)
@@ -97,6 +143,60 @@ internal object DefaultNativeBridge : NativeBridge {
         length: Int
     ): Long = NativeLib.detectAndDecodePixels(
         nativeDetector, pixels, format, width, height, stride, offset, length
+    )
+    override fun detectAndDecodePixelsRoi(
+        nativeDetector: Long,
+        pixels: ByteArray,
+        format: Int,
+        width: Int,
+        height: Int,
+        stride: Int,
+        x: Int,
+        y: Int,
+        regionWidth: Int,
+        regionHeight: Int
+    ): Long = NativeLib.detectAndDecodePixelsRoi(
+        nativeDetector, pixels, format, width, height, stride, x, y, regionWidth, regionHeight
+    )
+    override fun detectAndDecodePixelsRoi(
+        nativeDetector: Long,
+        pixels: IntArray,
+        format: Int,
+        width: Int,
+        height: Int,
+        stride: Int,
+        x: Int,
+        y: Int,
+        regionWidth: Int,
+        regionHeight: Int
+    ): Long = NativeLib.detectAndDecodePixelsRoi(
+        nativeDetector, pixels, format, width, height, stride, x, y, regionWidth, regionHeight
+    )
+    override fun detectAndDecodePixelsRoi(
+        nativeDetector: Long,
+        pixels: ByteBuffer,
+        format: Int,
+        width: Int,
+        height: Int,
+        stride: Int,
+        offset: Int,
+        length: Int,
+        x: Int,
+        y: Int,
+        regionWidth: Int,
+        regionHeight: Int
+    ): Long = NativeLib.detectAndDecodePixelsRoi(
+        nativeDetector, pixels, format, width, height, stride, offset, length, x, y, regionWidth, regionHeight
+    )
+    override fun detectAndDecodeBitmapRoi(
+        nativeDetector: Long,
+        bitmap: Bitmap,
+        x: Int,
+        y: Int,
+        regionWidth: Int,
+        regionHeight: Int
+    ): Long = NativeLib.detectAndDecodeBitmapRoi(
+        nativeDetector, bitmap, x, y, regionWidth, regionHeight
     )
     override fun detectAndDecodeBitmap(nativeDetector: Long, bitmap: Bitmap): Long =
         NativeLib.detectAndDecodeBitmap(nativeDetector, bitmap)

@@ -25,6 +25,52 @@ internal object NativeLib {
         offset: Int,
         length: Int
     ): Long
+    @JvmStatic external fun detectAndDecodePixelsRoi(
+        nativeDetector: Long,
+        pixels: ByteArray,
+        format: Int,
+        width: Int,
+        height: Int,
+        stride: Int,
+        x: Int,
+        y: Int,
+        regionWidth: Int,
+        regionHeight: Int
+    ): Long
+    @JvmStatic external fun detectAndDecodePixelsRoi(
+        nativeDetector: Long,
+        pixels: IntArray,
+        format: Int,
+        width: Int,
+        height: Int,
+        stride: Int,
+        x: Int,
+        y: Int,
+        regionWidth: Int,
+        regionHeight: Int
+    ): Long
+    @JvmStatic external fun detectAndDecodePixelsRoi(
+        nativeDetector: Long,
+        pixels: ByteBuffer,
+        format: Int,
+        width: Int,
+        height: Int,
+        stride: Int,
+        offset: Int,
+        length: Int,
+        x: Int,
+        y: Int,
+        regionWidth: Int,
+        regionHeight: Int
+    ): Long
+    @JvmStatic external fun detectAndDecodeBitmapRoi(
+        nativeDetector: Long,
+        bitmap: Bitmap,
+        x: Int,
+        y: Int,
+        regionWidth: Int,
+        regionHeight: Int
+    ): Long
     @JvmStatic external fun detectAndDecodeBitmap(nativeDetector: Long, bitmap: Bitmap): Long
     @JvmStatic external fun isNativeBitmapSupported(): Boolean
     @JvmStatic external fun releaseResult(nativeResult: Long)
