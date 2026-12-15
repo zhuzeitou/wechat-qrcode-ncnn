@@ -371,9 +371,32 @@ means packed), and keep the bytes unchanged until return. Coordinates
 always start at the image's top left. Packed top-down Gray8 is borrowed
 directly; other layouts are normalized while producing grayscale pixels.
 
+To scan a region of interest (ROI), pass the **full** image and its stride.
+The caller guarantees enough readable bytes for the full image through
+the last active pixel (no final row padding required).
+
+```c
+const zzt_qrcode_region_t region = {640, 220, 640, 640}; // x, y, width, height
+zzt_qrcode_result_h matches = NULL;
+if (zzt_qrcode_detect_and_decode_pixels_roi(detector, pixels, ZZT_QRCODE_PIXEL_GRAY,
+        1920, 1080, stride, ZZT_QRCODE_ROW_ORDER_TOP_DOWN, &region, &matches) == ZZT_QRCODE_OK) {
+    // Read texts and points here. Points already include the region origin.
+    zzt_qrcode_release_result(matches);
+}
+```
+
+`NULL` selects the full frame. Across all wrappers, regions use integer
+pixels from the top left, excluding the right and bottom edges. Empty or
+out-of-bounds rectangles are rejected, not clipped. Only pixels inside the
+region are decoded; there is no automatic expansion or full-frame retry.
+Allow quiet space around the code. A partially cropped code may still decode.
+Returned points always use full-image coordinates, independent of row order.
+Map preview rotation, scaling and cropping to image pixels in the app.
+
 Desktop builds with `-DZZT_BUILD_TESTS=ON` include `qrcodebenchmark`.
 Run `qrcodebenchmark --warmup 5 --iterations 20 --json` for synthetic
-workloads; use `--row-order bottom-up` to select bottom-up inputs.
+workloads; use `--row-order bottom-up` to select bottom-up inputs or
+`--scenario roi --include-4k` to compare regions with full frames.
 
 ```cpp
 #include "zzt_qrcode/qrcode.h"

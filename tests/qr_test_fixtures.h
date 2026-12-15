@@ -2,7 +2,6 @@
 #define ZZT_QRCODE_TESTS_QR_TEST_FIXTURES_H
 
 #include <algorithm>
-#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -73,61 +72,10 @@ inline int bytes_per_pixel(zzt_qrcode_pixel_format_t format) {
     return 0;
 }
 
-struct PixelRegion {
-    int x = 0, y = 0, width = 0, height = 0;
-
-    bool fits(int image_width, int image_height) const {
-        return x >= 0 && y >= 0 && width > 0 && height > 0 &&
-               x <= image_width && y <= image_height &&
-               width <= image_width - x && height <= image_height - y;
-    }
-};
-
-struct PixelRegionSlice {
-    const unsigned char *pixels = nullptr;
-    int width = 0, height = 0, stride = 0;
-};
-
-// The origin is always top-left; only the memory offset depends on row order.
-inline bool slice_pixel_region(const unsigned char *pixels, zzt_qrcode_pixel_format_t format,
-                               int image_width, int image_height, int image_stride,
-                               zzt_qrcode_row_order_t row_order, const PixelRegion &region,
-                               PixelRegionSlice &out_slice) {
-    out_slice = {};
-    const int bpp = bytes_per_pixel(format);
-    if (!pixels || !bpp || !region.fits(image_width, image_height) ||
-        (row_order != ZZT_QRCODE_ROW_ORDER_TOP_DOWN && row_order != ZZT_QRCODE_ROW_ORDER_BOTTOM_UP))
-        return false;
-    const uint64_t row = uint64_t(image_width) * bpp;
-    if (row > INT_MAX || image_stride < 0 || (image_stride && uint64_t(image_stride) < row)) return false;
-    const uint64_t step = image_stride ? uint64_t(image_stride) : row;
-    if (uint64_t(image_height - 1) * step > SIZE_MAX - row) return false;
-    const int first = row_order == ZZT_QRCODE_ROW_ORDER_BOTTOM_UP
-                      ? image_height - region.y - region.height : region.y;
-    // A packed parent still needs an explicit stride for a narrower view.
-    const size_t offset = size_t(first * step + uint64_t(region.x) * bpp);
-    out_slice = {pixels + offset, region.width, region.height, int(step)};
-    return true;
-}
-
-inline zzt_qrcode_error_t detect_and_decode_pixel_region(
-        zzt_qrcode_detector_h detector, const unsigned char *pixels, zzt_qrcode_pixel_format_t format,
-        int image_width, int image_height, int image_stride, zzt_qrcode_row_order_t row_order,
-        const PixelRegion *region, zzt_qrcode_result_h *out_result) {
-    if (!out_result) return ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
-    *out_result = nullptr;
-    PixelRegionSlice view{pixels, image_width, image_height, image_stride};
-    if (region && !slice_pixel_region(pixels, format, image_width, image_height, image_stride, row_order, *region, view))
-        return ZZT_QRCODE_ERROR_INVALID_ARGUMENT;
-    return zzt_qrcode_detect_and_decode_pixels_ex(detector, view.pixels, format, view.width, view.height,
-                                                  view.stride, row_order, out_result);
-}
-
-inline void translate_region_points(std::vector<float> &points, const PixelRegion &region) {
-    for (size_t i = 0; i + 1 < points.size(); i += 2) {
-        points[i] += float(region.x);
-        points[i + 1] += float(region.y);
-    }
+inline bool region_fits(const zzt_qrcode_region_t &r, int image_width, int image_height) {
+    return r.x >= 0 && r.y >= 0 && r.width > 0 && r.height > 0 &&
+           r.x <= image_width && r.y <= image_height &&
+           r.width <= image_width - r.x && r.height <= image_height - r.y;
 }
 
 inline void write_pixel(unsigned char *px, zzt_qrcode_pixel_format_t format, unsigned char v) {

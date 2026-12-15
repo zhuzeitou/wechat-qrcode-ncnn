@@ -27,10 +27,10 @@ struct Options {
     int width = 0, height = 0, stride = 0, warmup = 5, iterations = 30, format = -1;
     int row_order = -1;
     bool has_roi = false;
-    PixelRegion roi;
+    zzt_qrcode_region_t roi{};
 };
 
-PixelRegion parse_roi(std::string_view text) {
+zzt_qrcode_region_t parse_roi(std::string_view text) {
     const char* next = text.data();
     const char* end = next + text.size();
     auto field = [&](int minimum, bool last = false) {
@@ -108,7 +108,7 @@ struct QrPlacement {
     int quiet_zone = 4;
     bool gradient = false;
 
-    bool inside(const PixelRegion& r) const {
+    bool inside(const zzt_qrcode_region_t& r) const {
         // The symbol must fit; the quiet zone may be clipped.
         const int x = offset_x + quiet_zone * module_size;
         const int y = offset_y + quiet_zone * module_size;
@@ -132,7 +132,7 @@ struct Case {
     int stride = 0, expected = 1;
     int row_order = ZZT_QRCODE_ROW_ORDER_TOP_DOWN;
     bool has_roi = false;
-    PixelRegion roi;
+    zzt_qrcode_region_t roi{};
     std::vector<QrPlacement> placements;
     std::vector<std::string> expected_texts;
 };
@@ -140,7 +140,7 @@ struct Case {
 std::vector<Case> roi_scenarios(bool include4k) {
     struct View {
         const char* suffix;
-        PixelRegion region{};
+        zzt_qrcode_region_t region{};
     };
     constexpr View full{"full"}, square1080{"1080", {420, 0, 1080, 1080}},
                    square720{"720", {600, 180, 720, 720}}, square640{"640", {640, 220, 640, 640}},
@@ -251,7 +251,7 @@ std::vector<Case> scenarios(const Options& o) {
             c.has_roi = true;
             c.roi = o.roi;
         }
-        if (c.has_roi && !c.roi.fits(c.width, c.height))
+        if (c.has_roi && !region_fits(c.roi, c.width, c.height))
             throw std::invalid_argument("roi out of bounds for scenario " + c.name);
         if (c.expected > 0 && c.placements.empty()) {
             const int module = c.name == "1080p_gray_packed_small" ? 3 : std::max(1, std::min(c.width, c.height) / 60);
@@ -368,9 +368,9 @@ void benchmark(const Case& c, const Options& o, std::ostream& out) {
         auto& result = guard.handle;
         const auto before = Clock::now();
         if (c.has_roi)
-            check(detect_and_decode_pixel_region(run.detector, bytes.data(), c.format, c.width, c.height,
-                                                  c.stride, static_cast<zzt_qrcode_row_order_t>(c.row_order),
-                                                  &c.roi, &result));
+            check(zzt_qrcode_detect_and_decode_pixels_roi(run.detector, bytes.data(), c.format, c.width, c.height,
+                                                          c.stride, static_cast<zzt_qrcode_row_order_t>(c.row_order),
+                                                          &c.roi, &result));
         else if (c.width && c.row_order == ZZT_QRCODE_ROW_ORDER_BOTTOM_UP)
             check(zzt_qrcode_detect_and_decode_pixels_ex(run.detector, bytes.data(), c.format, c.width, c.height,
                                                          c.stride, ZZT_QRCODE_ROW_ORDER_BOTTOM_UP, &result));
