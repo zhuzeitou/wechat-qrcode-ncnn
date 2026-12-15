@@ -200,26 +200,106 @@ public final class QrcodeFrameProcessor implements AutoCloseable {
             InputOwnership ownership,
             Runnable onRelease
     ) {
+        return submit(pixels, format, width, height, stride, null, ownership, onRelease);
+    }
+
+    /**
+     * Submits a direct {@link ByteBuffer} frame within a region of interest using
+     * {@link InputOwnership#BORROW} and no release callback.
+     *
+     * @see #submit(ByteBuffer, PixelFormat, int, int, int, QrcodeRegion, InputOwnership, Runnable)
+     */
+    public QrcodeFrameSubmitResult submit(
+            ByteBuffer pixels,
+            PixelFormat format,
+            int width,
+            int height,
+            int stride,
+            QrcodeRegion region
+    ) {
+        return submit(pixels, format, width, height, stride, region, InputOwnership.BORROW, null);
+    }
+
+    /**
+     * Submits a direct {@link ByteBuffer} frame within a region of interest without a release
+     * callback.
+     *
+     * @see #submit(ByteBuffer, PixelFormat, int, int, int, QrcodeRegion, InputOwnership, Runnable)
+     */
+    public QrcodeFrameSubmitResult submit(
+            ByteBuffer pixels,
+            PixelFormat format,
+            int width,
+            int height,
+            int stride,
+            QrcodeRegion region,
+            InputOwnership ownership
+    ) {
+        return submit(pixels, format, width, height, stride, region, ownership, null);
+    }
+
+    /**
+     * Submits a direct {@link ByteBuffer} frame within a region of interest.
+     * <p>
+     * Passing {@code region == null} behaves identically to the full-frame overload. Invalid
+     * regions are rejected with {@link QrcodeFrameSubmitResult#REJECTED_INVALID_ARGUMENT} before
+     * any copy, gate, or release callback. {@link InputOwnership#COPY} snapshots only the ROI rows
+     * into a tightly packed array synchronously, while {@link InputOwnership#BORROW} decodes the
+     * full image in place with the region forwarded to native. Returned result points are in
+     * full-image top-left coordinates.
+     *
+     * @param pixels    The direct full-image pixel buffer.
+     * @param format    The pixel format.
+     * @param width     The full image width in pixels.
+     * @param height    The full image height in pixels.
+     * @param stride    Bytes between row starts, or 0 for tightly packed rows.
+     * @param region    The region of interest, or {@code null} for the full image.
+     * @param ownership Buffer ownership policy.
+     * @param onRelease Optional release callback; see the class-level release contract.
+     * @return the submission result.
+     */
+    public QrcodeFrameSubmitResult submit(
+            ByteBuffer pixels,
+            PixelFormat format,
+            int width,
+            int height,
+            int stride,
+            QrcodeRegion region,
+            InputOwnership ownership,
+            Runnable onRelease
+    ) {
         QrcodeDetector.DirectPixelBufferLayout layout = null;
         if (pixels != null && format != null && ownership != null) {
             layout = QrcodeDetector.validateDirectPixelBuffer(pixels, format, width, height, stride);
         }
-        if (layout == null) {
+        if (layout == null || (region != null && !region.fits(width, height))) {
             synchronized (lock) {
                 submittedFrames++;
             }
             return QrcodeFrameSubmitResult.REJECTED_INVALID_ARGUMENT;
         }
         if (ownership == InputOwnership.COPY) {
+            if (region == null) {
+                return submitCopy(
+                        () -> QrcodeDetector.snapshotDirectPixelBuffer(pixels, format, width, height, stride),
+                        format,
+                        width,
+                        height,
+                        0,
+                        0,
+                        onRelease);
+            }
             return submitCopy(
-                    () -> QrcodeDetector.snapshotDirectPixelBuffer(pixels, format, width, height, stride),
+                    () -> QrcodeDetector.snapshotDirectPixelBuffer(pixels, format, width, height, stride, region),
                     format,
-                    width,
-                    height,
+                    region.width,
+                    region.height,
+                    region.x,
+                    region.y,
                     onRelease);
         }
         ByteBuffer frozenView = pixels.duplicate();
-        return acceptBorrowed(Frame.buffer(frozenView, format, width, height, stride, onRelease));
+        return acceptBorrowed(Frame.buffer(frozenView, format, width, height, stride, region, onRelease));
     }
 
     /**
@@ -290,10 +370,78 @@ public final class QrcodeFrameProcessor implements AutoCloseable {
             InputOwnership ownership,
             Runnable onRelease
     ) {
+        return submit(pixels, format, width, height, stride, null, ownership, onRelease);
+    }
+
+    /**
+     * Submits a {@code byte[]} frame within a region of interest using
+     * {@link InputOwnership#BORROW} and no release callback.
+     *
+     * @see #submit(byte[], PixelFormat, int, int, int, QrcodeRegion, InputOwnership, Runnable)
+     */
+    public QrcodeFrameSubmitResult submit(
+            byte[] pixels,
+            PixelFormat format,
+            int width,
+            int height,
+            int stride,
+            QrcodeRegion region
+    ) {
+        return submit(pixels, format, width, height, stride, region, InputOwnership.BORROW, null);
+    }
+
+    /**
+     * Submits a {@code byte[]} frame within a region of interest without a release callback.
+     *
+     * @see #submit(byte[], PixelFormat, int, int, int, QrcodeRegion, InputOwnership, Runnable)
+     */
+    public QrcodeFrameSubmitResult submit(
+            byte[] pixels,
+            PixelFormat format,
+            int width,
+            int height,
+            int stride,
+            QrcodeRegion region,
+            InputOwnership ownership
+    ) {
+        return submit(pixels, format, width, height, stride, region, ownership, null);
+    }
+
+    /**
+     * Submits a {@code byte[]} frame within a region of interest.
+     * <p>
+     * Passing {@code region == null} behaves identically to the full-frame overload. Invalid
+     * regions are rejected with {@link QrcodeFrameSubmitResult#REJECTED_INVALID_ARGUMENT} before
+     * any copy, gate, or release callback. {@link InputOwnership#COPY} snapshots only the ROI rows
+     * into a tightly packed array synchronously, while {@link InputOwnership#BORROW} decodes the
+     * full image in place with the region forwarded to native. Returned result points are in
+     * full-image top-left coordinates.
+     *
+     * @param pixels    The full-image pixel bytes.
+     * @param format    The pixel format.
+     * @param width     The full image width in pixels.
+     * @param height    The full image height in pixels.
+     * @param stride    Bytes between row starts, or 0 for tightly packed rows.
+     * @param region    The region of interest, or {@code null} for the full image.
+     * @param ownership Buffer ownership policy.
+     * @param onRelease Optional release callback; see the class-level release contract.
+     * @return the submission result.
+     */
+    public QrcodeFrameSubmitResult submit(
+            byte[] pixels,
+            PixelFormat format,
+            int width,
+            int height,
+            int stride,
+            QrcodeRegion region,
+            InputOwnership ownership,
+            Runnable onRelease
+    ) {
         boolean valid = pixels != null
                 && format != null
                 && ownership != null
-                && QrcodeDetector.computePackedPixelBytes(pixels, format, width, height, stride) >= 0;
+                && QrcodeDetector.computePackedPixelBytes(pixels, format, width, height, stride) >= 0
+                && (region == null || region.fits(width, height));
         if (!valid) {
             synchronized (lock) {
                 submittedFrames++;
@@ -301,14 +449,26 @@ public final class QrcodeFrameProcessor implements AutoCloseable {
             return QrcodeFrameSubmitResult.REJECTED_INVALID_ARGUMENT;
         }
         if (ownership == InputOwnership.COPY) {
+            if (region == null) {
+                return submitCopy(
+                        () -> QrcodeDetector.snapshotPixelArray(pixels, format, width, height, stride),
+                        format,
+                        width,
+                        height,
+                        0,
+                        0,
+                        onRelease);
+            }
             return submitCopy(
-                    () -> QrcodeDetector.snapshotPixelArray(pixels, format, width, height, stride),
+                    () -> QrcodeDetector.snapshotPixelArray(pixels, format, width, height, stride, region),
                     format,
-                    width,
-                    height,
+                    region.width,
+                    region.height,
+                    region.x,
+                    region.y,
                     onRelease);
         }
-        return acceptBorrowed(Frame.pixels(pixels, format, width, height, stride, onRelease));
+        return acceptBorrowed(Frame.pixels(pixels, format, width, height, stride, region, onRelease));
     }
 
     /**
@@ -368,6 +528,8 @@ public final class QrcodeFrameProcessor implements AutoCloseable {
             PixelFormat format,
             int width,
             int height,
+            int originX,
+            int originY,
             Runnable onRelease
     ) {
         boolean reservedBusy;
@@ -404,7 +566,7 @@ public final class QrcodeFrameProcessor implements AutoCloseable {
             }
             return QrcodeFrameSubmitResult.REJECTED_INVALID_ARGUMENT;
         }
-        return installSnapshot(snapshot, format, width, height, reservedBusy, onRelease);
+        return installSnapshot(snapshot, format, width, height, originX, originY, reservedBusy, onRelease);
     }
 
     /**
@@ -415,10 +577,12 @@ public final class QrcodeFrameProcessor implements AutoCloseable {
             PixelFormat format,
             int width,
             int height,
+            int originX,
+            int originY,
             boolean reservedBusy,
             Runnable onRelease
     ) {
-        Frame frame = Frame.pixels(snapshot, format, width, height, 0, null);
+        Frame frame = Frame.copiedSnapshot(snapshot, format, width, height, originX, originY);
         Frame replaced = null;
         boolean startWorker = false;
         synchronized (lock) {
@@ -547,25 +711,34 @@ public final class QrcodeFrameProcessor implements AutoCloseable {
             Frame current;
             synchronized (lock) {
                 current = pendingFrame;
-                pendingFrame = null;
-            }
-            if (current == null) {
-                synchronized (lock) {
-                    if (pendingFrame == null) {
-                        busy = false;
-                    }
+                if (current == null) {
+                    busy = false;
+                    return;
                 }
-                return;
+                pendingFrame = null;
             }
 
             long start = nanoClock.getAsLong();
             QrcodeResults results;
             try {
-                results = current.pixelBytes != null
-                        ? detector.detectQRCodeSync(current.pixelBytes, current.format,
-                                current.width, current.height, current.stride)
-                        : detector.detectQRCodeSync(current.pixelBuffer, current.format,
+                if (current.pixelBytes != null) {
+                    if (current.region != null) {
+                        results = detector.detectQRCodeSync(current.pixelBytes, current.format,
+                                current.width, current.height, current.stride, current.region);
+                    } else if (current.originX != 0 || current.originY != 0) {
+                        results = detector.detectPackedSnapshotSync(current.pixelBytes, current.format,
+                                current.width, current.height, current.originX, current.originY);
+                    } else {
+                        results = detector.detectQRCodeSync(current.pixelBytes, current.format,
                                 current.width, current.height, current.stride);
+                    }
+                } else if (current.region != null) {
+                    results = detector.detectQRCodeSync(current.pixelBuffer, current.format,
+                            current.width, current.height, current.stride, current.region);
+                } else {
+                    results = detector.detectQRCodeSync(current.pixelBuffer, current.format,
+                            current.width, current.height, current.stride);
+                }
             } catch (RuntimeException e) {
                 results = QrcodeResults.fromError(QrcodeResults.QrcodeErrorCode.ERROR_INTERNAL);
             } finally {
@@ -577,7 +750,7 @@ public final class QrcodeFrameProcessor implements AutoCloseable {
                 elapsed = 0L;
             }
 
-            Frame next;
+            boolean hasNext;
             boolean deliver;
             synchronized (lock) {
                 processedFrames++;
@@ -586,16 +759,17 @@ public final class QrcodeFrameProcessor implements AutoCloseable {
                     failedFrames++;
                 }
                 deliver = !closed;
-                next = closed ? null : pendingFrame;
-                pendingFrame = null;
-                if (next == null) {
+                // Leave the next frame in the slot until the loop claims it. A newer
+                // submission or close can still replace or release it during delivery.
+                hasNext = pendingFrame != null;
+                if (!hasNext) {
                     busy = false;
                 }
             }
             if (deliver) {
                 deliverResult(results);
             }
-            if (next == null) {
+            if (!hasNext) {
                 return;
             }
         }
@@ -649,6 +823,9 @@ public final class QrcodeFrameProcessor implements AutoCloseable {
         final int width;
         final int height;
         final int stride;
+        final QrcodeRegion region;
+        final int originX;
+        final int originY;
         private final Runnable onRelease;
         private boolean released;
 
@@ -659,6 +836,9 @@ public final class QrcodeFrameProcessor implements AutoCloseable {
                 int width,
                 int height,
                 int stride,
+                QrcodeRegion region,
+                int originX,
+                int originY,
                 Runnable onRelease
         ) {
             this.pixelBytes = pixelBytes;
@@ -667,6 +847,9 @@ public final class QrcodeFrameProcessor implements AutoCloseable {
             this.width = width;
             this.height = height;
             this.stride = stride;
+            this.region = region;
+            this.originX = originX;
+            this.originY = originY;
             this.onRelease = onRelease;
         }
 
@@ -676,9 +859,21 @@ public final class QrcodeFrameProcessor implements AutoCloseable {
                 int width,
                 int height,
                 int stride,
+                QrcodeRegion region,
                 Runnable onRelease
         ) {
-            return new Frame(pixelBytes, null, format, width, height, stride, onRelease);
+            return new Frame(pixelBytes, null, format, width, height, stride, region, 0, 0, onRelease);
+        }
+
+        static Frame copiedSnapshot(
+                byte[] snapshot,
+                PixelFormat format,
+                int width,
+                int height,
+                int originX,
+                int originY
+        ) {
+            return new Frame(snapshot, null, format, width, height, 0, null, originX, originY, null);
         }
 
         static Frame buffer(
@@ -687,9 +882,10 @@ public final class QrcodeFrameProcessor implements AutoCloseable {
                 int width,
                 int height,
                 int stride,
+                QrcodeRegion region,
                 Runnable onRelease
         ) {
-            return new Frame(null, pixelBuffer, format, width, height, stride, onRelease);
+            return new Frame(null, pixelBuffer, format, width, height, stride, region, 0, 0, onRelease);
         }
 
         void releaseOnce() {

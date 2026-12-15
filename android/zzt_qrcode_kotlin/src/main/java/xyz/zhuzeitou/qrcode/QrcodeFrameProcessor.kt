@@ -120,6 +120,9 @@ class QrcodeFrameProcessor internal constructor(
     private class Frame(
         private val decodeBlock: () -> QrcodeResults,
         private val onRelease: Runnable?,
+        internal val region: QrcodeRegion? = null,
+        internal val originX: Int = 0,
+        internal val originY: Int = 0,
     ) {
         private val released = AtomicBoolean(false)
 
@@ -213,6 +216,57 @@ class QrcodeFrameProcessor internal constructor(
     }
 
     /**
+     * Submits a direct [ByteBuffer] region frame.
+     *
+     * [region] uses top-left full-image pixel coordinates and must lie completely inside the
+     * described image; invalid regions are rejected with
+     * [QrcodeFrameSubmitResult.REJECTED_INVALID_ARGUMENT] before any snapshot or gate. A null
+     * [region] is equivalent to the full-image overload. See the class documentation for the
+     * `onRelease` contract.
+     */
+    @JvmOverloads
+    fun submit(
+        pixels: ByteBuffer?,
+        format: PixelFormat,
+        width: Int,
+        height: Int,
+        stride: Int,
+        region: QrcodeRegion?,
+        ownership: InputOwnership = InputOwnership.BORROW,
+        onRelease: Runnable? = null,
+    ): QrcodeFrameSubmitResult {
+        val buffer = pixels ?: return reject()
+        if (detector.validateDirectPixelBuffer(buffer, format, width, height, stride) != null) {
+            return reject()
+        }
+        if (region != null && !region.fits(width, height)) return reject()
+        val frozen = buffer.duplicate()
+        return when (ownership) {
+            InputOwnership.BORROW -> acceptBorrow(
+                onRelease = onRelease,
+                decode = {
+                    detector.detectQRCodeSync(frozen, format, width, height, stride, region)
+                },
+                region = region,
+            )
+            InputOwnership.COPY -> acceptCopy(
+                snapshot = {
+                    detector.snapshotDirectPixelBuffer(
+                        frozen, format, width, height, stride, region
+                    )
+                },
+                decodeSnapshot = { packed ->
+                    decodePackedSnapshot(packed, format, width, height, region)
+                },
+                onRelease = onRelease,
+                region = region,
+                originX = region?.x ?: 0,
+                originY = region?.y ?: 0,
+            )
+        }
+    }
+
+    /**
      * Submits a raw pixel [ByteArray] frame.
      *
      * The layout is validated synchronously; invalid dimensions or a too-small buffer return
@@ -241,6 +295,56 @@ class QrcodeFrameProcessor internal constructor(
                 snapshot = { packByteArray(input, format, width, height, stride) },
                 decodeSnapshot = { packed -> detector.detectQRCodeSync(packed, format, width, height, 0) },
                 onRelease = onRelease,
+            )
+        }
+    }
+
+    /**
+     * Submits a raw pixel [ByteArray] region frame.
+     *
+     * [region] uses top-left full-image pixel coordinates and must lie completely inside the
+     * described image; invalid regions are rejected with
+     * [QrcodeFrameSubmitResult.REJECTED_INVALID_ARGUMENT] before any snapshot or gate. A null
+     * [region] is equivalent to the full-image overload. See the class documentation for the
+     * `onRelease` contract.
+     */
+    @JvmOverloads
+    fun submit(
+        pixels: ByteArray?,
+        format: PixelFormat,
+        width: Int,
+        height: Int,
+        stride: Int,
+        region: QrcodeRegion?,
+        ownership: InputOwnership = InputOwnership.BORROW,
+        onRelease: Runnable? = null,
+    ): QrcodeFrameSubmitResult {
+        val input = pixels ?: return reject()
+        if (!validateByteArray(input, format, width, height, stride)) return reject()
+        if (region != null && !region.fits(width, height)) return reject()
+        return when (ownership) {
+            InputOwnership.BORROW -> acceptBorrow(
+                onRelease = onRelease,
+                decode = {
+                    detector.detectQRCodeSync(input, format, width, height, stride, region)
+                },
+                region = region,
+            )
+            InputOwnership.COPY -> acceptCopy(
+                snapshot = {
+                    if (region == null) {
+                        packByteArray(input, format, width, height, stride)
+                    } else {
+                        detector.snapshotPixelArray(input, format, width, height, stride, region)
+                    }
+                },
+                decodeSnapshot = { packed ->
+                    decodePackedSnapshot(packed, format, width, height, region)
+                },
+                onRelease = onRelease,
+                region = region,
+                originX = region?.x ?: 0,
+                originY = region?.y ?: 0,
             )
         }
     }
@@ -308,10 +412,11 @@ class QrcodeFrameProcessor internal constructor(
 
     private fun acceptBorrow(
         onRelease: Runnable?,
+        region: QrcodeRegion? = null,
         decode: () -> QrcodeResults,
     ): QrcodeFrameSubmitResult {
         val now = nanoClock()
-        val frame = Frame(decode, onRelease)
+        val frame = Frame(decode, onRelease, region)
         var startWorker = false
         var replaced: Frame? = null
         synchronized(lock) {
@@ -340,6 +445,9 @@ class QrcodeFrameProcessor internal constructor(
         snapshot: () -> ByteArray?,
         decodeSnapshot: (ByteArray) -> QrcodeResults,
         onRelease: Runnable?,
+        region: QrcodeRegion? = null,
+        originX: Int = 0,
+        originY: Int = 0,
     ): QrcodeFrameSubmitResult {
         synchronized(lock) {
             submittedFrames++
@@ -358,7 +466,7 @@ class QrcodeFrameProcessor internal constructor(
             synchronized(lock) { preparing = false }
             return QrcodeFrameSubmitResult.REJECTED_INVALID_ARGUMENT
         }
-        val frame = Frame({ decodeSnapshot(packed) }, onRelease)
+        val frame = Frame({ decodeSnapshot(packed) }, onRelease, region, originX, originY)
         var startWorker = false
         var replaced: Frame? = null
         val accepted = synchronized(lock) {
@@ -450,6 +558,20 @@ class QrcodeFrameProcessor internal constructor(
         }
     }
 
+    private fun decodePackedSnapshot(
+        packed: ByteArray,
+        format: PixelFormat,
+        width: Int,
+        height: Int,
+        region: QrcodeRegion?,
+    ): QrcodeResults = if (region == null) {
+        detector.detectQRCodeSync(packed, format, width, height, 0)
+    } else {
+        detector.detectPackedSnapshotSync(
+            packed, format, region.width, region.height, region.x, region.y
+        )
+    }
+
     private fun validateByteArray(
         pixels: ByteArray,
         format: PixelFormat,
@@ -457,14 +579,11 @@ class QrcodeFrameProcessor internal constructor(
         height: Int,
         stride: Int,
     ): Boolean {
-        if (width <= 0 || height <= 0 || stride < 0) return false
-        val rowBytes = width.toLong() * format.bytesPerPixel
-        val rowStep = if (stride == 0) rowBytes else stride.toLong()
-        if (rowStep < rowBytes) return false
-        if (rowBytes > pixels.size) return false
-        if (height > 1 && rowStep > (pixels.size - rowBytes) / (height - 1)) return false
-        // Packed COPY snapshots are backed by a single ByteArray; keep them addressable.
-        return rowBytes * height <= Int.MAX_VALUE
+        if (detector.validatePixelArrayLayout(pixels, format, width, height, stride) != null) {
+            return false
+        }
+        // Packed full-frame snapshots are backed by a single ByteArray; keep them addressable.
+        return width.toLong() * format.bytesPerPixel * height <= Int.MAX_VALUE
     }
 
     private fun packByteArray(

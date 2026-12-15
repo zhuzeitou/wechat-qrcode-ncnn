@@ -1,5 +1,6 @@
 package xyz.zhuzeitou.qrcode
 
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -139,6 +140,286 @@ class QrcodeFrameProcessorTest {
         val stats = processor.getStats()
         assertEquals(7L, stats.submittedFrames)
         assertEquals(0L, stats.acceptedFrames)
+        assertEquals(0L, stats.droppedFrames)
+    }
+
+    @Test
+    fun invalidRoiIsRejectedBeforeSnapshotGateOrRelease() {
+        val bridge = FakeNativeBridge()
+        val worker = ManualExecutor()
+        val processor = newProcessor(newDetector(bridge), workerExecutor = worker)
+        val releases = mutableListOf<String>()
+        val release = Runnable { releases.add("release") }
+        val invalid = QrcodeRegion(3, 0, 2, 1)
+
+        assertEquals(
+            QrcodeFrameSubmitResult.REJECTED_INVALID_ARGUMENT,
+            processor.submit(
+                gray2x2(1, 2, 3, 4), PixelFormat.GRAY, 2, 2, stride = 0, region = invalid,
+                ownership = InputOwnership.COPY, onRelease = release,
+            ),
+        )
+        assertEquals(
+            QrcodeFrameSubmitResult.REJECTED_INVALID_ARGUMENT,
+            processor.submit(
+                ByteBuffer.allocateDirect(4), PixelFormat.GRAY, 2, 2, stride = 0,
+                region = invalid, ownership = InputOwnership.COPY, onRelease = release,
+            ),
+        )
+        assertTrue(releases.isEmpty())
+        assertEquals(0, worker.pending)
+        assertEquals(0, bridge.decodeCallCount.get())
+        val stats = processor.getStats()
+        assertEquals(2L, stats.submittedFrames)
+        assertEquals(0L, stats.acceptedFrames)
+        assertEquals(0L, stats.droppedFrames)
+    }
+
+    @Test
+    fun roiCopySnapshotsOnlyRegionBytesAndReleasesBeforeDecode() {
+        val bridge = FakeNativeBridge().apply { returnSingleHello() }
+        var seenPixels: ByteArray? = null
+        var seenWidth = -1
+        var seenHeight = -1
+        var seenStride = -1
+        bridge.onDetectPixelsByte = { _, pixels, _, width, height, stride ->
+            seenPixels = pixels.copyOf()
+            seenWidth = width
+            seenHeight = height
+            seenStride = stride
+            bridge.nextResultHandle.incrementAndGet()
+        }
+        val worker = ManualExecutor()
+        val events = mutableListOf<String>()
+        val processor = newProcessor(
+            newDetector(bridge),
+            workerExecutor = worker,
+            callback = QrcodeCallback { events.add("callback") },
+        )
+        val raw = ByteArray(92) { (it + 1).toByte() }
+        val region = QrcodeRegion(1, 1, 3, 2)
+        val expected = ByteArray(region.width * region.height * PixelFormat.RGBA.bytesPerPixel)
+        var index = 0
+        for (row in 0 until region.height) {
+            for (col in 0 until region.width * PixelFormat.RGBA.bytesPerPixel) {
+                expected[index++] = raw[(region.y + row) * 24 + region.x * 4 + col]
+            }
+        }
+
+        assertEquals(
+            QrcodeFrameSubmitResult.ACCEPTED,
+            processor.submit(
+                raw, PixelFormat.RGBA, 5, 4, stride = 24, region = region,
+                ownership = InputOwnership.COPY,
+                onRelease = Runnable { events.add("release") },
+            ),
+        )
+        assertEquals(listOf("release"), events)
+        raw.fill(0)
+        worker.runAll()
+        assertEquals(listOf("release", "callback"), events)
+        assertArrayEquals(expected, seenPixels)
+        assertEquals(3, seenWidth)
+        assertEquals(2, seenHeight)
+        assertEquals(0, seenStride)
+
+        // BORROW keeps the caller's source and releases only after the frame decodes.
+        var seenRegion: QrcodeRegion? = null
+        bridge.onDetectPixelsByteRoi = { _, _, _, _, _, _, x, y, w, h ->
+            seenRegion = QrcodeRegion(x, y, w, h)
+            bridge.nextResultHandle.incrementAndGet()
+        }
+        val borrowEvents = mutableListOf<String>()
+        val borrowWorker = ManualExecutor()
+        val borrowProcessor = newProcessor(
+            newDetector(bridge),
+            workerExecutor = borrowWorker,
+            callback = QrcodeCallback { borrowEvents.add("callback") },
+        )
+        val borrowRegion = QrcodeRegion(1, 0, 1, 2)
+        assertEquals(
+            QrcodeFrameSubmitResult.ACCEPTED,
+            borrowProcessor.submit(
+                gray2x2(5, 6, 7, 8), PixelFormat.GRAY, 2, 2, stride = 0,
+                region = borrowRegion, onRelease = Runnable { borrowEvents.add("release") },
+            ),
+        )
+        assertTrue(borrowEvents.isEmpty())
+        borrowWorker.runAll()
+        assertEquals(listOf("release", "callback"), borrowEvents)
+        assertEquals(borrowRegion, seenRegion)
+    }
+
+    @Test
+    fun roiCopyDirectBufferSnapshotsOnlyRegionBytesAndPreservesBounds() {
+        val bridge = FakeNativeBridge().apply { returnSingleHello() }
+        var seenPixels: ByteArray? = null
+        var seenWidth = -1
+        var seenHeight = -1
+        var seenStride = -1
+        bridge.onDetectPixelsByte = { _, pixels, _, width, height, stride ->
+            seenPixels = pixels.copyOf()
+            seenWidth = width
+            seenHeight = height
+            seenStride = stride
+            bridge.nextResultHandle.incrementAndGet()
+        }
+        val worker = ManualExecutor()
+        val processor = newProcessor(newDetector(bridge), workerExecutor = worker)
+        val raw = ByteArray(92) { (it + 1).toByte() }
+        val region = QrcodeRegion(1, 1, 3, 2)
+        val expected = ByteArray(region.width * region.height * PixelFormat.RGBA.bytesPerPixel)
+        var index = 0
+        for (row in 0 until region.height) {
+            for (col in 0 until region.width * PixelFormat.RGBA.bytesPerPixel) {
+                expected[index++] = raw[(region.y + row) * 24 + region.x * 4 + col]
+            }
+        }
+        val buffer = ByteBuffer.allocateDirect(128)
+        val start = 5
+        for (i in raw.indices) buffer.put(start + i, raw[i])
+        buffer.position(start)
+        buffer.limit(start + raw.size)
+
+        assertEquals(
+            QrcodeFrameSubmitResult.ACCEPTED,
+            processor.submit(
+                buffer, PixelFormat.RGBA, 5, 4, stride = 24, region = region,
+                ownership = InputOwnership.COPY,
+            ),
+        )
+        assertEquals(start, buffer.position())
+        assertEquals(start + raw.size, buffer.limit())
+        for (i in raw.indices) buffer.put(start + i, 0)
+        worker.runAll()
+        assertArrayEquals(expected, seenPixels)
+        assertEquals(3, seenWidth)
+        assertEquals(2, seenHeight)
+        assertEquals(0, seenStride)
+    }
+
+    @Test
+    fun roiCopyIsGatedBeforeSnapshotAndRelease() {
+        val busyBridge = FakeNativeBridge().apply { returnSingleHello() }
+        val busyWorker = ManualExecutor()
+        val busyProcessor = newProcessor(newDetector(busyBridge), workerExecutor = busyWorker)
+        var busyReleased = false
+        assertEquals(
+            QrcodeFrameSubmitResult.ACCEPTED,
+            busyProcessor.submit(
+                gray2x2(1, 0, 0, 0), PixelFormat.GRAY, 2, 2, stride = 0,
+                region = QrcodeRegion(0, 0, 1, 1),
+            ),
+        )
+        assertEquals(
+            QrcodeFrameSubmitResult.DROPPED_BUSY,
+            busyProcessor.submit(
+                gray2x2(2, 0, 0, 0), PixelFormat.GRAY, 2, 2, stride = 0,
+                region = QrcodeRegion(0, 0, 2, 1), ownership = InputOwnership.COPY,
+                onRelease = Runnable { busyReleased = true },
+            ),
+        )
+        assertFalse(busyReleased)
+        assertEquals(0, busyBridge.decodeCallCount.get())
+        busyWorker.runAll()
+        assertEquals(1, busyBridge.decodeCallCount.get())
+
+        var clockNanos = 0L
+        val throttleBridge = FakeNativeBridge().apply { returnSingleHello() }
+        val throttleWorker = ManualExecutor()
+        val throttleProcessor = newProcessor(
+            newDetector(throttleBridge),
+            QrcodeFrameProcessorOptions(maxFps = 10.0),
+            workerExecutor = throttleWorker,
+            clock = { clockNanos },
+        )
+        var throttledReleased = false
+        assertEquals(
+            QrcodeFrameSubmitResult.ACCEPTED,
+            throttleProcessor.submit(
+                gray2x2(1, 0, 0, 0), PixelFormat.GRAY, 2, 2, stride = 0,
+                region = QrcodeRegion(0, 0, 1, 1),
+            ),
+        )
+        clockNanos = 50_000_000L
+        assertEquals(
+            QrcodeFrameSubmitResult.DROPPED_THROTTLED,
+            throttleProcessor.submit(
+                gray2x2(2, 0, 0, 0), PixelFormat.GRAY, 2, 2, stride = 0,
+                region = QrcodeRegion(0, 0, 2, 1), ownership = InputOwnership.COPY,
+                onRelease = Runnable { throttledReleased = true },
+            ),
+        )
+        assertFalse(throttledReleased)
+        assertEquals(0, throttleBridge.decodeCallCount.get())
+        throttleWorker.runAll()
+        assertEquals(1, throttleBridge.decodeCallCount.get())
+
+        val closedBridge = FakeNativeBridge()
+        val closedProcessor = newProcessor(newDetector(closedBridge), workerExecutor = ManualExecutor())
+        closedProcessor.close()
+        var closedReleased = false
+        assertEquals(
+            QrcodeFrameSubmitResult.DROPPED_CLOSED,
+            closedProcessor.submit(
+                gray2x2(1, 0, 0, 0), PixelFormat.GRAY, 2, 2, stride = 0,
+                region = QrcodeRegion(0, 0, 1, 1), ownership = InputOwnership.COPY,
+                onRelease = Runnable { closedReleased = true },
+            ),
+        )
+        assertFalse(closedReleased)
+        assertEquals(0, closedBridge.decodeCallCount.get())
+    }
+
+    @Test
+    fun keepLatestReplacesPendingRoiAndReleasesSuperseded() {
+        val bridge = FakeNativeBridge().apply { returnSingleHello() }
+        val decodedRegions = mutableListOf<QrcodeRegion>()
+        bridge.onDetectPixelsByteRoi = { _, _, _, _, _, _, x, y, w, h ->
+            decodedRegions.add(QrcodeRegion(x, y, w, h))
+            bridge.nextResultHandle.incrementAndGet()
+        }
+        val worker = ManualExecutor()
+        val processor = newProcessor(
+            newDetector(bridge),
+            QrcodeFrameProcessorOptions(
+                backpressureStrategy = QrcodeFrameBackpressureStrategy.KEEP_LATEST
+            ),
+            workerExecutor = worker,
+        )
+        val releases = mutableListOf<String>()
+        val regionA = QrcodeRegion(0, 0, 1, 1)
+        val regionB = QrcodeRegion(0, 0, 2, 1)
+        val regionC = QrcodeRegion(0, 0, 1, 2)
+
+        fun submit(input: ByteArray, region: QrcodeRegion, name: String) = processor.submit(
+            input, PixelFormat.GRAY, 2, 2, stride = 0, region = region,
+            onRelease = Runnable { releases.add(name) },
+        )
+
+        assertEquals(
+            QrcodeFrameSubmitResult.ACCEPTED,
+            submit(gray2x2(1, 0, 0, 0), regionA, "a"),
+        )
+        assertEquals(
+            QrcodeFrameSubmitResult.ACCEPTED,
+            submit(gray2x2(2, 0, 0, 0), regionB, "b"),
+        )
+        assertEquals(
+            QrcodeFrameSubmitResult.ACCEPTED,
+            submit(gray2x2(3, 0, 0, 0), regionC, "c"),
+        )
+        assertEquals(listOf("b"), releases)
+        assertEquals(1, worker.pending)
+
+        worker.runAll()
+        assertEquals(listOf(regionA, regionC), decodedRegions)
+        assertEquals(listOf("b", "a", "c"), releases)
+        val stats = processor.getStats()
+        assertEquals(3L, stats.submittedFrames)
+        assertEquals(3L, stats.acceptedFrames)
+        assertEquals(2L, stats.processedFrames)
+        assertEquals(1L, stats.replacedFrames)
         assertEquals(0L, stats.droppedFrames)
     }
 

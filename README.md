@@ -671,6 +671,14 @@ and the plane's row stride. Use `byte[]` for heap-backed input. For one
 frame, `detectQRCodeSync(buffer, format, width, height, stride)` borrows the
 pixels until it returns. Keep the image open for that duration.
 
+For a scan window, pass a `QrcodeRegion(x, y, width, height)` after the
+stride, or use `detector.detectQRCodeSync(bitmap, region)`. Java and Kotlin
+return points in the original image's top-left coordinates. Omit the region
+to scan the entire image. For asynchronous pixel input, `COPY` takes a
+packed snapshot of just the selected rows and columns; `BORROW` keeps the
+original frame. Android's `Bitmap.copyPixelsToBuffer` fallback still copies
+the whole bitmap.
+
 For a stream, keep one processor per detector. The SDK does not require
 CameraX; this example uses a CameraX `ImageProxy` in the app:
 
@@ -681,9 +689,11 @@ val frames = QrcodeFrameProcessor(detector, QrcodeFrameProcessorOptions(maxFps =
 
 fun analyze(image: androidx.camera.core.ImageProxy) {
     val y = image.planes[0] // YUV_420_888
+    // Example: scan the central half, in unrotated image pixels.
+    val region = QrcodeRegion(image.width / 4, image.height / 4, image.width / 2, image.height / 2)
     if (y.pixelStride != 1 || !frames.submit(
             y.buffer, QrcodeDetector.PixelFormat.GRAY, image.width, image.height,
-            y.rowStride, QrcodeDetector.InputOwnership.BORROW, Runnable { image.close() }
+            y.rowStride, region, QrcodeDetector.InputOwnership.BORROW, Runnable { image.close() }
         ).isAccepted) image.close()
 }
 ```

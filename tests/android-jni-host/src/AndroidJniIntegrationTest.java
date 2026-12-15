@@ -5,13 +5,16 @@ import xyz.zhuzeitou.qrcode.LogLevel;
 import xyz.zhuzeitou.qrcode.NativeLib;
 import xyz.zhuzeitou.qrcode.QrcodeDetector;
 import xyz.zhuzeitou.qrcode.QrcodeDetectorOptions;
+import xyz.zhuzeitou.qrcode.QrcodeFrameBackpressureStrategy;
 import xyz.zhuzeitou.qrcode.QrcodeFrameProcessor;
+import xyz.zhuzeitou.qrcode.QrcodeFrameProcessorOptions;
 import xyz.zhuzeitou.qrcode.QrcodeFrameSubmitResult;
 import xyz.zhuzeitou.qrcode.QrcodeInitializationException;
 import xyz.zhuzeitou.qrcode.QrcodeLog;
 import xyz.zhuzeitou.qrcode.QrcodeLogCallback;
 import xyz.zhuzeitou.qrcode.QrcodeLogEvent;
 import xyz.zhuzeitou.qrcode.QrcodeLogger;
+import xyz.zhuzeitou.qrcode.QrcodeRegion;
 import xyz.zhuzeitou.qrcode.QrcodeResults;
 import xyz.zhuzeitou.qrcode.QrcodeResults.QrcodeErrorCode;
 
@@ -21,6 +24,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -58,6 +62,34 @@ public final class AndroidJniIntegrationTest {
             "#######.##.#.###..#.#"
     };
 
+    private static final String[] QR_V2 = {
+            "#######.#....#..#.#######",
+            "#.....#.#..###..#.#.....#",
+            "#.###.#.##..#...#.#.###.#",
+            "#.###.#.###.##.#..#.###.#",
+            "#.###.#..##.#.#.#.#.###.#",
+            "#.....#.###..#..#.#.....#",
+            "#######.#.#.#.#.#.#######",
+            "..........##..##.........",
+            "##..###...#.#.#....#.####",
+            "#....#..#....#..#.#.##.##",
+            "..#...#..##....##....##..",
+            ".#####.#.#..#..#...#.####",
+            "#..#.###...#..#.#.###.#..",
+            "#.####.####.##..#...#####",
+            "...####.##.##..#..###.#..",
+            "...#...###.#...#...##.###",
+            "###...#..##.#.########...",
+            "........##...#..#...#..##",
+            "#######..##.....#.#.#.#..",
+            "#.....#.##..#.###...#.###",
+            "#.###.#.#..#.##.######.##",
+            "#.###.#..#..#.#.#####..##",
+            "#.###.#..########..#.#.#.",
+            "#.....#.#.##.#.....##.##.",
+            "#######.###.##.....##..##"
+    };
+
     private static final int HELLO_SIDE = (QR_V1_HELLO.length + 2 * QR_QUIET_ZONE) * QR_MODULE_SIZE;
     private static final byte[] HELLO_GRAY_PIXELS = renderGrayQrPixels(QR_V1_HELLO, QR_MODULE_SIZE, QR_QUIET_ZONE);
     private static final byte[] HELLO_RGBA_PIXELS = renderRgbaQrPixels(QR_V1_HELLO, QR_MODULE_SIZE, QR_QUIET_ZONE);
@@ -82,6 +114,7 @@ public final class AndroidJniIntegrationTest {
         runTest("byteBufferZeroCopyPixels", AndroidJniIntegrationTest::testByteBufferZeroCopyPixels);
         runTest("byteBufferValidationAndOwnership", AndroidJniIntegrationTest::testByteBufferValidationAndOwnership);
         runTest("hostBitmapFallback", AndroidJniIntegrationTest::testHostBitmapFallback);
+        runTest("roiPixelBitmapAndFrameProcessor", AndroidJniIntegrationTest::testRoiPixelBitmapAndFrameProcessor);
         runTest("cameraFrameLifetime", AndroidJniIntegrationTest::testCameraFrameLifetime);
         runTest("mainThreadHandlerCancellation", AndroidJniIntegrationTest::testMainThreadHandlerCancellation);
 
@@ -1018,6 +1051,122 @@ public final class AndroidJniIntegrationTest {
         assertError(QrcodeErrorCode.ERROR_INVALID_HANDLE, closedResult.get(), "closed COPY fail-closed");
     }
 
+    private static void assertRegion(QrcodeResults reference, QrcodeResults actual, String text) {
+        assertEquals(QrcodeErrorCode.OK, actual.errorCode, "region decode");
+        assertEquals(1, actual.qrcodeResults.length, "exclude the other QR");
+        QrcodeResults.QrcodeResult match = actual.qrcodeResults[0];
+        assertEquals(text, match.text, "region payload");
+        QrcodeResults.ResultPoint[] points = Arrays.stream(reference.qrcodeResults)
+                .filter(r -> text.equals(r.text)).findFirst().orElseThrow().resultPoints;
+        assertEquals("HELLO".equals(text) ? 3 : 4, points.length, "reference localization");
+        assertEquals(points.length, match.resultPoints.length, "region localization");
+        for (int i = 0; i < points.length; i++) {
+            assertTrue(Math.abs(points[i].x - match.resultPoints[i].x) <= 2
+                    && Math.abs(points[i].y - match.resultPoints[i].y) <= 2,
+                    "full-image coordinates for " + text + " point " + i);
+        }
+    }
+
+    private static void testRoiPixelBitmapAndFrameProcessor() throws Exception {
+        final int width = 640, height = 360, stride = width + 9;
+        final String v2 = "ZZT-QRCODE-V2-TEST-001";
+        QrcodeRegion left = new QrcodeRegion(20, 20, HELLO_SIDE, HELLO_SIDE);
+        QrcodeRegion right = new QrcodeRegion(340, 70, 264, 264);
+        QrcodeDetector.PixelFormat gray = QrcodeDetector.PixelFormat.GRAY;
+        byte[] canvas = new byte[(height - 1) * stride + width];
+        Arrays.fill(canvas, (byte) 255);
+        for (QrcodeRegion r : new QrcodeRegion[]{left, right}) {
+            byte[] code = r == left ? HELLO_GRAY_PIXELS : renderGrayQrPixels(QR_V2, QR_MODULE_SIZE, QR_QUIET_ZONE);
+            for (int i = 0; i < r.height; i++) {
+                System.arraycopy(code, i * r.width, canvas, (r.y + i) * stride + r.x, r.width);
+            }
+        }
+        try (QrcodeDetector detector = new QrcodeDetector()) {
+            QrcodeResults full = detector.detectQRCodeSync(canvas, gray, width, height, stride);
+            assertEquals(QrcodeErrorCode.OK, full.errorCode, "reference decode");
+            assertEquals(2, full.qrcodeResults.length, "reference canvas");
+            assertRegion(full, detector.detectQRCodeSync(canvas, gray, width, height, stride, left), "HELLO");
+            ByteBuffer plane = ByteBuffer.allocateDirect(canvas.length + 37);
+            plane.position(21).put(canvas).limit(21 + canvas.length).position(21);
+            for (ByteBuffer view : new ByteBuffer[]{plane, plane.slice(), plane.asReadOnlyBuffer()}) {
+                int position = view.position(), limit = view.limit();
+                byte[] before = snapshot(view);
+                assertRegion(full, detector.detectQRCodeSync(view, gray, width, height, stride, right), v2);
+                assertBufferUnchanged(view, before, position, limit, "region plane");
+            }
+            // Even a small ROI at the start must not authorize a truncated parent frame.
+            assertEquals(0L, NativeLib.detectAndDecodePixelsRoi(0L, plane, 0, width, height, stride,
+                    21, canvas.length - 1, left.x, left.y, left.width, left.height), "short JNI window");
+            assertEquals(QrcodeErrorCode.ERROR_INVALID_ARGUMENT.getValue(), NativeLib.getLastError(),
+                    "parent bounds checked before detector handle");
+
+            byte[] rgba = new byte[width * height * 4];
+            for (int i = 0; i < width * height; i++) {
+                byte v = canvas[i / width * stride + i % width];
+                rgba[i * 4] = rgba[i * 4 + 1] = rgba[i * 4 + 2] = v;
+                rgba[i * 4 + 3] = (byte) 255;
+            }
+            FakeBitmap argb = FakeBitmap.argb8888(rgba, width, height, width * 4 + 16);
+            FakeBitmap rgb565 = FakeBitmap.rgb565(rgba, width, height);
+            assertRegion(full, detector.detectQRCodeSync(argb, right), v2);
+            assertRegion(full, detector.detectQRCodeSync(rgb565, right), v2);
+            assertEquals(1, argb.copyPixelsCalls, "padded pixel copy");
+            assertEquals(right.width * right.height, rgb565.lastGetPixels.length, "only selected ARGB pixels");
+
+            for (QrcodeDetector.InputOwnership ownership : QrcodeDetector.InputOwnership.values()) {
+                CompletableFuture<QrcodeResults> decoded = new CompletableFuture<>();
+                detector.detectQRCode(plane.asReadOnlyBuffer(), gray, width, height, stride, right, ownership,
+                        decoded::complete);
+                assertRegion(full, decoded.get(TIMEOUT_SECONDS, TimeUnit.SECONDS), v2);
+            }
+
+            // Hold A's release while the worker is busy. At delivery it may already be idle.
+            CountDownLatch first = new CountDownLatch(1), resume = new CountDownLatch(1);
+            CountDownLatch delivered = new CountDownLatch(2);
+            List<QrcodeResults> results = new CopyOnWriteArrayList<>();
+            AtomicInteger released = new AtomicInteger();
+            QrcodeFrameProcessorOptions options = new QrcodeFrameProcessorOptions(
+                    QrcodeFrameBackpressureStrategy.KEEP_LATEST);
+            Runnable releaseFirst = () -> {
+                released.incrementAndGet();
+                first.countDown();
+                try {
+                    if (!resume.await(TIMEOUT_SECONDS, TimeUnit.SECONDS)) throw new AssertionError("resume timeout");
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(e);
+                }
+            };
+            try (QrcodeFrameProcessor frames = new QrcodeFrameProcessor(detector, options, result -> {
+                results.add(result);
+                delivered.countDown();
+            })) {
+                try {
+                    assertEquals(QrcodeFrameSubmitResult.ACCEPTED, frames.submit(canvas, gray, width, height,
+                            stride, left, QrcodeDetector.InputOwnership.BORROW, releaseFirst), "frame A");
+                    assertTrue(first.await(TIMEOUT_SECONDS, TimeUnit.SECONDS), "first frame timeout");
+                    assertEquals(1, released.get(), "return A before delivery");
+                    assertEquals(QrcodeFrameSubmitResult.ACCEPTED, frames.submit(canvas, gray, width, height,
+                            stride, new QrcodeRegion(270, 10, 50, 50), QrcodeDetector.InputOwnership.BORROW,
+                            released::incrementAndGet), "frame B");
+                    assertEquals(QrcodeFrameSubmitResult.ACCEPTED, frames.submit(plane, gray, width, height,
+                            stride, right, QrcodeDetector.InputOwnership.COPY, released::incrementAndGet), "frame C");
+                    assertEquals(3, released.get(), "replace B and return copied C before submit returns");
+                    assertEquals(1L, frames.getStats().getReplacedFrames(), "B was replaced while A was active");
+                    plane.clear();
+                    fill(plane, (byte) 0);
+                } finally {
+                    resume.countDown();
+                }
+                assertTrue(delivered.await(TIMEOUT_SECONDS, TimeUnit.SECONDS), "missing ROI deliveries");
+                assertEquals(2, results.size(), "only A and C delivered");
+                assertRegion(full, results.get(0), "HELLO");
+                assertRegion(full, results.get(1), v2);
+            }
+            assertEquals(3, released.get(), "each release ran once");
+        }
+    }
+
     private static void testHostBitmapFallback() {
         try (QrcodeDetector detector = new QrcodeDetector()) {
             FakeBitmap alpha = FakeBitmap.alpha8(HELLO_GRAY_PIXELS, HELLO_SIDE, HELLO_SIDE);
@@ -1268,7 +1417,7 @@ public final class AndroidJniIntegrationTest {
                     pixels[offset + row * stride + col] = argb[(y + row) * this.width + (x + col)];
                 }
             }
-            lastGetPixels = argb.clone();
+            lastGetPixels = pixels.clone();
         }
     }
 
