@@ -940,6 +940,38 @@ submission, after admission checks. `frames.stats` reports processed,
 dropped, replaced and failed frames. `frames.close()` discards pending
 work without closing the detector.
 
+#### Regions of interest
+
+Pass a `QrcodeRegion(x:y:width:height:)` in full-image top-left pixel
+coordinates to limit reporting to a rectangle strictly inside the input.
+`resultPoints` remain in full-image coordinates. Omitting the region or
+passing `nil` decodes the whole image.
+
+```swift
+func scanFrameRegion(_ buffer: CVPixelBuffer, using detector: QrcodeDetector,
+                     region: QrcodeRegion) async throws -> [QrcodeResult] {
+    try await detector.detect(pixelBuffer: buffer, region: region, ownership: .borrow)
+}
+
+func scanSnapshotRegion(_ buffer: CVPixelBuffer,
+                        region: QrcodeRegion) throws -> Task<[QrcodeResult], Error> {
+    let snapshot = try QrcodePixelSnapshot(copying: buffer, region: region)
+    return Task {
+        let detector = try QrcodeDetector()
+        defer { detector.close() }
+        return try await detector.detect(snapshot: snapshot)
+    }
+}
+```
+
+Raw pixel overloads accept the same `region:`. Snapshots cropped with
+`QrcodePixelSnapshot(copying:region:)` copy only the region and record its
+origin, and `ownership: .copy` frame submissions do the same.
+`QrcodeFrameProcessor.submit(pixelBuffer:region:ownership:)` and
+`submit(pixels:format:width:height:stride:region:)` apply the region per
+frame. Invalid regions throw `QrcodeError.invalidArgument`, or return
+`.rejectedInvalidArgument` from `submit`.
+
 ### NCNN Dependency Configuration
 
 By default, this project uses a Git submodule to integrate `ncnn` and links it statically. This ensures a self-contained library without external dependencies.

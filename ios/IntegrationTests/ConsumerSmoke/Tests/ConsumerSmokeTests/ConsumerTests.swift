@@ -1,8 +1,26 @@
 import ConsumerSmoke
 import CoreVideo
+import Foundation
 import UIKit
 import XCTest
 import ZZTQRCode
+
+private final class RegionResultBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: [String]?
+
+    func set(_ texts: [String]) {
+        lock.lock()
+        value = texts
+        lock.unlock()
+    }
+
+    var texts: [String]? {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+}
 
 final class ConsumerTests: XCTestCase {
     func testLogging() async throws {
@@ -62,5 +80,43 @@ final class ConsumerTests: XCTestCase {
         XCTAssertEqual(snapshot, ["HELLO"])
         XCTAssertEqual(borrowed, ["HELLO"])
         XCTAssertEqual(copied, ["HELLO"])
+    }
+
+    func testRegionsOfInterest() async throws {
+        let bgra = try ImageTestFixtures.makeCVPixelBuffer(format: kCVPixelFormatType_32BGRA)
+        let region = QrcodeRegion(x: 1, y: 1, width: 229, height: 229)
+        XCTAssertEqual(try decodePixelBufferRegionSync(bgra, region: region), ["HELLO"])
+        let snapshotTask = try decodeSnapshotRegionFromSyncCallback(pixelBuffer: bgra, region: region)
+        XCTAssertEqual(try await snapshotTask.value, ["HELLO"])
+
+        let borrowed = try await decodePixelBufferRegionAsync(
+            makeBuffer: { try ImageTestFixtures.makeNV12PixelBuffer(videoRange: true) },
+            region: region,
+            ownership: .borrow
+        )
+        let copied = try await decodePixelBufferRegionAsync(
+            makeBuffer: { try ImageTestFixtures.makeCVPixelBuffer(format: kCVPixelFormatType_OneComponent8) },
+            region: region,
+            ownership: .copy
+        )
+        XCTAssertEqual(borrowed, ["HELLO"])
+        XCTAssertEqual(copied, ["HELLO"])
+
+        let box = RegionResultBox()
+        let delivered = expectation(description: "region frame result")
+        let (processor, detector) = try makeRegionFrameProcessor(
+            pixelBuffer: bgra, region: region, ownership: .copy
+        ) { result in
+            if case let .success(results) = result {
+                box.set(results.map(\.text))
+            }
+            delivered.fulfill()
+        }
+        defer {
+            processor.close()
+            detector.close()
+        }
+        await fulfillment(of: [delivered], timeout: 5)
+        XCTAssertEqual(box.texts, ["HELLO"])
     }
 }

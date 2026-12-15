@@ -126,31 +126,37 @@ public final class QrcodeFrameProcessor: @unchecked Sendable {
     }
 
     /// Retains Data using copy-on-write. Do not reuse externally owned bytesNoCopy storage.
+    /// Region coordinates are in the full image and use the top-left origin.
     @discardableResult
     public func submit(pixels: Data, format: QrcodePixelFormat, width: Int, height: Int,
-                       stride: Int = 0) -> QrcodeFrameSubmitResult {
+                       stride: Int = 0, region: QrcodeRegion? = nil) -> QrcodeFrameSubmitResult {
         guard (try? PixelLayout(format: format, width: width, height: height, stride: stride,
-                                byteCount: pixels.count)) != nil else { return rejectInvalid() }
+                                byteCount: pixels.count)) != nil,
+              region?.fits(imageWidth: width, imageHeight: height) ?? true else { return rejectInvalid() }
         return submit {
-            { try $0.detectSync(pixels: pixels, format: format, width: width, height: height, stride: stride) }
+            { try $0.detectSync(pixels: pixels, format: format, width: width, height: height,
+                                stride: stride, region: region) }
         }
     }
 
     #if canImport(CoreVideo)
     /// Borrow keeps a read-only reference until decode or discard. Copy takes a
     /// packed snapshot before returning, and only after passing admission checks.
+    /// Region coordinates are in the full image and use the top-left origin.
     @discardableResult
-    public func submit(pixelBuffer: CVPixelBuffer,
+    public func submit(pixelBuffer: CVPixelBuffer, region: QrcodeRegion? = nil,
                        ownership: QrcodePixelBufferOwnership = .borrow) -> QrcodeFrameSubmitResult {
         let access = accessor
-        guard (try? PixelBufferAdapter.validate(pixelBuffer, accessor: access)) != nil else { return rejectInvalid() }
+        guard (try? PixelBufferAdapter.validate(pixelBuffer, region: region, accessor: access)) != nil else {
+            return rejectInvalid()
+        }
         return submit {
             switch ownership {
             case .borrow:
                 let frame = UncheckedSendableBox(pixelBuffer)
-                return { try $0.detectSync(pixelBuffer: frame.value, accessor: access) }
+                return { try $0.detectSync(pixelBuffer: frame.value, region: region, accessor: access) }
             case .copy:
-                let snapshot = try QrcodePixelSnapshot(copying: pixelBuffer, accessor: access)
+                let snapshot = try QrcodePixelSnapshot(copying: pixelBuffer, region: region, accessor: access)
                 return { try $0.detectSync(snapshot: snapshot) }
             }
         }

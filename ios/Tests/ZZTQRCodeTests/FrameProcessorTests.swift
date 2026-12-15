@@ -63,6 +63,64 @@ private final class FrameDetectionGate: @unchecked Sendable {
     func release() { exit.signal() }
 }
 
+/// Forwards to the real native bridge while blocking the first pixel decode.
+private final class RoiGateBridge: NativeBridge, @unchecked Sendable {
+    private let gate: FrameDetectionGate
+    private let base = DefaultNativeBridge.shared
+    private let lock = NSLock()
+    private var recordedRegions: [QrcodeRegion?] = []
+
+    init(gate: FrameDetectionGate) {
+        self.gate = gate
+    }
+
+    var regions: [QrcodeRegion?] { lock.synchronized { recordedRegions } }
+
+    func createDetector(logger: NativeLoggerHandle?, propagateToRuntime: Bool) -> (status: Int32, handle: NativeDetectorHandle?) {
+        base.createDetector(logger: logger, propagateToRuntime: propagateToRuntime)
+    }
+
+    func releaseDetector(_ handle: NativeDetectorHandle) -> Int32 {
+        base.releaseDetector(handle)
+    }
+
+    func detectAndDecodeData(_ handle: NativeDetectorHandle, data: UnsafePointer<UInt8>,
+                             length: Int32) -> NativeDetection {
+        base.detectAndDecodeData(handle, data: data, length: length)
+    }
+
+    func detectAndDecodePath(_ handle: NativeDetectorHandle, path: UnsafePointer<UInt8>) -> NativeDetection {
+        base.detectAndDecodePath(handle, path: path)
+    }
+
+    func detectAndDecodePixels(_ handle: NativeDetectorHandle, pixels: UnsafePointer<UInt8>,
+                               format: QrcodePixelFormat, width: Int32, height: Int32, stride: Int32,
+                               region: QrcodeRegion?) -> NativeDetection {
+        lock.synchronized { recordedRegions.append(region) }
+        gate.blockFirstDetection()
+        return base.detectAndDecodePixels(handle, pixels: pixels, format: format, width: width,
+                                          height: height, stride: stride, region: region)
+    }
+
+    func releaseResult(_ handle: NativeResultHandle) -> Int32 {
+        base.releaseResult(handle)
+    }
+
+    func getResultSize(_ handle: NativeResultHandle) -> (status: Int32, size: Int32) {
+        base.getResultSize(handle)
+    }
+
+    func getResultText(_ handle: NativeResultHandle, index: Int32,
+                       buffer: UnsafeMutablePointer<UInt8>?, bufferSize: inout Int32) -> Int32 {
+        base.getResultText(handle, index: index, buffer: buffer, bufferSize: &bufferSize)
+    }
+
+    func getResultPoints(_ handle: NativeResultHandle, index: Int32,
+                         buffer: UnsafeMutablePointer<Float>?, bufferSize: inout Int32) -> Int32 {
+        base.getResultPoints(handle, index: index, buffer: buffer, bufferSize: &bufferSize)
+    }
+}
+
 private final class FrameClock: @unchecked Sendable {
     private let lock = NSLock()
     private var nanos: UInt64
@@ -553,6 +611,80 @@ final class FrameProcessorTests: XCTestCase {
         XCTAssertEqual(processor.stats.processedFrames, 2)
         XCTAssertEqual(processor.stats.failedFrames, 0)
     }
+
+    func testInvalidRegionIsRejectedWithoutDecoding() throws {
+        let bridge = FakeNativeBridge(rows: [.init(text: "NONE")])
+        let detector = try QrcodeDetector(bridge: bridge)
+        defer { detector.close() }
+        let sink = FrameResultSink()
+        let processor = try makeFrameProcessor(detector: detector, sink: sink)
+        defer { processor.close() }
+
+        let pixels = grayFrame(0x11)
+        let invalid = [
+            QrcodeRegion(x: -1, y: 0, width: 4, height: 4),
+            QrcodeRegion(x: 0, y: -1, width: 4, height: 4),
+            QrcodeRegion(x: 0, y: 0, width: 0, height: 4),
+            QrcodeRegion(x: 0, y: 0, width: 4, height: 0),
+            QrcodeRegion(x: 30, y: 0, width: 4, height: 4),
+            QrcodeRegion(x: 0, y: 30, width: 4, height: 4)
+        ]
+        for region in invalid {
+            XCTAssertEqual(
+                processor.submit(pixels: pixels, format: .gray, width: 32, height: 32, region: region),
+                .rejectedInvalidArgument
+            )
+        }
+        XCTAssertEqual(processor.stats.submittedFrames, UInt64(invalid.count))
+        XCTAssertEqual(processor.stats.acceptedFrames, 0)
+        XCTAssertEqual(processor.stats.droppedFrames, 0)
+        XCTAssertEqual(bridge.detectCalls, 0)
+        XCTAssertEqual(sink.count, 0)
+    }
+
+    func testKeepLatestReplacesPendingRegionAndDecodesEachFrameWithOwnRegion() throws {
+        let gate = FrameDetectionGate()
+        let bridge = RoiGateBridge(gate: gate)
+        let detector = try QrcodeDetector(bridge: bridge)
+        defer { detector.close() }
+        let sink = FrameResultSink()
+        let processor = try makeFrameProcessor(
+            detector: detector,
+            options: QrcodeFrameProcessorOptions(backpressureStrategy: .keepLatest),
+            sink: sink
+        )
+        defer { processor.close() }
+        let canvas = TestFixtures.renderMultiQrCanvas()
+        let regionA = QrcodeRegion(x: 80, y: 200, width: 232, height: 232)
+        let regionB = QrcodeRegion(x: 0, y: 0, width: canvas.width, height: canvas.height)
+        let regionC = QrcodeRegion(x: 650, y: 180, width: 264, height: 264)
+
+        XCTAssertEqual(processor.submit(pixels: canvas.data, format: .gray, width: canvas.width,
+                                        height: canvas.height, stride: canvas.stride, region: regionA),
+                       .accepted)
+        guard gate.waitUntilEntered(timeout: 5) else { return XCTFail("first decode did not start") }
+        XCTAssertEqual(bridge.regions, [regionA] as [QrcodeRegion?])
+
+        XCTAssertEqual(processor.submit(pixels: canvas.data, format: .gray, width: canvas.width,
+                                        height: canvas.height, stride: canvas.stride, region: regionB),
+                       .accepted)
+        XCTAssertEqual(processor.submit(pixels: canvas.data, format: .gray, width: canvas.width,
+                                        height: canvas.height, stride: canvas.stride, region: regionC),
+                       .accepted)
+        XCTAssertEqual(processor.stats.replacedFrames, 1)
+        gate.release()
+        guard sink.waitForCount(2, timeout: 15) else { return XCTFail("expected two decodes") }
+        XCTAssertEqual(processor.stats.processedFrames, 2)
+        XCTAssertEqual(bridge.regions, [regionA, regionC] as [QrcodeRegion?])
+
+        let first = try sink.all[0].get()
+        XCTAssertEqual(first.map(\.text), ["HELLO"])
+        let second = try sink.all[1].get()
+        XCTAssertEqual(second.map(\.text), ["ZZT-QRCODE-V2-TEST-001"])
+        let topLeft = try XCTUnwrap(second.first?.topLeft)
+        XCTAssertEqual(topLeft.x, 710, accuracy: 16)
+        XCTAssertEqual(topLeft.y, 240, accuracy: 16)
+    }
 }
 
 // MARK: - Core Video frame tests
@@ -728,6 +860,79 @@ extension FrameProcessorTests {
         guard sink.waitForCount(2) else { return XCTFail("second result not delivered") }
         XCTAssertEqual(accessor.lockCount, 2)
         XCTAssertEqual(accessor.unlockCount, 2)
+    }
+
+    func testPixelBufferBorrowAndCopyRegionParity() throws {
+        let detector = try QrcodeDetector()
+        defer { detector.close() }
+        let sink = FrameResultSink()
+        let processor = try QrcodeFrameProcessor(detector: detector, onResult: { sink.record($0) })
+        defer { processor.close() }
+        let region = QrcodeRegion(x: 1, y: 1, width: 229, height: 229)
+        for (index, ownership) in [QrcodePixelBufferOwnership.borrow, .copy].enumerated() {
+            let buffer = try ImageTestFixtures.makeNV12PixelBuffer(videoRange: true)
+            XCTAssertEqual(processor.submit(pixelBuffer: buffer, region: region, ownership: ownership), .accepted)
+            guard sink.waitForCount(index + 1) else { return XCTFail("No region result") }
+            let results = try sink.all[index].get()
+            assertFinderCenters(results)
+        }
+        XCTAssertEqual(processor.stats.processedFrames, 2)
+        XCTAssertEqual(processor.stats.failedFrames, 0)
+    }
+
+    func testPixelBufferCopyRegionDroppedBusyDoesNotLock() throws {
+        let gate = FrameDetectionGate()
+        let bridge = FakeNativeBridge(rows: [.init(text: "FIRST")], onDetect: { _ in
+            gate.blockFirstDetection()
+        })
+        let detector = try QrcodeDetector(bridge: bridge)
+        defer { detector.close() }
+        let accessor = TrackingPixelBufferAccessor()
+        let sink = FrameResultSink()
+        let processor = try makeFrameProcessor(detector: detector, accessor: accessor, sink: sink)
+        defer { processor.close() }
+        let region = QrcodeRegion(x: 1, y: 1, width: 200, height: 200)
+        let first = try ImageTestFixtures.makeCVPixelBuffer(format: kCVPixelFormatType_OneComponent8)
+        XCTAssertEqual(processor.submit(pixelBuffer: first, region: region, ownership: .copy), .accepted)
+        guard gate.waitUntilEntered() else { return XCTFail("first decode did not start") }
+        XCTAssertEqual(accessor.lockCount, 1)
+
+        let dropped = try ImageTestFixtures.makeCVPixelBuffer(format: kCVPixelFormatType_32BGRA)
+        XCTAssertEqual(processor.submit(pixelBuffer: dropped, region: region, ownership: .copy), .droppedBusy)
+        XCTAssertEqual(accessor.lockCount, 1, "a dropped copy frame must not be locked")
+        XCTAssertEqual(processor.stats.droppedFrames, 1)
+        gate.release()
+        guard sink.waitForCount(1) else { return XCTFail("first result not delivered") }
+        XCTAssertEqual(accessor.unlockCount, 1)
+    }
+
+    func testPixelBufferCopyRegionThrottledDoesNotLock() throws {
+        let clock = FrameClock(10)
+        let bridge = FakeNativeBridge(rows: [.init(text: "OK")])
+        let detector = try QrcodeDetector(bridge: bridge)
+        defer { detector.close() }
+        let accessor = TrackingPixelBufferAccessor()
+        let sink = FrameResultSink()
+        let processor = try makeFrameProcessor(
+            detector: detector,
+            options: QrcodeFrameProcessorOptions(maxFps: 10),
+            accessor: accessor,
+            clock: clock,
+            sink: sink
+        )
+        defer { processor.close() }
+        let region = QrcodeRegion(x: 1, y: 1, width: 200, height: 200)
+        let first = try ImageTestFixtures.makeCVPixelBuffer(format: kCVPixelFormatType_OneComponent8)
+        XCTAssertEqual(processor.submit(pixelBuffer: first, region: region, ownership: .copy), .accepted)
+        guard sink.waitForCount(1) else { return XCTFail("first result not delivered") }
+        XCTAssertEqual(accessor.lockCount, 1)
+
+        let throttled = try ImageTestFixtures.makeCVPixelBuffer(format: kCVPixelFormatType_32BGRA)
+        XCTAssertEqual(processor.submit(pixelBuffer: throttled, region: region, ownership: .copy),
+                       .droppedThrottled)
+        XCTAssertEqual(accessor.lockCount, 1, "a throttled copy frame must not be locked")
+        XCTAssertEqual(processor.stats.droppedFrames, 1)
+        XCTAssertEqual(accessor.unlockCount, 1)
     }
 }
 #endif
