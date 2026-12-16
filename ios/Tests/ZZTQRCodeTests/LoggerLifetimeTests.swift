@@ -238,28 +238,28 @@ final class LoggerLifetimeTests: XCTestCase {
     func testConcurrentCloseDuringInFlightDetectorInitAndCreationRace() throws {
         let logBridge = FakeNativeLogBridge()
         let logger = try QrcodeLogger(bridge: logBridge)
-        let enteredCreate = DispatchSemaphore(value: 0)
+        let enteredCreate = XCTestExpectation(description: "worker entering createDetector")
         let allowCreateExit = DispatchSemaphore(value: 0)
+        let created = XCTestExpectation(description: "in-flight detector creation")
         let detectorBridge = FakeNativeBridge(onCreateDetector: { _, _ in
-            enteredCreate.signal()
-            _ = allowCreateExit.wait(timeout: .now() + .seconds(5))
+            enteredCreate.fulfill()
+            XCTAssertEqual(allowCreateExit.wait(timeout: .now() + .seconds(5)), .success,
+                           "Detector creation was not released by the test")
         })
 
         let workerResult = LogBox<Result<QrcodeDetector, Error>?>(nil)
-        let group = DispatchGroup()
-        DispatchQueue.global(qos: .userInitiated).async(group: group) {
-            let outcome = Result {
+        // Creation deliberately waits for the default-QoS test thread to close the logger.
+        workers.async(qos: .default, flags: .enforceQoS) {
+            workerResult.value = Result {
                 try QrcodeDetector(options: QrcodeDetectorOptions(logger: logger), bridge: detectorBridge)
             }
-            workerResult.value = outcome
+            created.fulfill()
         }
 
-        defer {
+        guard waitLogGate(enteredCreate) else {
             allowCreateExit.signal()
-            _ = group.wait(timeout: .now() + .seconds(5))
+            return
         }
-
-        guard waitSemaphore(enteredCreate, "worker entering createDetector") else { return }
 
         logger.close()
         XCTAssertTrue(logger.isClosed)
@@ -273,7 +273,7 @@ final class LoggerLifetimeTests: XCTestCase {
         XCTAssertEqual(detectorBridge.createDetectorCalls, 1)
 
         allowCreateExit.signal()
-        guard waitGroup(group, "in-flight detector creation") else { return }
+        guard waitLogGate(created) else { return }
 
         let detector = try XCTUnwrap(workerResult.value).get()
         detector.close()
@@ -302,8 +302,8 @@ final class LoggerLifetimeTests: XCTestCase {
         let unexpectedErrors = LogBox<[String]>([])
 
         for _ in 0..<8 {
-            DispatchQueue.global(qos: .userInitiated).async(group: group) {
-                _ = startGate.wait(timeout: .now() + .seconds(5))
+            workers.async(group: group, qos: .default, flags: .enforceQoS) {
+                XCTAssertEqual(startGate.wait(timeout: .now() + .seconds(5)), .success)
                 for _ in 0..<25 {
                     do {
                         let detector = try QrcodeDetector(
@@ -320,13 +320,15 @@ final class LoggerLifetimeTests: XCTestCase {
             }
         }
 
-        DispatchQueue.global(qos: .userInitiated).async(group: group) {
-            _ = startGate.wait(timeout: .now() + .seconds(5))
+        workers.async(group: group, qos: .default, flags: .enforceQoS) {
+            XCTAssertEqual(startGate.wait(timeout: .now() + .seconds(5)), .success)
             logger.close()
         }
 
         for _ in 0..<9 { startGate.signal() }
-        guard waitGroup(group, "concurrent borrow vs close race") else { return }
+        let finished = XCTestExpectation(description: "concurrent borrow vs close race")
+        group.notify(queue: workers) { finished.fulfill() }
+        guard waitLogGate(finished) else { return }
 
         XCTAssertFalse(invalidHandleInCallback.value)
         XCTAssertEqual(unexpectedErrors.value, [])
@@ -386,29 +388,5 @@ final class LoggerLifetimeTests: XCTestCase {
         }
     }
 
-    @discardableResult
-    private func waitSemaphore(
-        _ semaphore: DispatchSemaphore,
-        timeoutSeconds: Int = 5,
-        _ message: String,
-        file: StaticString = #filePath,
-        line: UInt = #line
-    ) -> Bool {
-        let result = semaphore.wait(timeout: .now() + .seconds(timeoutSeconds))
-        XCTAssertEqual(result, .success, "Timed out waiting for \(message)", file: file, line: line)
-        return result == .success
-    }
-
-    @discardableResult
-    private func waitGroup(
-        _ group: DispatchGroup,
-        timeoutSeconds: Int = 5,
-        _ message: String,
-        file: StaticString = #filePath,
-        line: UInt = #line
-    ) -> Bool {
-        let result = group.wait(timeout: .now() + .seconds(timeoutSeconds))
-        XCTAssertEqual(result, .success, "Timed out waiting for \(message)", file: file, line: line)
-        return result == .success
-    }
+    private let workers = DispatchQueue.global(qos: .default)
 }

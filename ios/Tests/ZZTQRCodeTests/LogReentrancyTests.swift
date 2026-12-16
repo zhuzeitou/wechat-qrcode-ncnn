@@ -148,7 +148,7 @@ final class LogReentrancyTests: XCTestCase {
             deferredFake.emitLogger(deferredHandle, event: logEvent(.info))
             callbackExited.fulfill()
         }
-        guard waitGate(enteredCallback) else { return }
+        guard waitLogGate(enteredCallback) else { return }
 
         let removalFinished = XCTestExpectation(description: "external removal after destroy")
         workers.async(qos: .default, flags: .enforceQoS) {
@@ -156,25 +156,19 @@ final class LogReentrancyTests: XCTestCase {
             closeExited.value = true
             removalFinished.fulfill()
         }
-        guard waitGate(callbackExited) else { return }
+        guard waitLogGate(callbackExited) else { return }
         XCTAssertTrue(deferredToken.isCancelled)
         XCTAssertEqual(deferredFake.releaseLoggerCalls, 0)
         XCTAssertEqual(deferredFake.prematureLoggerReleases, 0)
 
         XCTAssertFalse(closeExited.value)
         XCTAssertTrue(deferredFake.completeDeferredDestroy(sinkID: sinkID))
-        guard waitGate(removalFinished) else { return }
+        guard waitLogGate(removalFinished) else { return }
         XCTAssertTrue(deferredLogger.isQuiescedForTesting)
         if !closeLogger { deferredLogger.close() }
         XCTAssertEqual(deferredFake.releaseLoggerCalls, 1)
         XCTAssertEqual(deferredFake.activeLoggerCount, 0)
         XCTAssertEqual(deferredFake.prematureLoggerReleases, 0)
-    }
-
-    private func waitGate(_ gate: XCTestExpectation, file: StaticString = #filePath, line: UInt = #line) -> Bool {
-        let result = XCTWaiter.wait(for: [gate], timeout: 5)
-        if result != .completed { XCTFail("\(gate.expectationDescription): \(result)", file: file, line: line) }
-        return result == .completed
     }
 
     func testLockFreedomAcrossListenerDispatchAndBackendAddSink() throws {

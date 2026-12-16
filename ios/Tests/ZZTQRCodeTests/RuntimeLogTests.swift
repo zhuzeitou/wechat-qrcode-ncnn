@@ -3,6 +3,12 @@ import Foundation
 import XCTest
 @testable import ZZTQRCode
 
+func waitLogGate(_ gate: XCTestExpectation, file: StaticString = #filePath, line: UInt = #line) -> Bool {
+    let result = XCTWaiter.wait(for: [gate], timeout: 5)
+    if result != .completed { XCTFail("\(gate.expectationDescription): \(result)", file: file, line: line) }
+    return result == .completed
+}
+
 internal final class LogBox<Value>: @unchecked Sendable {
     private let lock = NSLock()
     private var storage: Value
