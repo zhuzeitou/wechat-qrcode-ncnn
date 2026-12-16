@@ -125,9 +125,6 @@ final class LogReentrancyTests: XCTestCase {
         let callbackExited = XCTestExpectation(description: "callback exit while removal awaits destroy")
         let enteredRemove = DispatchSemaphore(value: 0)
         let closeExited = LogBox(false)
-        // The callback waits for removal, which in turn waits for XCTest to drive destruction.
-        // Do not inherit a higher QoS from the submitting test thread.
-        let workers = DispatchQueue.global(qos: .default)
         deferredFake.onRemoveSink = { enteredRemove.signal() }
         defer {
             deferredFake.destroyMode = .immediate
@@ -185,7 +182,7 @@ final class LogReentrancyTests: XCTestCase {
         }
         defer { token1.cancel() }
 
-        DispatchQueue.global(qos: .userInitiated).async(group: dispatchGroup) {
+        workers.async(group: dispatchGroup, qos: .default, flags: .enforceQoS) {
             dispatchSink.dispatchManaged(logEvent(.info))
         }
         guard waitGate(enteredListener, "Thread A entering listener") else { return }
@@ -210,7 +207,7 @@ final class LogReentrancyTests: XCTestCase {
         let subscribedToken = LogBox<QrcodeLogSubscription?>(nil)
         defer { allowAddExit.signal(); _ = addGroup.wait(timeout: .now() + .seconds(5)); subscribedToken.value?.cancel() }
 
-        DispatchQueue.global(qos: .userInitiated).async(group: addGroup) {
+        workers.async(group: addGroup, qos: .default, flags: .enforceQoS) {
             subscribedToken.value = try? addSink.subscribe { event in received.withValue { $0.append(event.operation) } }
         }
         guard waitGate(enteredAdd, "Thread A entering backend.addSink") else { return }
@@ -281,10 +278,10 @@ final class LogReentrancyTests: XCTestCase {
         fake.onRemoveSink = { enteredRemove.signal() }
         fake.onAddSink = { addObservedAfterDestroy.value = destroyCompleted.value }
 
-        DispatchQueue.global(qos: .userInitiated).async(group: group) { token1.cancel() }
+        workers.async(group: group, qos: .default, flags: .enforceQoS) { token1.cancel() }
         guard waitGate(enteredRemove, "unsubscribe entering deferred removeSink") else { return }
 
-        DispatchQueue.global(qos: .userInitiated).async(group: group) {
+        workers.async(group: group, qos: .default, flags: .enforceQoS) {
             startedSubscribe.signal()
             token2Box.value = try? sink.subscribe { event in newEvents.withValue { $0.append(event.operation) } }
         }
@@ -345,8 +342,8 @@ final class LogReentrancyTests: XCTestCase {
         let workerCount = 6
 
         for worker in 0..<workerCount {
-            DispatchQueue.global(qos: .userInitiated).async(group: group) {
-                _ = startGate.wait(timeout: .now() + .seconds(5))
+            workers.async(group: group, qos: .default, flags: .enforceQoS) {
+                XCTAssertEqual(startGate.wait(timeout: .now() + .seconds(5)), .success)
                 for iteration in 0..<30 {
                     do {
                         try sink.setMinimumLevel(levels[(worker + iteration) % levels.count])
@@ -383,4 +380,6 @@ final class LogReentrancyTests: XCTestCase {
         if !ok { XCTFail("Timed out waiting for \(description)", file: file, line: line) }
         return ok
     }
+
+    private let workers = DispatchQueue.global(qos: .default)
 }
