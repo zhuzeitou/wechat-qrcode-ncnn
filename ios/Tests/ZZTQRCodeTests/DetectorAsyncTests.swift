@@ -20,7 +20,7 @@ private final class AsyncStateBox<Value>: @unchecked Sendable {
 func awaitGate(_ semaphore: DispatchSemaphore, timeoutSeconds: Int = 5, _ description: String,
                        file: StaticString = #filePath, line: UInt = #line) async -> Bool {
     let timedOut = await withCheckedContinuation { continuation in
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .default).async(qos: .default, flags: .enforceQoS) {
             continuation.resume(returning: semaphore.wait(timeout: .now() + .seconds(timeoutSeconds)) != .success)
         }
     }
@@ -39,12 +39,38 @@ func expectAsyncError<T>(expected: QrcodeError? = nil, _ description: String,
     } catch { XCTFail("Unexpected error \(error) for \(description)", file: file, line: line) }
 }
 
-func makeBlockedBridge(text: String) -> (bridge: FakeNativeBridge, entered: DispatchSemaphore, allowExit: DispatchSemaphore) {
+// Native callbacks run on the SDK's user-initiated queues. Park them on a
+// condition rather than a semaphore signalled by a lower-QoS test thread.
+final class NativeExitGate: @unchecked Sendable {
+    private let condition = NSCondition()
+    private var permits = 0
+
+    func signal() {
+        condition.lock()
+        permits += 1
+        condition.signal()
+        condition.unlock()
+    }
+
+    func wait(file: StaticString = #filePath, line: UInt = #line) {
+        let deadline = Date(timeIntervalSinceNow: 5)
+        condition.lock()
+        defer { condition.unlock() }
+        while permits == 0 {
+            if !condition.wait(until: deadline) && permits == 0 {
+                return XCTFail("Timed out waiting to release native callback", file: file, line: line)
+            }
+        }
+        permits -= 1
+    }
+}
+
+func makeBlockedBridge(text: String) -> (bridge: FakeNativeBridge, entered: DispatchSemaphore, allowExit: NativeExitGate) {
     let entered = DispatchSemaphore(value: 0)
-    let allowExit = DispatchSemaphore(value: 0)
+    let allowExit = NativeExitGate()
     let bridge = FakeNativeBridge(rows: [FakeNativeBridge.Row(text: text)], onDetect: { _ in
         entered.signal()
-        XCTAssertEqual(allowExit.wait(timeout: .now() + .seconds(5)), .success)
+        allowExit.wait()
     })
     return (bridge, entered, allowExit)
 }

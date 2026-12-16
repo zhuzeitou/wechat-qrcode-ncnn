@@ -111,12 +111,12 @@ final class PixelBufferOwnershipTests: XCTestCase {
     }
 
     func testCopyCompletesBeforeEnqueueAndStripsPadding() async throws {
-        let entered = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+        let entered = DispatchSemaphore(value: 0), resume = NativeExitGate()
         let access = TrackingPixelBufferAccessor { eraseFrame($0) }
         let bridge = FakeNativeBridge { input in
             if case .data = input {
                 entered.signal()
-                XCTAssertEqual(resume.wait(timeout: .now() + 5), .success)
+                resume.wait()
             } else {
                 XCTAssertEqual(access.unlockCount, 1)
             }

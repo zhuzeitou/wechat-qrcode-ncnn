@@ -44,7 +44,7 @@ private final class FrameDetectionGate: @unchecked Sendable {
     private let lock = NSLock()
     private var claimed = false
     private let entered = DispatchSemaphore(value: 0)
-    private let exit = DispatchSemaphore(value: 0)
+    private let exit = NativeExitGate()
 
     func blockFirstDetection() {
         lock.lock()
@@ -53,7 +53,7 @@ private final class FrameDetectionGate: @unchecked Sendable {
         lock.unlock()
         guard isFirst else { return }
         entered.signal()
-        _ = exit.wait(timeout: .now() + 5)
+        exit.wait()
     }
 
     func waitUntilEntered(timeout: TimeInterval = 5) -> Bool {
@@ -215,23 +215,6 @@ private func makeFrameProcessor(
 
 private func grayFrame(_ fill: UInt8, width: Int = 32, height: Int = 32) -> Data {
     Data(repeating: fill, count: width * height)
-}
-
-@discardableResult
-private func awaitFrameSemaphore(
-    _ semaphore: DispatchSemaphore,
-    timeoutSeconds: Int = 5,
-    _ description: String,
-    file: StaticString = #filePath,
-    line: UInt = #line
-) async -> Bool {
-    let timedOut = await withCheckedContinuation { continuation in
-        DispatchQueue.global(qos: .userInitiated).async {
-            continuation.resume(returning: semaphore.wait(timeout: .now() + .seconds(timeoutSeconds)) != .success)
-        }
-    }
-    if timedOut { XCTFail("Timed out waiting for \(description)", file: file, line: line) }
-    return !timedOut
 }
 
 
@@ -530,7 +513,7 @@ final class FrameProcessorTests: XCTestCase {
             processor.submit(pixels: grayFrame(0x11), format: .gray, width: 32, height: 32),
             .accepted
         )
-        guard await awaitFrameSemaphore(dispatcher.arrived, "queued main-actor delivery") else { return }
+        guard await awaitGate(dispatcher.arrived, "queued main-actor delivery") else { return }
         XCTAssertEqual(sink.count, 0)
         await MainActor.run { dispatcher.drain() }
         XCTAssertEqual(sink.count, 1)
@@ -556,7 +539,7 @@ final class FrameProcessorTests: XCTestCase {
             processor.submit(pixels: grayFrame(0x11), format: .gray, width: 32, height: 32),
             .accepted
         )
-        guard await awaitFrameSemaphore(sink.arrived, "main-actor result") else { return }
+        guard await awaitGate(sink.arrived, "main-actor result") else { return }
         XCTAssertEqual(sink.count, 1)
         XCTAssertEqual(try sink.all[0].get().map(\.text), ["MAIN-ACTOR"])
     }
@@ -583,7 +566,7 @@ final class FrameProcessorTests: XCTestCase {
             ),
             .accepted
         )
-        guard await awaitFrameSemaphore(sink.arrived, timeoutSeconds: 15, "real native packed decode") else { return }
+        guard await awaitGate(sink.arrived, timeoutSeconds: 15, "real native packed decode") else { return }
         let packedResults = try XCTUnwrap(sink.all.first).get()
         XCTAssertEqual(packedResults.map(\.text), ["HELLO"])
         XCTAssertEqual(packedResults.first?.resultPoints.count, 3)
@@ -604,7 +587,7 @@ final class FrameProcessorTests: XCTestCase {
             ),
             .accepted
         )
-        guard await awaitFrameSemaphore(sink.arrived, timeoutSeconds: 15, "real native padded decode") else { return }
+        guard await awaitGate(sink.arrived, timeoutSeconds: 15, "real native padded decode") else { return }
         XCTAssertEqual(sink.count, 2)
         let paddedResults = try sink.all[1].get()
         XCTAssertEqual(paddedResults.map(\.text), ["HELLO"])
