@@ -39,29 +39,19 @@ func expectAsyncError<T>(expected: QrcodeError? = nil, _ description: String,
     } catch { XCTFail("Unexpected error \(error) for \(description)", file: file, line: line) }
 }
 
-// Native callbacks run on the SDK's user-initiated queues. Park them on a
-// condition rather than a semaphore signalled by a lower-QoS test thread.
-final class NativeExitGate: @unchecked Sendable {
-    private let condition = NSCondition()
-    private var permits = 0
+final class NativeExitGate: Sendable {
+    private let permits = DispatchSemaphore(value: 0)
 
     func signal() {
-        condition.lock()
-        permits += 1
-        condition.signal()
-        condition.unlock()
+        // Match the SDK's callback QoS even when XCTest releases it from a default-QoS thread.
+        DispatchQueue.global(qos: .userInitiated).async(qos: .userInitiated, flags: .enforceQoS) { [permits] in
+            permits.signal()
+        }
     }
 
     func wait(file: StaticString = #filePath, line: UInt = #line) {
-        let deadline = Date(timeIntervalSinceNow: 5)
-        condition.lock()
-        defer { condition.unlock() }
-        while permits == 0 {
-            if !condition.wait(until: deadline) && permits == 0 {
-                return XCTFail("Timed out waiting to release native callback", file: file, line: line)
-            }
-        }
-        permits -= 1
+        XCTAssertEqual(permits.wait(timeout: .now() + .seconds(5)), .success,
+                       "Timed out waiting to release native callback", file: file, line: line)
     }
 }
 

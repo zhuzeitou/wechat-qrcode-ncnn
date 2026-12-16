@@ -126,14 +126,13 @@ final class DetectorLifecycleTests: XCTestCase {
 
     func testNonBlockingCloseDuringInFlightDetection() throws {
         let enteredNative = DispatchSemaphore(value: 0)
-        let allowNativeExit = DispatchSemaphore(value: 0)
+        let allowNativeExit = NativeExitGate()
 
         let bridge = FakeNativeBridge(
             rows: [FakeNativeBridge.Row(text: "HELLO")],
             onDetect: { _ in
                 enteredNative.signal()
-                XCTAssertEqual(allowNativeExit.wait(timeout: .now() + .seconds(5)), .success,
-                               "In-flight detection was not released by the test")
+                allowNativeExit.wait()
             }
         )
         let detector = try QrcodeDetector(bridge: bridge)
