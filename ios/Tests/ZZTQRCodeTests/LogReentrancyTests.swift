@@ -121,56 +121,60 @@ final class LogReentrancyTests: XCTestCase {
         let deferredFake = FakeNativeLogBridge(destroyMode: .deferred)
         let deferredLogger = try QrcodeLogger(minimumLevel: .info, bridge: deferredFake)
         let deferredHandle = try XCTUnwrap(deferredFake.activeLoggerHandles.first)
-        let enteredCallback = DispatchSemaphore(value: 0)
-        let allowCallbackExit = DispatchSemaphore(value: 0)
-        let callbackExited = DispatchSemaphore(value: 0)
+        let enteredCallback = XCTestExpectation(description: "deferred callback entry")
+        let callbackExited = XCTestExpectation(description: "callback exit while removal awaits destroy")
         let enteredRemove = DispatchSemaphore(value: 0)
-        let closeExited = DispatchSemaphore(value: 0)
-        let deferredGroup = DispatchGroup()
+        let closeExited = LogBox(false)
+        // The callback waits for removal, which in turn waits for XCTest to drive destruction.
+        // Do not inherit a higher QoS from the submitting test thread.
+        let workers = DispatchQueue.global(qos: .default)
         deferredFake.onRemoveSink = { enteredRemove.signal() }
         defer {
-            allowCallbackExit.signal()
             deferredFake.destroyMode = .immediate
             deferredFake.completeAllDeferredDestroys()
-            _ = deferredGroup.wait(timeout: .now() + .seconds(5))
+            enteredRemove.signal()
         }
 
         let deferredToken = try deferredLogger.subscribe { _ in
-            enteredCallback.signal()
-            XCTAssertEqual(allowCallbackExit.wait(timeout: .now() + .seconds(5)), .success)
+            enteredCallback.fulfill()
+            // The fake signals only after publishing the pending destroy.
+            XCTAssertEqual(enteredRemove.wait(timeout: .now() + .seconds(5)), .success)
             // An external remove already owns the transition. Do not wait for it here.
             try? deferredLogger.setMinimumLevel(.error)
         }
         let sinkID = try XCTUnwrap(deferredFake.currentSink(for: deferredHandle)?.sinkID)
 
-        DispatchQueue.global(qos: .userInitiated).async(group: deferredGroup) {
+        workers.async(qos: .default, flags: .enforceQoS) {
             deferredFake.emitLogger(deferredHandle, event: logEvent(.info))
-            callbackExited.signal()
+            callbackExited.fulfill()
         }
-        guard waitGate(enteredCallback, "deferred callback entry") else { return }
+        guard waitGate(enteredCallback) else { return }
 
-        // Non-callback removal in deferred mode blocks until destroy; run on a separate thread.
-        DispatchQueue.global(qos: .userInitiated).async(group: deferredGroup) {
+        let removalFinished = XCTestExpectation(description: "external removal after destroy")
+        workers.async(qos: .default, flags: .enforceQoS) {
             if closeLogger { deferredLogger.close() } else { deferredToken.cancel() }
-            closeExited.signal()
+            closeExited.value = true
+            removalFinished.fulfill()
         }
-        guard waitGate(enteredRemove, "external close entering removeSink") else { return }
-
-        allowCallbackExit.signal()
-        guard waitGate(callbackExited, "callback exit while close awaits destroy") else { return }
+        guard waitGate(callbackExited) else { return }
         XCTAssertTrue(deferredToken.isCancelled)
         XCTAssertEqual(deferredFake.releaseLoggerCalls, 0)
         XCTAssertEqual(deferredFake.prematureLoggerReleases, 0)
 
-        XCTAssertEqual(closeExited.wait(timeout: .now()), .timedOut)
+        XCTAssertFalse(closeExited.value)
         XCTAssertTrue(deferredFake.completeDeferredDestroy(sinkID: sinkID))
-        guard waitGate(closeExited, "external close after destroy") else { return }
-        guard waitGate(deferredGroup, "deferred threads") else { return }
+        guard waitGate(removalFinished) else { return }
         XCTAssertTrue(deferredLogger.isQuiescedForTesting)
         if !closeLogger { deferredLogger.close() }
         XCTAssertEqual(deferredFake.releaseLoggerCalls, 1)
         XCTAssertEqual(deferredFake.activeLoggerCount, 0)
         XCTAssertEqual(deferredFake.prematureLoggerReleases, 0)
+    }
+
+    private func waitGate(_ gate: XCTestExpectation, file: StaticString = #filePath, line: UInt = #line) -> Bool {
+        let result = XCTWaiter.wait(for: [gate], timeout: 5)
+        if result != .completed { XCTFail("\(gate.expectationDescription): \(result)", file: file, line: line) }
+        return result == .completed
     }
 
     func testLockFreedomAcrossListenerDispatchAndBackendAddSink() throws {
