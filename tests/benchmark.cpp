@@ -1,4 +1,7 @@
 #include "qr_test_fixtures.h"
+#ifdef ZZT_ENABLE_INFERENCE_PROFILING
+#include "inference_profile.h"
+#endif
 
 #include <algorithm>
 #include <charconv>
@@ -13,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -277,6 +281,67 @@ std::vector<unsigned char> render(const Case& c) {
     return pixels;
 }
 
+#ifdef ZZT_ENABLE_INFERENCE_PROFILING
+struct ProfileAccumulator {
+    using Profile = zzt::qrcode::profile::Profile;
+    template<typename T>
+    struct Metric {
+        const char* name;
+        T Profile::*field;
+        uint64_t sum = 0;
+    };
+
+    Metric<uint64_t> timings[12] = {
+        {"prep_ms", &Profile::prep_ns}, {"ssd_resize_ms", &Profile::ssd_resize_ns},
+        {"ssd_infer_ms", &Profile::ssd_infer_ns}, {"ssd_postprocess_ms", &Profile::ssd_postprocess_ns},
+        {"crop_ms", &Profile::crop_ns}, {"scale_ms", &Profile::scale_ns},
+        {"sr_prepare_ms", &Profile::sr_prepare_ns}, {"sr_infer_ms", &Profile::sr_infer_ns},
+        {"sr_output_ms", &Profile::sr_output_ns}, {"zxing_ms", &Profile::zxing_ns},
+        {"result_ms", &Profile::result_ns}, {"total_ms", &Profile::total_ns}
+    };
+    Metric<uint32_t> counts[6] = {
+        {"ssd_candidate_count", &Profile::ssd_candidate_count}, {"scale_attempts", &Profile::scale_attempts},
+        {"sr_calls", &Profile::sr_calls}, {"zxing_calls", &Profile::zxing_calls},
+        {"binarizer_attempts", &Profile::binarizer_attempts}, {"decoded_count", &Profile::decoded_count}
+    };
+    int samples = 0;
+    uint64_t other_ns = 0, crop_pixels = 0, sr_input_pixels = 0;
+    std::pair<int, int> last_size{};
+    std::vector<std::pair<int, int>> sizes;
+
+    void record(const Profile& p) {
+        ++samples;
+        for (auto& m : timings) m.sum += p.*m.field;
+        for (auto& m : counts) m.sum += p.*m.field;
+        crop_pixels += p.crop_pixels;
+        sr_input_pixels += p.sr_input_pixels;
+        const auto stages = zzt::qrcode::profile::sum_stage_ns(p);
+        if (stages > p.total_ns) throw std::runtime_error("overlapping inference timings");
+        other_ns += p.total_ns - stages;
+        last_size = {p.ssd_input_width, p.ssd_input_height};
+        if (last_size.first && last_size.second && std::find(sizes.begin(), sizes.end(), last_size) == sizes.end())
+            sizes.push_back(last_size);
+    }
+
+    void write(std::ostream& out) const {
+        using zzt::qrcode::profile::ns_to_ms;
+        out << "{\"samples\":" << samples;
+        for (auto& m : timings) out << ",\"" << m.name << "\":" << ns_to_ms(m.sum) / samples;
+        for (auto& m : counts) out << ",\"" << m.name << "\":" << double(m.sum) / samples;
+        out << ",\"other_ms\":" << ns_to_ms(other_ns) / samples
+            << ",\"crop_pixels\":" << double(crop_pixels) / samples
+            << ",\"sr_input_pixels\":" << double(sr_input_pixels) / samples
+            << ",\"ssd_input_width\":" << last_size.first << ",\"ssd_input_height\":" << last_size.second
+            << ",\"ssd_input_sizes\":[";
+        for (size_t i = 0; i < sizes.size(); ++i) {
+            if (i) out << ',';
+            out << '[' << sizes[i].first << ',' << sizes[i].second << ']';
+        }
+        out << "]}";
+    }
+};
+#endif
+
 struct Phase {
     double sum = 0;
     int count = 0;
@@ -404,18 +469,36 @@ void benchmark(const Case& c, const Options& o, std::ostream& out) {
     for (int i = 0; i < o.warmup; ++i) decode();
     std::vector<double> samples(o.iterations);
     int hits = 0;
-    for (double& sample : samples) hits += decode(&sample, true);
+#ifdef ZZT_ENABLE_INFERENCE_PROFILING
+    ProfileAccumulator profile;
+#endif
+    for (double& sample : samples) {
+#ifdef ZZT_ENABLE_INFERENCE_PROFILING
+        zzt_qrcode_inference_profile_t call{};
+        zzt::qrcode::profile::CaptureScope capture(&call);
+#endif
+        hits += decode(&sample, true);
+#ifdef ZZT_ENABLE_INFERENCE_PROFILING
+        profile.record(call);
+#endif
+    }
     check(zzt_qrcode_logger_set_sink_level(run.logger, id, ZZT_QRCODE_LOG_LEVEL_VERBOSE));
     for (int i = 0; i < std::min(o.iterations, 5); ++i) decode();
     check(zzt_qrcode_logger_set_sink_level(run.logger, id, ZZT_QRCODE_LOG_LEVEL_ERROR));
     std::sort(samples.begin(), samples.end());
     const double mean = std::accumulate(samples.begin(), samples.end(), 0.0) / samples.size();
-    auto percentile = [&](double p) { return samples[size_t(std::ceil(samples.size() * p)) - 1]; };
+    double sq_sum = 0;
+    for (double t : samples) sq_sum += (t - mean) * (t - mean);
+    const double stddev = samples.size() > 1 ? std::sqrt(sq_sum / (samples.size() - 1)) : 0.0;
+    auto percentile = [&](double p) {
+        return samples[std::min(samples.size() - 1, size_t(std::ceil(samples.size() * p)) - 1)];
+    };
     out << std::fixed << std::setprecision(6) << "{\"scenario\":\"" << c.name << "\",\"row_order\":\""
         << (c.row_order == ZZT_QRCODE_ROW_ORDER_BOTTOM_UP ? "bottom-up" : "top-down")
         << "\",\"input_bytes\":" << size
         << ",\"iterations\":" << o.iterations << ",\"detector_init_ms\":" << init << ",\"cold_first_ms\":" << cold
         << ",\"p50_ms\":" << percentile(.50) << ",\"p95_ms\":" << percentile(.95) << ",\"mean_ms\":" << mean
+        << ",\"p99_ms\":" << percentile(.99) << ",\"stddev_ms\":" << stddev
         << ",\"min_ms\":" << samples.front() << ",\"max_ms\":" << samples.back() << ",\"fps\":" << 1000 / mean
         << ",\"hit_rate\":" << double(hits) / samples.size() << ",\"prep_ms\":" << run.prep.mean()
         << ",\"detect_decode_ms\":" << run.detect.mean() << ",\"roi\":";
@@ -425,7 +508,14 @@ void benchmark(const Case& c, const Options& o, std::ostream& out) {
     else out << "null";
     out << ",\"active_pixels\":" << (c.has_roi ? uint64_t(c.roi.width) * c.roi.height : uint64_t(c.width) * c.height)
         << ",\"expected_count\":" << (c.expected < 0 ? -1 : int(c.expected_texts.size()))
-        << ",\"last_decoded_count\":" << last_count << '}';
+        << ",\"last_decoded_count\":" << last_count;
+#ifdef ZZT_ENABLE_INFERENCE_PROFILING
+    out << ",\"profiling_enabled\":true,\"profile\":";
+    profile.write(out);
+#else
+    out << ",\"profiling_enabled\":false,\"profile\":null";
+#endif
+    out << '}';
 }
 } // namespace
 
