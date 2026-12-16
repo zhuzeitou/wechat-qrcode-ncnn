@@ -13,6 +13,7 @@
 #include <new>
 
 #include "handle.h"
+#include "inference_profile.h"
 #include "logger.h"
 #include "opencv2/wechat_qrcode.hpp"
 #include "qrcode_result.h"
@@ -471,6 +472,7 @@ static zzt_qrcode_error_t qrcode_detect_and_decode_internal(
         }
     }
 
+    ZZT_PROFILE_STAGE(result_ns);
     size_t result_len = results.size();
     QrcodeResultList result_vector;
     if (result_len > 0) {
@@ -488,12 +490,14 @@ static zzt_qrcode_error_t qrcode_detect_and_decode_internal(
     }
     *out_result = QrcodeResultList::create_handle(std::move(result_vector), detector_ptr->route, detector_ptr->detector_id);
     *out_result_count = result_len;
+    ZZT_PROFILE_SET(decoded_count, static_cast<uint32_t>(result_len));
     return ZZT_QRCODE_OK;
 }
 
 zzt_qrcode_error_t
 zzt_qrcode_detect_and_decode_data(zzt_qrcode_detector_h detector, const unsigned char *data, int data_len,
                                   zzt_qrcode_result_h *out_result) {
+    ZZT_PROFILE_CALL_GUARD();
     auto detector_ptr = WeChatQRCode::get(detector);
     LogContextScope log_scope(context_from_detector(detector_ptr), "zzt_qrcode_detect_and_decode_data");
     DecodeOperationLogger operation_logger("zzt_qrcode_detect_and_decode_data");
@@ -520,8 +524,11 @@ zzt_qrcode_detect_and_decode_data(zzt_qrcode_detector_h detector, const unsigned
         cv::Mat img;
         {
             TimingGate decode_timing(ZZT_QRCODE_LOG_LEVEL_VERBOSE);
-            std::vector bytes_vector(data, data + data_len);
-            img = cv::imdecode(bytes_vector, cv::IMREAD_GRAYSCALE);
+            {
+                ZZT_PROFILE_STAGE(prep_ns);
+                std::vector bytes_vector(data, data + data_len);
+                img = cv::imdecode(bytes_vector, cv::IMREAD_GRAYSCALE);
+            }
             if (decode_timing.enabled) {
                 log_verbose([&] {
                     return "zzt_qrcode_detect_and_decode_data: image decode/preparation duration: " +
@@ -546,6 +553,7 @@ zzt_qrcode_detect_and_decode_data(zzt_qrcode_detector_h detector, const unsigned
 zzt_qrcode_error_t
 zzt_qrcode_detect_and_decode_path_u8(zzt_qrcode_detector_h detector, const char8_t *path,
                                      zzt_qrcode_result_h *out_result) {
+    ZZT_PROFILE_CALL_GUARD();
     auto detector_ptr = WeChatQRCode::get(detector);
     LogContextScope log_scope(context_from_detector(detector_ptr), "zzt_qrcode_detect_and_decode_path_u8");
     DecodeOperationLogger operation_logger("zzt_qrcode_detect_and_decode_path_u8");
@@ -569,7 +577,10 @@ zzt_qrcode_detect_and_decode_path_u8(zzt_qrcode_detector_h detector, const char8
         cv::Mat img;
         {
             TimingGate load_timing(ZZT_QRCODE_LOG_LEVEL_VERBOSE);
-            img = cv::imread(utf8_path, cv::IMREAD_GRAYSCALE);
+            {
+                ZZT_PROFILE_STAGE(prep_ns);
+                img = cv::imread(utf8_path, cv::IMREAD_GRAYSCALE);
+            }
             if (load_timing.enabled) {
                 log_verbose([&] {
                     return "zzt_qrcode_detect_and_decode_path_u8: image load/decode duration: " +
@@ -594,6 +605,7 @@ zzt_qrcode_detect_and_decode_path_u8(zzt_qrcode_detector_h detector, const char8
 zzt_qrcode_error_t
 zzt_qrcode_detect_and_decode_path_u16(zzt_qrcode_detector_h detector, const char16_t *path,
                                       zzt_qrcode_result_h *out_result) {
+    ZZT_PROFILE_CALL_GUARD();
     auto detector_ptr = WeChatQRCode::get(detector);
     LogContextScope log_scope(context_from_detector(detector_ptr), "zzt_qrcode_detect_and_decode_path_u16");
     DecodeOperationLogger operation_logger("zzt_qrcode_detect_and_decode_path_u16");
@@ -621,7 +633,10 @@ zzt_qrcode_detect_and_decode_path_u16(zzt_qrcode_detector_h detector, const char
         cv::Mat img;
         {
             TimingGate load_timing(ZZT_QRCODE_LOG_LEVEL_VERBOSE);
-            img = cv::imread(utf8_path, cv::IMREAD_GRAYSCALE);
+            {
+                ZZT_PROFILE_STAGE(prep_ns);
+                img = cv::imread(utf8_path, cv::IMREAD_GRAYSCALE);
+            }
             if (load_timing.enabled) {
                 log_verbose([&] {
                     return "zzt_qrcode_detect_and_decode_path_u16: image load/decode duration: " +
@@ -648,6 +663,7 @@ static zzt_qrcode_error_t detect_and_decode_pixels_impl(
         zzt_qrcode_pixel_format_t format, int width, int height, int stride,
         zzt_qrcode_row_order_t order, const zzt_qrcode_region_t* region, bool log_order,
         zzt_qrcode_result_h* out_result) {
+    ZZT_PROFILE_CALL_GUARD();
     auto detector_ptr = WeChatQRCode::get(detector);
     LogContextScope log_scope(context_from_detector(detector_ptr), fn);
     DecodeOperationLogger operation_logger(fn);
@@ -671,14 +687,17 @@ static zzt_qrcode_error_t detect_and_decode_pixels_impl(
         ScopedGrayBuffer scratch;
         cv::Mat img;
         TimingGate prep_timing(ZZT_QRCODE_LOG_LEVEL_VERBOSE);
-        const bool bottom_up = order == ZZT_QRCODE_ROW_ORDER_BOTTOM_UP;
-        if (!bottom_up && format == ZZT_QRCODE_PIXEL_GRAY && view.stride == view.row_bytes) {
-            // simpleocv's non-owning constructor takes void*. Gray input is read-only
-            // throughout detectAndDecode and no view escapes this synchronous call.
-            img = cv::Mat(view.height, view.width, CV_8UC1, const_cast<unsigned char*>(view.pixels));
-        } else if (scratch.acquire(view.width, view.height, img)) {
-            if (bottom_up) prepare_gray_pixels<true>(view.pixels, format, view.width, view.height, view.stride, img.data);
-            else prepare_gray_pixels<false>(view.pixels, format, view.width, view.height, view.stride, img.data);
+        {
+            ZZT_PROFILE_STAGE(prep_ns);
+            const bool bottom_up = order == ZZT_QRCODE_ROW_ORDER_BOTTOM_UP;
+            if (!bottom_up && format == ZZT_QRCODE_PIXEL_GRAY && view.stride == view.row_bytes) {
+                // simpleocv's non-owning constructor takes void*. Gray input is read-only
+                // throughout detectAndDecode and no view escapes this synchronous call.
+                img = cv::Mat(view.height, view.width, CV_8UC1, const_cast<unsigned char*>(view.pixels));
+            } else if (scratch.acquire(view.width, view.height, img)) {
+                if (bottom_up) prepare_gray_pixels<true>(view.pixels, format, view.width, view.height, view.stride, img.data);
+                else prepare_gray_pixels<false>(view.pixels, format, view.width, view.height, view.stride, img.data);
+            }
         }
         if (prep_timing.enabled) {
             log_verbose([&] {

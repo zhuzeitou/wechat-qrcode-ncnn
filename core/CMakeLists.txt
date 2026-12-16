@@ -1,6 +1,8 @@
 cmake_minimum_required(VERSION 3.20)
 project(zzt_qrcode)
 
+option(ZZT_ENABLE_INFERENCE_PROFILING "Enable internal inference profiling" OFF)
+
 set(CMAKE_CXX_STANDARD 17)
 
 if (WIN32)
@@ -88,6 +90,11 @@ add_library(zzt_qrcode SHARED
         src/qrcode_result.cpp
         ${wechat_qrcode_srcs}
 )
+
+if (ZZT_ENABLE_INFERENCE_PROFILING)
+    target_sources(zzt_qrcode PRIVATE src/inference_profile.cpp)
+    target_compile_definitions(zzt_qrcode PRIVATE ZZT_ENABLE_INFERENCE_PROFILING=1)
+endif ()
 
 target_include_directories(zzt_qrcode PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
