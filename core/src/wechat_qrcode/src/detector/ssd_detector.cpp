@@ -6,6 +6,7 @@
 // Copyright (C) 2020 THL A29 Limited, a Tencent company. All rights reserved.
 #include "../precomp.hpp"
 #include "ssd_detector.hpp"
+#include "inference_profile.h"
 #include "datareader.h"
 #ifdef DETECT_USE_OPT_MODEL
 #include "detect_opt.id.h"
@@ -168,22 +169,29 @@ vector<Mat> SSDDetector::forward(Mat img, const int target_width, const int targ
         return point_list;
     }
 
-    ncnn::Mat ncnn_input = resizeBicubicGrayU8ToF32(img.data, img_w, img_h, target_width, target_height);
+    ZZT_PROFILE_SET(ssd_input_width, target_width);
+    ZZT_PROFILE_SET(ssd_input_height, target_height);
+    ncnn::Mat ncnn_input = [&] {
+        ZZT_PROFILE_STAGE(ssd_resize_ns);
+        return resizeBicubicGrayU8ToF32(img.data, img_w, img_h, target_width, target_height);
+    }();
     if (ncnn_input.empty()) {
         return point_list;
     }
 
-    ncnn::Extractor ex = net_.create_extractor();
-    if (ex.input(detect_param_id::BLOB_data, ncnn_input) != 0) {
-        return point_list;
-    }
-
     ncnn::Mat prob;
-    if (ex.extract(detect_param_id::BLOB_detection_output, prob) != 0 ||
-        prob.empty() || prob.dims < 2 || prob.w < 6) {
+    {
+        ZZT_PROFILE_STAGE(ssd_infer_ns);
+        ncnn::Extractor ex = net_.create_extractor();
+        if (ex.input(detect_param_id::BLOB_data, ncnn_input) != 0 ||
+            ex.extract(detect_param_id::BLOB_detection_output, prob) != 0)
+            return point_list;
+    }
+    if (prob.empty() || prob.dims < 2 || prob.w < 6) {
         return point_list;
     }
 
+    ZZT_PROFILE_STAGE(ssd_postprocess_ns);
     const ncnn::Mat prob_plane = (prob.dims >= 3) ? prob.channel(0) : prob;
     for (int row = 0; row < prob_plane.h; row++) {
         const float* prob_score = prob_plane.row(row);
@@ -207,6 +215,7 @@ vector<Mat> SSDDetector::forward(Mat img, const int target_width, const int targ
             point_list.push_back(point);
         }
     }
+    ZZT_PROFILE_ADD(ssd_candidate_count, static_cast<uint32_t>(point_list.size()));
     return point_list;
 }
 }  // namespace wechat_qrcode
