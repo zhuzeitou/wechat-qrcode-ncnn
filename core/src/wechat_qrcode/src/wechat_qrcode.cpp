@@ -7,6 +7,7 @@
 #include "precomp.hpp"
 #include "opencv2/wechat_qrcode.hpp"
 #include "decodermgr.hpp"
+#include "inference_profile.h"
 #include "detector/align.hpp"
 #include "detector/ssd_detector.hpp"
 #include "scale/super_scale.hpp"
@@ -100,6 +101,7 @@ vector<string> WeChatQRCode::detectAndDecode(cv::Mat &img, std::vector<cv::Mat> 
     Mat input_img;
     int incn = img.channels();
     if (incn == 3 || incn == 4) {
+        ZZT_PROFILE_STAGE(prep_ns);
         input_img.create(img.rows, img.cols, CV_8UC1);
         if (input_img.empty()) {
             return vector<string>();
@@ -145,7 +147,10 @@ vector<string> WeChatQRCode::Impl::decode(const Mat& img,
         Mat cropped_img;
         Align aligner;
         if (use_nn_detector_) {
+            ZZT_PROFILE_STAGE(crop_ns);
             cropped_img = cropObj(img, point, aligner);
+            if (!cropped_img.empty())
+                ZZT_PROFILE_ADD(crop_pixels, static_cast<uint64_t>(cropped_img.cols) * cropped_img.rows);
         } else {
             cropped_img = img;
         }
@@ -155,16 +160,23 @@ vector<string> WeChatQRCode::Impl::decode(const Mat& img,
         // scale_list contains different scale ratios
         auto scale_list = getScaleList(cropped_img.cols, cropped_img.rows);
         for (auto cur_scale : scale_list) {
+            ZZT_PROFILE_INC(scale_attempts);
             Mat scaled_img =
                 super_resolution_model_->processImageScale(cropped_img, cur_scale, use_nn_sr_);
             if (scaled_img.empty()) {
                 continue;
             }
-            DecoderMgr decodemgr;
             vector<string> candidate_results;
             vector<vector<Point2f>> zxing_points;
-            auto ret = decodemgr.decodeImage(scaled_img, use_nn_detector_, candidate_results, zxing_points);
+            int ret;
+            {
+                ZZT_PROFILE_STAGE(zxing_ns);
+                ZZT_PROFILE_INC(zxing_calls);
+                DecoderMgr decodemgr;
+                ret = decodemgr.decodeImage(scaled_img, use_nn_detector_, candidate_results, zxing_points);
+            }
             if (ret == 0) {
+                ZZT_PROFILE_STAGE(result_ns);
                 const size_t decoded_count = std::min(candidate_results.size(), zxing_points.size());
                 for (size_t i = 0; i < decoded_count; ++i) {
                     vector<Point2f> points_qr = zxing_points[i];

@@ -6,6 +6,7 @@
 // Copyright (C) 2020 THL A29 Limited, a Tencent company. All rights reserved.
 #include "../precomp.hpp"
 #include "super_scale.hpp"
+#include "inference_profile.h"
 #include "datareader.h"
 #ifdef SR_USE_OPT_MODEL
 #include "sr_opt.id.h"
@@ -70,6 +71,7 @@ Mat SuperScale::processImageScale(const Mat &src, float scale, const bool &use_s
         }
 
         {
+            ZZT_PROFILE_STAGE(scale_ns);
             dst.create(target_height, target_width, CV_8UC1);
             if (dst.empty()) {
                 return Mat();
@@ -86,6 +88,7 @@ Mat SuperScale::processImageScale(const Mat &src, float scale, const bool &use_s
             ncnn_dst.to_pixels(dst.data, ncnn::Mat::PIXEL_GRAY);
         }
     } else if (scale < 1.0) {  // downsample
+        ZZT_PROFILE_STAGE(scale_ns);
         dst.create(target_height, target_width, CV_8UC1);
         if (dst.empty()) {
             return Mat();
@@ -100,24 +103,31 @@ int SuperScale::superResoutionScale(const Mat &src, Mat &dst) {
     if (src.empty() || src.cols <= 0 || src.rows <= 0) {
         return -1;
     }
-    ncnn::Mat blob = ncnn::Mat::from_pixels(src.data, ncnn::Mat::PIXEL_GRAY, src.cols, src.rows);
-    if (blob.empty()) {
-        return -1;
-    }
-    const float norm_vals[] = { 1.f / 255.f };
-    blob.substract_mean_normalize(nullptr, norm_vals);
-
-    ncnn::Extractor ex = srnet_.create_extractor();
-    if (ex.input(sr_param_id::BLOB_data, blob) != 0) {
-        return -1;
+    ZZT_PROFILE_INC(sr_calls);
+    ZZT_PROFILE_ADD(sr_input_pixels, static_cast<uint64_t>(src.cols) * src.rows);
+    ncnn::Mat blob;
+    {
+        ZZT_PROFILE_STAGE(sr_prepare_ns);
+        blob = ncnn::Mat::from_pixels(src.data, ncnn::Mat::PIXEL_GRAY, src.cols, src.rows);
+        if (blob.empty()) {
+            return -1;
+        }
+        const float norm_vals[] = { 1.f / 255.f };
+        blob.substract_mean_normalize(nullptr, norm_vals);
     }
 
     ncnn::Mat prob;
-    if (ex.extract(sr_param_id::BLOB_fc, prob) != 0 ||
-        prob.empty() || prob.dims < 2 || prob.h <= 0 || prob.w <= 0) {
+    {
+        ZZT_PROFILE_STAGE(sr_infer_ns);
+        ncnn::Extractor ex = srnet_.create_extractor();
+        if (ex.input(sr_param_id::BLOB_data, blob) != 0 || ex.extract(sr_param_id::BLOB_fc, prob) != 0)
+            return -1;
+    }
+    if (prob.empty() || prob.dims < 2 || prob.h <= 0 || prob.w <= 0) {
         return -1;
     }
 
+    ZZT_PROFILE_STAGE(sr_output_ns);
     dst = Mat(prob.h, prob.w, CV_8UC1);
     if (dst.empty()) {
         return -1;

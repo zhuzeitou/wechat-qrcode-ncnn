@@ -6,6 +6,7 @@
 // Copyright (C) 2020 THL A29 Limited, a Tencent company. All rights reserved.
 #include "precomp.hpp"
 #include "decodermgr.hpp"
+#include "inference_profile.h"
 
 
 using zxing::ArrayRef;
@@ -38,6 +39,7 @@ int DecoderMgr::decodeImage(cv::Mat src, bool use_nn_detector, vector<string>& r
     // Four Binarizers
     int tryBinarizeTime = 4;
     for (int tb = 0; tb < tryBinarizeTime; tb++) {
+        ZZT_PROFILE_INC(binarizer_attempts);
         if (source == NULL || height * width > source->getMaxSize()) {
             source = ImgSource::create(scaled_img_zx.data(), width, height);
         } else {
