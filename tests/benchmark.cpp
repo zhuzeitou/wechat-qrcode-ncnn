@@ -12,6 +12,7 @@
 #include <iomanip>
 #include <initializer_list>
 #include <iostream>
+#include <memory>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -129,8 +130,7 @@ QrPlacement centered_placement(const char* const* matrix, int dim, const char* t
 
 constexpr const char* v2_text = "ZZT-QRCODE-V2-TEST-001";
 
-struct Case {
-    std::string name;
+struct FrameVariant {
     int width, height;
     Format format;
     int stride = 0, expected = 1;
@@ -139,7 +139,31 @@ struct Case {
     zzt_qrcode_region_t roi{};
     std::vector<QrPlacement> placements;
     std::vector<std::string> expected_texts;
+    int blur_passes = 0;
+    bool corrupt_payload = false;
+    std::shared_ptr<const std::vector<unsigned char>> bytes;
 };
+
+struct Case : FrameVariant {
+    std::string name;
+    std::vector<FrameVariant> variants;
+
+    Case(std::string label, int w, int h, Format fmt, int pitch = 0, int count = 1,
+         int order = ZZT_QRCODE_ROW_ORDER_TOP_DOWN, bool cropped = false,
+         zzt_qrcode_region_t region = {}, std::vector<QrPlacement> symbols = {})
+        : FrameVariant{w, h, fmt, pitch, count, order, cropped, region, std::move(symbols)},
+          name(std::move(label)) {}
+
+    const FrameVariant& frame(size_t index) const {
+        if (variants.empty()) return *this;
+        return variants[index % variants.size()];
+    }
+};
+
+std::vector<QrPlacement> multi_1080p() {
+    return {{kQrV2Test, 25, v2_text, 120, 120, 8}, {kQrV1Hello, 21, "HELLO", 815, 395, 10},
+            {kQrV2Test, 25, v2_text, 1520, 720, 8}};
+}
 
 std::vector<Case> roi_scenarios(bool include4k) {
     struct View {
@@ -152,7 +176,7 @@ std::vector<Case> roi_scenarios(bool include4k) {
     constexpr auto gray = ZZT_QRCODE_PIXEL_GRAY, rgba = ZZT_QRCODE_PIXEL_RGBA;
     std::vector<Case> cases;
     // The view changes, never the underlying QR size, placement or contrast.
-    auto group = [&](const char* name, std::initializer_list<QrPlacement> symbols,
+    auto group = [&](const char* name, const std::vector<QrPlacement>& symbols,
                      std::initializer_list<View> views, Format format = ZZT_QRCODE_PIXEL_GRAY,
                      int stride = 0, int order = ZZT_QRCODE_ROW_ORDER_TOP_DOWN, int scale = 1) {
         for (const auto& view : views) {
@@ -177,8 +201,7 @@ std::vector<Case> roi_scenarios(bool include4k) {
           {full, square640, square400});
 
     const QrPlacement middle{kQrV1Hello, 21, "HELLO", 815, 395, 10};
-    group("roi_1080p_multi", {{kQrV2Test, 25, v2_text, 120, 120, 8}, middle,
-                              {kQrV2Test, 25, v2_text, 1520, 720, 8}},
+    group("roi_1080p_multi", multi_1080p(),
           {full, {"center_640", square640.region}, {"empty_corner", {1200, 40, 640, 640}}});
     group("roi_1080p_edge", {middle},
           {{"margin", square640.region}, {"quiet_flush", {815, 395, 640, 640}},
@@ -200,6 +223,58 @@ std::vector<Case> roi_scenarios(bool include4k) {
     return cases;
 }
 
+FrameVariant centered_gray(int w, int h, int module) {
+    FrameVariant frame{w, h, ZZT_QRCODE_PIXEL_GRAY};
+    frame.placements.push_back(centered_placement(kQrV1Hello, 21, "HELLO", w / 2, h / 2, module));
+    return frame;
+}
+
+Case dynamic_regions(const char* name, int w, int h, int module, std::initializer_list<int> sides) {
+    Case c{name, w, h, ZZT_QRCODE_PIXEL_GRAY};
+    auto frame = centered_gray(w, h, module);
+    frame.has_roi = true;
+    for (int side : sides) {
+        frame.roi = {(w - side) / 2, (h - side) / 2, side, side};
+        c.variants.push_back(frame);
+    }
+    return c;
+}
+
+std::vector<Case> inference_scenarios(bool include4k) {
+    constexpr auto gray = ZZT_QRCODE_PIXEL_GRAY, rgba = ZZT_QRCODE_PIXEL_RGBA;
+    std::vector<Case> cases{
+        {"infer_fixed_1080p_none", 1920, 1080, gray, 0, 0},
+        {"infer_fixed_1080p_single", 1920, 1080, gray},
+        {"infer_fixed_1080p_multi", 1920, 1080, gray, 0, 3, ZZT_QRCODE_ROW_ORDER_TOP_DOWN, false, {}, multi_1080p()},
+        {"infer_fixed_1080p_rgba_single", 1920, 1080, rgba},
+        {"infer_fixed_1080p_rgba_bottomup", 1920, 1080, rgba, 0, 1, ZZT_QRCODE_ROW_ORDER_BOTTOM_UP}
+    };
+    for (int side : {640, 400, 320, 256}) {
+        cases.push_back({"infer_fixed_roi_" + std::to_string(side), 1920, 1080, gray, 0, 1,
+                         ZZT_QRCODE_ROW_ORDER_TOP_DOWN, true, {960 - side / 2, 540 - side / 2, side, side},
+                         {centered_placement(kQrV1Hello, 21, "HELLO", 960, 540, 6)}});
+    }
+    if (include4k) {
+        cases.push_back({"infer_fixed_4k_gray_single", 3840, 2160, gray});
+        cases.push_back({"infer_fixed_4k_rgba_single", 3840, 2160, rgba});
+    }
+    cases.push_back(dynamic_regions("infer_dynamic_roi_sizes", 1920, 1080, 6, {640, 480, 400, 320, 256}));
+    cases.push_back({"infer_dynamic_resolutions", 640, 480, gray});
+    cases.back().variants = {centered_gray(640, 480, 8), centered_gray(1280, 720, 12),
+                             centered_gray(1920, 1080, 18), centered_gray(320, 320, 6), centered_gray(256, 256, 6)};
+
+    const auto small = centered_placement(kQrV1Hello, 21, "HELLO", 200, 200, 2);
+    cases.push_back({"infer_hard_sr_exhaust", 400, 400, gray, 0, 0, ZZT_QRCODE_ROW_ORDER_TOP_DOWN, false, {}, {small}});
+    cases.back().corrupt_payload = true;
+    cases.push_back({"infer_hard_sr_small_blur", 400, 400, gray, 0, 1, ZZT_QRCODE_ROW_ORDER_TOP_DOWN, false, {}, {small}});
+    cases.back().blur_passes = 2;
+    cases.push_back({"infer_hard_lowcontrast_v2_roi", 1920, 1080, gray, 0, 1, ZZT_QRCODE_ROW_ORDER_TOP_DOWN,
+                     true, {760, 340, 400, 400}, {centered_placement(kQrV2Test, 25, v2_text, 960, 540, 3, true)}});
+    cases.push_back({"infer_hard_clipped_edge", 1920, 1080, gray, 0, 1, ZZT_QRCODE_ROW_ORDER_TOP_DOWN,
+                     true, {925, 395, 640, 640}, {{kQrV1Hello, 21, "HELLO", 815, 395, 10}}});
+    return cases;
+}
+
 std::vector<Case> select_cases(const Options& o) {
     using namespace std::string_literals;
     constexpr auto gray = ZZT_QRCODE_PIXEL_GRAY, rgba = ZZT_QRCODE_PIXEL_RGBA;
@@ -217,11 +292,13 @@ std::vector<Case> select_cases(const Options& o) {
         {"1080p_gray_packed_small",1920,1080,gray}, {"1080p_gray_packed_lowcontrast",1920,1080,gray}
     };
     if (o.smoke) {
-        all.resize(2);
-        if (!o.has_roi)
+        all.erase(all.begin() + 2, all.end());
+        if (!o.has_roi) {
             all.push_back({"roi_480p_smoke_multi_left", 640, 480, gray, 0, 2, ZZT_QRCODE_ROW_ORDER_TOP_DOWN,
                            true, {20, 120, 240, 240}, {{kQrV1Hello, 21, "HELLO", 60, 168, 5},
                                                        {kQrV2Test, 25, v2_text, 420, 158, 5}}});
+            all.push_back(dynamic_regions("infer_smoke_dynamic_roi", 640, 480, 5, {320, 256}));
+        }
         return all;
     }
     if (!o.path.empty()) return {{o.data ? "input-data" : "input",0,0,gray,0,-1}};
@@ -235,6 +312,8 @@ std::vector<Case> select_cases(const Options& o) {
     }
     if (o.scenario == "roi" || o.scenario.compare(0, 4, "roi_") == 0) {
         all = roi_scenarios(o.include4k || o.scenario != "roi");
+    } else if (o.scenario == "inference" || o.scenario.compare(0, 6, "infer_") == 0) {
+        all = inference_scenarios(o.include4k || o.scenario != "inference");
     } else if (o.include4k || o.scenario != "all") {
         all.push_back({"4k_gray_packed_none",3840,2160,gray,0,0});
         all.push_back({"4k_gray_packed_single",3840,2160,gray});
@@ -242,7 +321,7 @@ std::vector<Case> select_cases(const Options& o) {
     }
     all.erase(std::remove_if(all.begin(), all.end(), [&](const Case& c) {
         return (o.format >= 0 && c.format != o.format) || (o.row_order >= 0 && c.row_order != o.row_order) ||
-               (o.scenario != "all" && o.scenario != "roi" && c.name != o.scenario);
+               (o.scenario != "all" && o.scenario != "roi" && o.scenario != "inference" && c.name != o.scenario);
     }), all.end());
     if (all.empty()) throw std::invalid_argument("no matching scenarios");
     return all;
@@ -251,33 +330,46 @@ std::vector<Case> select_cases(const Options& o) {
 std::vector<Case> scenarios(const Options& o) {
     auto cases = select_cases(o);
     for (auto& c : cases) {
+        if (o.has_roi && !c.variants.empty())
+            throw std::invalid_argument("--roi is not supported for dynamic multi-frame scenarios");
         if (o.has_roi) {
             c.has_roi = true;
             c.roi = o.roi;
         }
         if (c.has_roi && !region_fits(c.roi, c.width, c.height))
             throw std::invalid_argument("roi out of bounds for scenario " + c.name);
-        if (c.expected > 0 && c.placements.empty()) {
+        if (c.expected > 0 && c.placements.empty() && c.variants.empty()) {
             const int module = c.name == "1080p_gray_packed_small" ? 3 : std::max(1, std::min(c.width, c.height) / 60);
             c.placements.push_back(centered_placement(kQrV1Hello, 21, "HELLO", c.width / (c.expected == 2 ? 4 : 2),
                                                      c.height / 2, module, c.name == "1080p_gray_packed_lowcontrast"));
             if (c.expected == 2)
                 c.placements.push_back(centered_placement(kQrV2Test, 25, v2_text, c.width * 3 / 4, c.height / 2, module));
         }
-        for (const auto& p : c.placements)
-            if (!c.has_roi || p.inside(c.roi)) c.expected_texts.push_back(p.text);
-        std::sort(c.expected_texts.begin(), c.expected_texts.end());
+        auto set_expected = [](FrameVariant& frame) {
+            if (frame.expected <= 0) return;
+            for (const auto& p : frame.placements)
+                if (!frame.has_roi || p.inside(frame.roi)) frame.expected_texts.push_back(p.text);
+            std::sort(frame.expected_texts.begin(), frame.expected_texts.end());
+        };
+        if (c.variants.empty()) set_expected(c);
+        else for (auto& frame : c.variants) set_expected(frame);
     }
     return cases;
 }
 
-std::vector<unsigned char> render(const Case& c) {
+std::vector<unsigned char> render(const FrameVariant& c) {
     const int step = c.stride ? c.stride : c.width * bytes_per_pixel(c.format);
     if (uint64_t(step) * c.height > SIZE_MAX) throw std::invalid_argument("image size overflow");
     std::vector<unsigned char> pixels(size_t(step) * c.height, 255);
-    for (const auto& p : c.placements)
+    for (const auto& p : c.placements) {
+        const bool bottom_up = c.row_order == ZZT_QRCODE_ROW_ORDER_BOTTOM_UP;
         render_qr_onto_canvas(pixels, c.width, c.height, step, c.format, p.matrix, p.dim, p.offset_x, p.offset_y,
-                              p.module_size, p.quiet_zone, false, p.gradient, c.row_order == ZZT_QRCODE_ROW_ORDER_BOTTOM_UP);
+                              p.module_size, p.quiet_zone, false, p.gradient, bottom_up);
+        if (c.corrupt_payload)
+            corrupt_qr_payload_on_canvas(pixels, c.width, c.height, step, c.format, p.dim, p.offset_x, p.offset_y,
+                                         p.module_size, p.quiet_zone, bottom_up);
+    }
+    if (c.blur_passes) blur_gray_3x3(pixels, c.width, c.height, step, c.blur_passes);
     return pixels;
 }
 
@@ -397,20 +489,25 @@ struct ResultGuard {
     }
 };
 
-void benchmark(const Case& c, const Options& o, std::ostream& out) {
-    std::vector<unsigned char> bytes;
-    size_t size;
-    if (c.width) {
-        bytes = render(c);
-        size = bytes.size();
+void benchmark(Case scenario, const Options& o, std::ostream& out) {
+    using Pixels = std::vector<unsigned char>;
+    Pixels input;
+    size_t size = 0;
+    if (scenario.width) {
+        // ROI variants are different views of a single immutable canvas.
+        if (scenario.variants.empty()) scenario.bytes = std::make_shared<Pixels>(render(scenario));
+        for (auto& frame : scenario.variants) {
+            const auto& first = scenario.variants.front();
+            frame.bytes = frame.has_roi && first.bytes ? first.bytes : std::make_shared<Pixels>(render(frame));
+        }
     } else {
         std::ifstream in(o.path, std::ios::binary | std::ios::ate);
         const std::streamoff length = in.tellg();
         if (length < 1 || length > INT_MAX) throw std::runtime_error("cannot read input or invalid size");
         size = static_cast<size_t>(length);
         if (o.data) {
-            bytes.resize(size);
-            if (!in.seekg(0).read(reinterpret_cast<char*>(bytes.data()), length)) throw std::runtime_error("read failed");
+            input.resize(size);
+            if (!in.seekg(0).read(reinterpret_cast<char*>(input.data()), length)) throw std::runtime_error("read failed");
         }
     }
     Run run;
@@ -428,7 +525,10 @@ void benchmark(const Case& c, const Options& o, std::ostream& out) {
     const double init = elapsed(start);
     std::vector<std::string> texts;
     int last_count = 0;
+    size_t index = 0;
     auto decode = [&](double* duration = nullptr, bool measured = false) {
+        const auto& c = scenario.frame(index++);
+        const auto& bytes = c.bytes ? *c.bytes : input;
         ResultGuard guard;
         auto& result = guard.handle;
         const auto before = Clock::now();
@@ -461,12 +561,13 @@ void benchmark(const Case& c, const Options& o, std::ostream& out) {
             hit = texts == c.expected_texts;
         }
         guard.release();
-        if (o.smoke && !hit) throw std::runtime_error(c.name + ": unexpected QR results");
+        if (o.smoke && !hit) throw std::runtime_error(scenario.name + ": unexpected QR results");
         return hit;
     };
     double cold;
     decode(&cold);
     for (int i = 0; i < o.warmup; ++i) decode();
+    index = 0;
     std::vector<double> samples(o.iterations);
     int hits = 0;
 #ifdef ZZT_ENABLE_INFERENCE_PROFILING
@@ -482,6 +583,9 @@ void benchmark(const Case& c, const Options& o, std::ostream& out) {
         profile.record(call);
 #endif
     }
+    const auto& c = scenario.frame(index - 1);
+    if (c.bytes) size = c.bytes->size();
+    index = 0;
     check(zzt_qrcode_logger_set_sink_level(run.logger, id, ZZT_QRCODE_LOG_LEVEL_VERBOSE));
     for (int i = 0; i < std::min(o.iterations, 5); ++i) decode();
     check(zzt_qrcode_logger_set_sink_level(run.logger, id, ZZT_QRCODE_LOG_LEVEL_ERROR));
@@ -493,7 +597,8 @@ void benchmark(const Case& c, const Options& o, std::ostream& out) {
     auto percentile = [&](double p) {
         return samples[std::min(samples.size() - 1, size_t(std::ceil(samples.size() * p)) - 1)];
     };
-    out << std::fixed << std::setprecision(6) << "{\"scenario\":\"" << c.name << "\",\"row_order\":\""
+    out << std::fixed << std::setprecision(6) << "{\"scenario\":\"" << scenario.name
+        << "\",\"frame_variants\":" << std::max<size_t>(1, scenario.variants.size()) << ",\"row_order\":\""
         << (c.row_order == ZZT_QRCODE_ROW_ORDER_BOTTOM_UP ? "bottom-up" : "top-down")
         << "\",\"input_bytes\":" << size
         << ",\"iterations\":" << o.iterations << ",\"detector_init_ms\":" << init << ",\"cold_first_ms\":" << cold
@@ -531,7 +636,7 @@ int main(int argc, char** argv) try {
     out << "[\n";
     for (auto& c : cases) {
         if (&c != &cases.front()) out << ",\n";
-        benchmark(c, options, out);
+        benchmark(std::move(c), options, out);
     }
     out << "\n]\n" << std::flush;
     return 0;

@@ -394,9 +394,15 @@ Returned points always use full-image coordinates, independent of row order.
 Map preview rotation, scaling and cropping to image pixels in the app.
 
 Desktop builds with `-DZZT_BUILD_TESTS=ON` include `qrcodebenchmark`.
-Run `qrcodebenchmark --warmup 5 --iterations 20 --json` for synthetic
+Run `qrcodebenchmark --warmup 5 --iterations 20 --json results.json` for synthetic
 workloads; use `--row-order bottom-up` to select bottom-up inputs or
 `--scenario roi --include-4k` to compare regions with full frames.
+Use `--scenario inference` for fixed, alternating and difficult inputs. For
+alternating inputs, frame metadata describes the last measured frame.
+Build with `-DZZT_ENABLE_INFERENCE_PROFILING=ON` to collect `profile` stage
+times (ms) and workload counts averaged over measured calls only. Check
+`sr_calls` for actual super-resolution use. Leave profiling off (default)
+for end-to-end latency comparisons.
 
 ```cpp
 #include "zzt_qrcode/qrcode.h"
