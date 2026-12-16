@@ -132,14 +132,15 @@ final class DetectorLifecycleTests: XCTestCase {
             rows: [FakeNativeBridge.Row(text: "HELLO")],
             onDetect: { _ in
                 enteredNative.signal()
-                _ = allowNativeExit.wait(timeout: .now() + .seconds(5))
+                XCTAssertEqual(allowNativeExit.wait(timeout: .now() + .seconds(5)), .success,
+                               "In-flight detection was not released by the test")
             }
         )
         let detector = try QrcodeDetector(bridge: bridge)
         let workerResult = LockedBox<Result<[QrcodeResult], Error>?>(nil)
         let group = DispatchGroup()
 
-        DispatchQueue.global(qos: .userInitiated).async(group: group) {
+        workers.async(group: group, qos: .default, flags: .enforceQoS) {
             let outcome = Result { try detector.detectSync(data: Data([1, 2, 3])) }
             workerResult.withValue { $0 = outcome }
         }
@@ -448,7 +449,7 @@ final class DetectorLifecycleTests: XCTestCase {
 
         for index in 0..<workerCount {
             readyGroup.enter()
-            DispatchQueue.global(qos: .userInitiated).async(group: doneGroup) {
+            workers.async(group: doneGroup, qos: .default, flags: .enforceQoS) {
                 readyGroup.leave()
                 guard startGate.wait(timeout: .now() + .seconds(5)) == .success else {
                     outcomes.withValue { $0.append(.failure(QrcodeError.internalError)) }
@@ -515,11 +516,11 @@ final class DetectorLifecycleTests: XCTestCase {
         let resultB = LockedBox<Result<[QrcodeResult], Error>?>(nil)
         let group = DispatchGroup()
 
-        DispatchQueue.global(qos: .userInitiated).async(group: group) {
+        workers.async(group: group, qos: .default, flags: .enforceQoS) {
             let outcome = Result { try detectorA.detectSync(data: Data([1])) }
             resultA.withValue { $0 = outcome }
         }
-        DispatchQueue.global(qos: .userInitiated).async(group: group) {
+        workers.async(group: group, qos: .default, flags: .enforceQoS) {
             let outcome = Result { try detectorB.detectSync(data: Data([2])) }
             resultB.withValue { $0 = outcome }
         }
@@ -550,6 +551,8 @@ final class DetectorLifecycleTests: XCTestCase {
             detector.close()
         }
     }
+
+    private let workers = DispatchQueue.global(qos: .default)
 
     private func assertThrowsQrcodeError(
         _ expected: QrcodeError,
