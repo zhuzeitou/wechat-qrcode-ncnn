@@ -31,6 +31,11 @@ public:
 
     int decodeImage(cv::Mat src, bool use_nn_detector, vector<string>& result, vector<vector<Point2f>>& zxing_points);
 
+#ifdef ZZT_ENABLE_INFERENCE_PROFILING
+    int lastBinarizer() const { return binarizer_mgr_.GetCurBinarizer(); }
+#endif
+
+
 private:
     zxing::Ref<zxing::UnicomBlock> qbarUicomBlock_;
     zxing::DecodeHints decode_hints_;

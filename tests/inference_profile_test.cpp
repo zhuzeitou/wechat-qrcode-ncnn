@@ -77,6 +77,54 @@ void decode(zzt_qrcode_detector_h detector, const Frame& f, int expected,
     result.check(expected);
 }
 
+void check_profile_trace(const Profile& p) {
+    CHECK(p.candidate_trace_count <= ZZT_PROFILE_MAX_CANDIDATES);
+    CHECK(p.scale_event_count <= ZZT_PROFILE_MAX_SCALE_EVENTS);
+    uint64_t event_binarizer_sum = 0;
+    for (uint32_t i = 0; i < p.scale_event_count; ++i) {
+        const auto& event = p.scale_events[i];
+        CHECK(event.scale_mode <= ZZT_PROFILE_SCALE_MODE_BILINEAR);
+        CHECK(event.binarizer_attempts <= 4);
+        CHECK(event.winning_binarizer >= -1 && event.winning_binarizer <= 3);
+        if (event.decoded_count) CHECK(event.winning_binarizer >= 0);
+        event_binarizer_sum += event.binarizer_attempts;
+    }
+    uint32_t decoded_candidates = 0;
+    for (uint32_t i = 0; i < p.candidate_trace_count; ++i) {
+        const auto& candidate = p.candidates[i];
+        CHECK(candidate.crop_width > 0 && candidate.crop_height > 0);
+        if (candidate.used_nn_detector)
+            CHECK(candidate.crop_width % 2 == 0 && candidate.crop_height % 2 == 0);
+        CHECK(candidate.winning_binarizer >= -1 && candidate.winning_binarizer <= 3);
+        if (candidate.decoded) {
+            ++decoded_candidates;
+            CHECK(candidate.winning_binarizer >= 0 && candidate.winning_scale > 0.0f);
+        } else {
+            CHECK(candidate.winning_binarizer == -1);
+        }
+    }
+    if (!p.candidate_trace_dropped && !p.scale_event_dropped) {
+        CHECK(event_binarizer_sum == p.binarizer_attempts);
+        CHECK(decoded_candidates == p.decoded_count);
+    } else {
+        CHECK(event_binarizer_sum <= p.binarizer_attempts);
+        CHECK(decoded_candidates <= p.decoded_count);
+    }
+}
+
+void check_first_candidate_scale_modes(const Profile& p, const std::vector<uint8_t>& expected) {
+    std::vector<uint8_t> modes;
+    for (uint32_t i = 0; i < p.scale_event_count; ++i) {
+        const auto& event = p.scale_events[i];
+        if (event.candidate_index != 0) continue;
+        modes.push_back(event.scale_mode);
+        CHECK(event.binarizer_attempts == 4);
+        CHECK(event.winning_binarizer == -1);
+        CHECK(event.decoded_count == 0);
+    }
+    CHECK(modes == expected);
+}
+
 void check_profile(const Profile& p, int width, int height, uint32_t count) {
     CHECK(p.struct_size == sizeof(p));
     CHECK(sum_stage_ns(p) <= p.total_ns && p.total_ns > 0);
@@ -88,6 +136,7 @@ void check_profile(const Profile& p, int width, int height, uint32_t count) {
         CHECK(p.scale_attempts >= 1 && p.zxing_calls >= 1 && p.binarizer_attempts >= 1);
         CHECK(p.zxing_ns > 0 && p.result_ns > 0);
     }
+    check_profile_trace(p);
 }
 
 std::vector<unsigned char> encode_gray_bmp(const Frame& f) {
@@ -146,11 +195,21 @@ void test_normal_stages_and_workloads() {
     Frame canvas(1920, 1080);
     decode(detector.handle, canvas, 0);
     check_profile(p, 533, 300, 0);
+    CHECK(!p.candidate_trace_count && !p.scale_event_count &&
+          !p.candidate_trace_dropped && !p.scale_event_dropped);
     CHECK(!p.ssd_candidate_count && !p.crop_pixels && !p.scale_attempts && !p.sr_calls);
     CHECK(!p.zxing_calls && !p.binarizer_attempts && !p.zxing_ns);
     render_qr_onto_canvas(canvas.pixels, 1920, 1080, 1920, gray, kQrV1Hello, 21, 219, 279, 18, 4);
     decode(detector.handle, canvas, 1);
     check_profile(p, 533, 300, 1);
+    CHECK(p.candidate_trace_count >= 1 && p.scale_event_count >= 1 &&
+          !p.candidate_trace_dropped && !p.scale_event_dropped);
+    for (uint32_t i = 0; i < p.candidate_trace_count; ++i) {
+        const auto& candidate = p.candidates[i];
+        if (!candidate.decoded) continue;
+        CHECK(candidate.crop_width % 2 == 0 && candidate.crop_height % 2 == 0);
+        CHECK(candidate.winning_binarizer >= 0 && candidate.winning_binarizer <= 3);
+    }
     CHECK(p.ssd_candidate_count >= 1 && p.crop_pixels > 0 && p.crop_ns > 0 && p.ssd_postprocess_ns > 0);
     const auto single_crop = p.crop_pixels;
     render_qr_onto_canvas(canvas.pixels, 1920, 1080, 1920, gray, kQrV2Test, 25, 1143, 243, 18, 4);
@@ -177,6 +236,8 @@ void test_early_exit_stale_reset_and_null_suppression() {
         CHECK(p.struct_size == sizeof(p) && sum_stage_ns(p) <= p.total_ns);
         CHECK(!p.ssd_input_width && !p.ssd_input_height && !p.ssd_candidate_count && !p.crop_pixels);
         CHECK(!p.scale_attempts && !p.sr_calls && !p.sr_input_pixels && !p.zxing_calls && !p.binarizer_attempts);
+        CHECK(!p.candidate_trace_count && !p.scale_event_count &&
+              !p.candidate_trace_dropped && !p.scale_event_dropped);
         CHECK(!p.decoded_count && sum_stage_ns(p) == p.prep_ns + p.result_ns);
     };
     std::memset(&p, 0xa5, sizeof(p));
@@ -203,6 +264,8 @@ void test_early_exit_stale_reset_and_null_suppression() {
         decode(detector.handle, tiny, 0);
     }
     CHECK(p.total_ns == saved.total_ns && p.decoded_count == 1 && p.ssd_input_width == 256);
+    CHECK(p.candidate_trace_count == saved.candidate_trace_count &&
+          p.scale_event_count == saved.scale_event_count);
     decode(detector.handle, tiny, 0);
     check_reset();
 }
@@ -222,6 +285,19 @@ void test_sr_activation_and_model_fallbacks() {
         check_profile(p, 400, 400, 0);
         CHECK(p.ssd_candidate_count >= 1 && p.crop_pixels > 0 && p.scale_attempts >= 3);
         CHECK(p.scale_ns > 0 && p.zxing_calls >= 3 && p.binarizer_attempts == 4 * p.zxing_calls);
+        CHECK(!p.candidate_trace_dropped && !p.scale_event_dropped &&
+              p.candidate_trace_count >= 1 && p.scale_event_count >= 3);
+        CHECK(!p.candidates[0].decoded && p.candidates[0].scale_attempts >= 3 &&
+              p.candidates[0].winning_binarizer == -1);
+        if (mask == 0) {
+            check_first_candidate_scale_modes(p, {ZZT_PROFILE_SCALE_MODE_IDENTITY,
+                                                  ZZT_PROFILE_SCALE_MODE_SR,
+                                                  ZZT_PROFILE_SCALE_MODE_BILINEAR});
+        } else {
+            check_first_candidate_scale_modes(p, {ZZT_PROFILE_SCALE_MODE_IDENTITY,
+                                                  ZZT_PROFILE_SCALE_MODE_BICUBIC,
+                                                  ZZT_PROFILE_SCALE_MODE_BILINEAR});
+        }
         if (mask == 0) {
             CHECK(p.sr_calls >= 1 && p.sr_input_pixels > 0 && p.sr_infer_ns > 0);
             CHECK(p.sr_prepare_ns > 0 && p.sr_output_ns > 0);
@@ -237,6 +313,15 @@ void test_sr_activation_and_model_fallbacks() {
     check_profile(p, 0, 0, 1);
     CHECK(!p.ssd_candidate_count && !p.ssd_resize_ns && !p.ssd_infer_ns && !p.ssd_postprocess_ns);
     CHECK(!p.crop_ns && !p.crop_pixels);
+    CHECK(p.candidate_trace_count == 1 && p.scale_event_count >= 1 &&
+          !p.candidate_trace_dropped && !p.scale_event_dropped);
+    {
+        const auto& candidate = p.candidates[0];
+        CHECK(!candidate.used_nn_detector && candidate.crop_x == 0 && candidate.crop_y == 0);
+        CHECK(candidate.crop_width == 232 && candidate.crop_height == 232 && candidate.decoded == 1);
+        CHECK(candidate.winning_binarizer >= 0 && candidate.winning_binarizer <= 3);
+        CHECK(p.scale_events[0].candidate_index == 0);
+    }
 }
 
 void test_multithread_isolation() {
@@ -257,6 +342,8 @@ void test_multithread_isolation() {
                     decode(detectors[shared ? 0 : i].handle, frame, count);
                     check_profile(p, i == 0 ? 533 : frame.w, i == 0 ? 300 : frame.h, count);
                     CHECK((p.sr_calls > 0) == (i == 3));
+                    CHECK(!p.candidate_trace_dropped && !p.scale_event_dropped);
+                    CHECK((p.candidate_trace_count > 0) == (count > 0 || i == 3));
                 }
             });
         }
@@ -308,20 +395,41 @@ void test_reentrant_log_callback_isolation() {
         CHECK(zzt_qrcode_logger_add_sink(logger.handle, &sink, &id) == ZZT_QRCODE_OK);
         Detector detector(logger.handle);
         job.detector = detector.handle;
+        Profile outer;
+        const bool have_outer = mode != 2;
         if (mode == 2) {
             decode(detector.handle, clean, 1);
         } else {
-            Profile outer;
             CaptureScope capture(&outer);
             decode(detector.handle, clean, 1);
             check_profile(outer, 320, 320, 1);
             CHECK(!outer.sr_calls && !outer.sr_infer_ns && outer.zxing_calls == 1);
+            CHECK(!outer.candidate_trace_dropped && !outer.scale_event_dropped &&
+                  outer.candidate_trace_count >= 1 && outer.scale_event_count >= 1);
+            CHECK(outer.candidates[0].decoded == 1 && outer.candidates[0].crop_width % 2 == 0 &&
+                  outer.candidates[0].crop_height % 2 == 0 &&
+                  outer.candidates[0].winning_binarizer >= 0 && outer.candidates[0].winning_binarizer <= 3);
+            for (uint32_t i = 0; i < outer.scale_event_count; ++i) {
+                CHECK(outer.scale_events[i].candidate_index == 0);
+                CHECK(outer.scale_events[i].scale_mode != ZZT_PROFILE_SCALE_MODE_SR);
+            }
         }
         if (job.failure) std::rethrow_exception(job.failure);
         CHECK(job.fired);
         if (job.capture_inner) {
             check_profile(job.inner, 400, 400, 0);
             CHECK(job.inner.sr_calls >= 1);
+            CHECK(!job.inner.candidate_trace_dropped && !job.inner.scale_event_dropped &&
+                  job.inner.candidate_trace_count >= 1 && job.inner.scale_event_count >= 3);
+            CHECK(!job.inner.candidates[0].decoded && job.inner.candidates[0].winning_binarizer == -1);
+            check_first_candidate_scale_modes(job.inner, {ZZT_PROFILE_SCALE_MODE_IDENTITY,
+                                                          ZZT_PROFILE_SCALE_MODE_SR,
+                                                          ZZT_PROFILE_SCALE_MODE_BILINEAR});
+            if (have_outer) {
+                CHECK(outer.candidates[0].decoded == 1 && !job.inner.candidates[0].decoded);
+                CHECK(outer.scale_events[0].scale_mode != ZZT_PROFILE_SCALE_MODE_SR);
+                CHECK(job.inner.scale_events[0].scale_mode == ZZT_PROFILE_SCALE_MODE_IDENTITY);
+            }
         }
     }
 }

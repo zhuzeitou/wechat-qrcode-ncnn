@@ -35,7 +35,8 @@ public:
 
     void SwitchBinarizer();
 
-    int GetCurBinarizer();
+    int GetCurBinarizer() const;
+
 
     void SetNextOnceBinarizer(int iBinarizerIndex);
 

@@ -21,6 +21,9 @@ public:
     std::vector<Point2f> warpBack(const std::vector<Point2f> &dst_pts);
     Mat crop(const Mat &inputImg, const Mat &srcPts, const float paddingW, const float paddingH,
              const int minPadding);
+    int cropX() const { return crop_x_; }
+    int cropY() const { return crop_y_; }
+
 
 private:
     int crop_x_;

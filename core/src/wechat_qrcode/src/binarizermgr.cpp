@@ -54,7 +54,8 @@ void BinarizerMgr::SwitchBinarizer() {
     m_iNowRotateIndex = (m_iNowRotateIndex + 1) % m_vecRotateBinarizer.size();
 }
 
-int BinarizerMgr::GetCurBinarizer() {
+int BinarizerMgr::GetCurBinarizer() const {
+
     if (m_iNextOnceBinarizer != -1) return m_iNextOnceBinarizer;
     return m_vecRotateBinarizer[m_iNowRotateIndex];
 }

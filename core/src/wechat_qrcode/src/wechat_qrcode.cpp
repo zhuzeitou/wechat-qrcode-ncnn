@@ -135,6 +135,77 @@ float WeChatQRCode::getScaleFactor() {
     return p->scaleFactor;
 };
 
+#ifdef ZZT_ENABLE_INFERENCE_PROFILING
+namespace {
+namespace profile = zzt::qrcode::profile;
+
+// Events keep their original ordinal even if the smaller candidate table fills up.
+class CandidateTrace {
+    profile::Profile* p_ = profile::active_profile();
+    zzt_qrcode_profile_candidate_t* candidate_ = nullptr;
+    uint32_t ordinal_ = 0;
+    profile::Clock::time_point scale_start_;
+    uint64_t scale_ns_ = 0;
+    uint64_t zxing_before_ = 0;
+    uint32_t attempts_before_ = 0;
+
+public:
+    CandidateTrace(const Align& aligner, const Mat& image, bool nn) {
+        if (!p_) return;
+        ordinal_ = p_->candidate_trace_count + p_->candidate_trace_dropped;
+        if (ordinal_ >= ZZT_PROFILE_MAX_CANDIDATES) {
+            ++p_->candidate_trace_dropped;
+            return;
+        }
+        candidate_ = &p_->candidates[p_->candidate_trace_count++];
+        candidate_->crop_x = nn ? aligner.cropX() : 0;
+        candidate_->crop_y = nn ? aligner.cropY() : 0;
+        candidate_->crop_width = image.cols;
+        candidate_->crop_height = image.rows;
+        candidate_->used_nn_detector = nn;
+        candidate_->winning_binarizer = -1;
+    }
+
+    void beginScale() {
+        if (!p_) return;
+        if (candidate_ && candidate_->scale_attempts < 255) ++candidate_->scale_attempts;
+        scale_start_ = profile::Clock::now();
+    }
+
+    void endScale() {
+        if (!p_) return;
+        scale_ns_ = profile::elapsed_ns(scale_start_);
+        attempts_before_ = p_->binarizer_attempts;
+        zxing_before_ = p_->zxing_ns;
+    }
+
+    void decoded(float scale, const Mat& image, int8_t winner, size_t count) {
+        if (!p_) return;
+        if (candidate_ && winner >= 0) {
+            candidate_->decoded = 1;
+            candidate_->winning_scale = scale;
+            candidate_->winning_binarizer = winner;
+        }
+        if (p_->scale_event_count == ZZT_PROFILE_MAX_SCALE_EVENTS) {
+            ++p_->scale_event_dropped;
+            return;
+        }
+        auto& event = p_->scale_events[p_->scale_event_count++];
+        event.candidate_index = static_cast<uint16_t>(std::min(ordinal_, 0xffffu));
+        event.scale_mode = profile::last_scale_mode();
+        event.binarizer_attempts = static_cast<uint8_t>(std::min(p_->binarizer_attempts - attempts_before_, 255u));
+        event.winning_binarizer = winner;
+        event.decoded_count = static_cast<uint8_t>(std::min<size_t>(count, 255));
+        event.scale = scale;
+        event.scaled_width = image.cols;
+        event.scaled_height = image.rows;
+        event.scale_or_sr_ns = scale_ns_;
+        event.zxing_ns = p_->zxing_ns - zxing_before_;
+    }
+};
+}  // namespace
+#endif
+
 vector<string> WeChatQRCode::Impl::decode(const Mat& img,
                                           const vector<Mat>& candidate_points,
                                           vector<Mat>& points) {
@@ -157,15 +228,25 @@ vector<string> WeChatQRCode::Impl::decode(const Mat& img,
         if (cropped_img.empty()) {
             continue;
         }
+#ifdef ZZT_ENABLE_INFERENCE_PROFILING
+        CandidateTrace trace(aligner, cropped_img, use_nn_detector_);
+#endif
         // scale_list contains different scale ratios
         auto scale_list = getScaleList(cropped_img.cols, cropped_img.rows);
         for (auto cur_scale : scale_list) {
             ZZT_PROFILE_INC(scale_attempts);
+#ifdef ZZT_ENABLE_INFERENCE_PROFILING
+            trace.beginScale();
+#endif
             Mat scaled_img =
                 super_resolution_model_->processImageScale(cropped_img, cur_scale, use_nn_sr_);
             if (scaled_img.empty()) {
                 continue;
             }
+#ifdef ZZT_ENABLE_INFERENCE_PROFILING
+            trace.endScale();
+            int8_t winner = -1;
+#endif
             vector<string> candidate_results;
             vector<vector<Point2f>> zxing_points;
             int ret;
@@ -174,7 +255,13 @@ vector<string> WeChatQRCode::Impl::decode(const Mat& img,
                 ZZT_PROFILE_INC(zxing_calls);
                 DecoderMgr decodemgr;
                 ret = decodemgr.decodeImage(scaled_img, use_nn_detector_, candidate_results, zxing_points);
+#ifdef ZZT_ENABLE_INFERENCE_PROFILING
+                if (ret == 0) winner = static_cast<int8_t>(decodemgr.lastBinarizer());
+#endif
             }
+#ifdef ZZT_ENABLE_INFERENCE_PROFILING
+            trace.decoded(cur_scale, scaled_img, winner, std::min(candidate_results.size(), zxing_points.size()));
+#endif
             if (ret == 0) {
                 ZZT_PROFILE_STAGE(result_ns);
                 const size_t decoded_count = std::min(candidate_results.size(), zxing_points.size());

@@ -8,6 +8,44 @@
 
 // Private to matching instrumented builds of the library and benchmark.
 extern "C" {
+enum : uint32_t {
+    ZZT_PROFILE_MAX_CANDIDATES = 16,
+    ZZT_PROFILE_MAX_SCALE_EVENTS = 48,
+};
+
+enum : uint8_t {
+    ZZT_PROFILE_SCALE_MODE_IDENTITY = 0,
+    ZZT_PROFILE_SCALE_MODE_SR = 1,
+    ZZT_PROFILE_SCALE_MODE_BICUBIC = 2,
+    ZZT_PROFILE_SCALE_MODE_BILINEAR = 3,
+};
+
+typedef struct zzt_qrcode_profile_candidate_t {
+    int32_t crop_x;
+    int32_t crop_y;
+    int32_t crop_width;
+    int32_t crop_height;
+    uint8_t used_nn_detector;
+    uint8_t decoded;
+    int8_t winning_binarizer;
+    uint8_t scale_attempts;
+    float winning_scale;
+} zzt_qrcode_profile_candidate_t;
+
+typedef struct zzt_qrcode_profile_scale_event_t {
+    uint16_t candidate_index;
+    uint8_t scale_mode;
+    uint8_t binarizer_attempts;
+    int8_t winning_binarizer;
+    uint8_t decoded_count;
+    uint16_t reserved;
+    float scale;
+    int32_t scaled_width;
+    int32_t scaled_height;
+    uint64_t scale_or_sr_ns;
+    uint64_t zxing_ns;
+} zzt_qrcode_profile_scale_event_t;
+
 typedef struct zzt_qrcode_inference_profile_t {
     uint32_t struct_size;
     uint32_t reserved;
@@ -33,6 +71,12 @@ typedef struct zzt_qrcode_inference_profile_t {
     uint32_t decoded_count;
     uint64_t crop_pixels;
     uint64_t sr_input_pixels;
+    uint32_t candidate_trace_count;
+    uint32_t candidate_trace_dropped;
+    uint32_t scale_event_count;
+    uint32_t scale_event_dropped;
+    zzt_qrcode_profile_candidate_t candidates[ZZT_PROFILE_MAX_CANDIDATES];
+    zzt_qrcode_profile_scale_event_t scale_events[ZZT_PROFILE_MAX_SCALE_EVENTS];
 } zzt_qrcode_inference_profile_t;
 
 typedef struct zzt_qrcode_inference_profile_token_t {
@@ -66,9 +110,13 @@ public:
 
 Profile* active_profile() noexcept;
 
+void set_last_scale_mode(uint8_t mode) noexcept;
+uint8_t last_scale_mode() noexcept;
+
 class CallGuard {
     Profile* prev_active_;
     Profile* claimed_;
+    uint8_t prev_scale_mode_;
     Clock::time_point start_;
 public:
     CallGuard() noexcept;
@@ -104,11 +152,13 @@ public:
     do { if (auto* p_ = ::zzt::qrcode::profile::active_profile()) p_->field += (delta); } while (false)
 #define ZZT_PROFILE_SET(field, value) \
     do { if (auto* p_ = ::zzt::qrcode::profile::active_profile()) p_->field = (value); } while (false)
+#define ZZT_PROFILE_SET_SCALE_MODE(mode) ::zzt::qrcode::profile::set_last_scale_mode(mode)
 #else
 #define ZZT_PROFILE_CALL_GUARD() ((void)0)
 #define ZZT_PROFILE_STAGE(field) ((void)0)
 #define ZZT_PROFILE_INC(field) ((void)0)
 #define ZZT_PROFILE_ADD(field, delta) ((void)0)
 #define ZZT_PROFILE_SET(field, value) ((void)0)
+#define ZZT_PROFILE_SET_SCALE_MODE(mode) ((void)0)
 #endif
 #endif

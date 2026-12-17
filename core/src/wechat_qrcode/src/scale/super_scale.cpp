@@ -51,6 +51,7 @@ Mat SuperScale::processImageScale(const Mat &src, float scale, const bool &use_s
     }
     Mat dst = src;
     if (scale == 1.0) {  // src
+        ZZT_PROFILE_SET_SCALE_MODE(ZZT_PROFILE_SCALE_MODE_IDENTITY);
         return dst;
     }
 
@@ -67,11 +68,15 @@ Mat SuperScale::processImageScale(const Mat &src, float scale, const bool &use_s
             static_cast<int>(std::sqrt(static_cast<double>(width) * static_cast<double>(height))) < SR_TH &&
             net_loaded_) {
             int ret = superResoutionScale(src, dst);
-            if (ret == 0 && !dst.empty()) return dst;
+            if (ret == 0 && !dst.empty()) {
+                ZZT_PROFILE_SET_SCALE_MODE(ZZT_PROFILE_SCALE_MODE_SR);
+                return dst;
+            }
         }
 
         {
             ZZT_PROFILE_STAGE(scale_ns);
+            ZZT_PROFILE_SET_SCALE_MODE(ZZT_PROFILE_SCALE_MODE_BICUBIC);
             dst.create(target_height, target_width, CV_8UC1);
             if (dst.empty()) {
                 return Mat();
@@ -89,6 +94,7 @@ Mat SuperScale::processImageScale(const Mat &src, float scale, const bool &use_s
         }
     } else if (scale < 1.0) {  // downsample
         ZZT_PROFILE_STAGE(scale_ns);
+        ZZT_PROFILE_SET_SCALE_MODE(ZZT_PROFILE_SCALE_MODE_BILINEAR);
         dst.create(target_height, target_width, CV_8UC1);
         if (dst.empty()) {
             return Mat();
