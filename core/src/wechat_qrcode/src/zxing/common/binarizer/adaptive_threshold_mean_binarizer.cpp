@@ -6,6 +6,9 @@
 // Copyright (C) 2020 THL A29 Limited, a Tencent company. All rights reserved.
 #include "../../../precomp.hpp"
 #include "adaptive_threshold_mean_binarizer.hpp"
+#ifdef ZZT_QRCODE_ENABLE_PORTING_EVAL_HOOKS
+#include "porting_eval_hooks.h"
+#endif
 using zxing::AdaptiveThresholdMeanBinarizer;
 
 namespace {
@@ -99,6 +102,20 @@ static void adaptiveThresholdGaussianToBitMatrix(const unsigned char* grayImage,
         }
     }
 }
+
+#ifdef ZZT_QRCODE_ENABLE_PORTING_EVAL_HOOKS
+namespace zzt::qrcode::eval_hooks {
+
+void adaptive_threshold_gaussian(const unsigned char* gray, unsigned char* bit_matrix, int rows, int cols,
+                                 int kernel_size, int bias) {
+    if (!gray || !bit_matrix || rows <= 0 || cols <= 0 || kernel_size < 3 || (kernel_size % 2) == 0) {
+        return;
+    }
+    adaptiveThresholdGaussianToBitMatrix(gray, bit_matrix, rows, cols, kernel_size, bias);
+}
+
+}  // namespace zzt::qrcode::eval_hooks
+#endif
 
 AdaptiveThresholdMeanBinarizer::AdaptiveThresholdMeanBinarizer(Ref<LuminanceSource> source)
     : GlobalHistogramBinarizer(source) {}

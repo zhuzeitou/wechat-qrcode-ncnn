@@ -1,0 +1,649 @@
+#include "inference_profile.h"
+#include "porting_eval_hooks.h"
+#include "qr_test_fixtures.h"
+#include "opencv2/wechat_qrcode.hpp"
+
+#include "detector/align.hpp"
+#include "scale/super_scale.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+using namespace zzt::test_fixtures;
+using zzt::qrcode::eval_hooks::adaptive_threshold_gaussian;
+using zzt::qrcode::eval_hooks::convert_rgb_to_gray_u8;
+using zzt::qrcode::eval_hooks::ssd_forward_from_f32;
+using zzt::qrcode::eval_hooks::ssd_resize_bicubic_gray_u8_to_f32;
+using zzt::qrcode::profile::CaptureScope;
+using zzt::qrcode::profile::Profile;
+
+constexpr auto gray = ZZT_QRCODE_PIXEL_GRAY;
+
+#define CHECK(expr)                                       \
+    do {                                                  \
+        if (!(expr))                                      \
+            throw std::runtime_error(std::string("line ") + \
+                                     std::to_string(__LINE__) + ": " #expr); \
+    } while (false)
+
+struct Detector {
+    zzt_qrcode_detector_h handle = nullptr;
+    explicit Detector() {
+        zzt_qrcode_detector_options_t opts = ZZT_QRCODE_DETECTOR_OPTIONS_INIT;
+        CHECK(zzt_qrcode_create_detector_with_options(&opts, &handle) == ZZT_QRCODE_OK);
+    }
+    Detector(const Detector &) = delete;
+    Detector &operator=(const Detector &) = delete;
+    ~Detector() { zzt_qrcode_release_detector(handle); }
+};
+
+struct Result {
+    zzt_qrcode_result_h handle = nullptr;
+    ~Result() {
+        if (handle) zzt_qrcode_release_result(handle);
+    }
+    int size() const {
+        int count = -1;
+        CHECK(zzt_qrcode_get_result_size(handle, &count) == ZZT_QRCODE_OK);
+        return count;
+    }
+    std::string text(int index = 0) const {
+        char buffer[64];
+        int len = static_cast<int>(sizeof(buffer));
+        CHECK(zzt_qrcode_get_result_text(handle, index, buffer, &len) == ZZT_QRCODE_OK);
+        CHECK(len > 0 && len <= static_cast<int>(sizeof(buffer)));
+        return std::string(buffer, static_cast<size_t>(len - 1));
+    }
+    // Returns the point array (6 floats for V1: BL, TL, TR).
+    std::vector<float> points(int index = 0) const {
+        std::vector<float> pts(8, 0.0f);
+        int len = static_cast<int>(pts.size());
+        CHECK(zzt_qrcode_get_result_points(handle, index, pts.data(), &len) == ZZT_QRCODE_OK);
+        CHECK(len == 6 || len == 8);
+        pts.resize(static_cast<size_t>(len));
+        return pts;
+    }
+};
+
+struct FailMaskGuard {
+    ~FailMaskGuard() { zzt_qrcode_test_set_model_init_fail_mask(0); }
+};
+
+enum class Pattern { Checker, Impulse, HorizontalRamp, VerticalRamp, Noise };
+
+uint32_t xorshift32(uint32_t &state) {
+    state ^= state << 13;
+    state ^= state >> 17;
+    state ^= state << 5;
+    return state;
+}
+
+std::vector<unsigned char> make_pattern(int w, int h, Pattern kind, uint32_t seed = 0x5A5A1234u) {
+    std::vector<unsigned char> pixels(static_cast<size_t>(w) * static_cast<size_t>(h), 0);
+    uint32_t state = seed;
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            unsigned char v = 0;
+            switch (kind) {
+                case Pattern::Checker:
+                    v = ((x + y) & 1) ? 255 : 0;
+                    break;
+                case Pattern::Impulse:
+                    v = (x == w / 2 && y == h / 2) ? 255 : 0;
+                    break;
+                case Pattern::HorizontalRamp:
+                    v = static_cast<unsigned char>(w > 1 ? (x * 255) / (w - 1) : 0);
+                    break;
+                case Pattern::VerticalRamp:
+                    v = static_cast<unsigned char>(h > 1 ? (y * 255) / (h - 1) : 0);
+                    break;
+                case Pattern::Noise:
+                    v = static_cast<unsigned char>(xorshift32(state) >> 24);
+                    break;
+            }
+            pixels[static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)] = v;
+        }
+    }
+    return pixels;
+}
+
+const Pattern kAllPatterns[] = {Pattern::Checker, Pattern::Impulse, Pattern::HorizontalRamp,
+                                Pattern::VerticalRamp, Pattern::Noise};
+
+cv::Mat gray_mat(std::vector<unsigned char> &pixels, int w, int h) {
+    return cv::Mat(h, w, CV_8UC1, static_cast<void *>(pixels.data()));
+}
+
+unsigned char area2x2(const std::vector<unsigned char> &src, int w, int x, int y) {
+    const unsigned char *r0 = src.data() + static_cast<size_t>(2 * y) * static_cast<size_t>(w) + 2 * x;
+    const unsigned char *r1 = r0 + static_cast<size_t>(w);
+    const int sum = static_cast<int>(r0[0]) + r0[1] + r1[0] + r1[1];
+    return static_cast<unsigned char>((sum + 2) >> 2);
+}
+
+void check_decode_points_in_bounds(const Result &result, int w, int h) {
+    const auto pts = result.points(0);
+    CHECK(pts.size() == 6 || pts.size() == 8);
+    for (size_t i = 0; i + 1 < pts.size(); i += 2) {
+        CHECK(std::isfinite(pts[i]) && std::isfinite(pts[i + 1]));
+        CHECK(pts[i] >= 0.0f && pts[i] <= static_cast<float>(w));
+        CHECK(pts[i + 1] >= 0.0f && pts[i + 1] <= static_cast<float>(h));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Align crop evenness + half-scale math
+// ---------------------------------------------------------------------------
+
+// Box width (with the box at the image origin, so crop_x == 0) whose raw
+// cropped span (width + one-sided padding) is exactly `target`.
+int box_width_for_raw_span(int target) {
+    for (int width = 6; width <= target; ++width) {
+        const float padded = std::max(0.1f * static_cast<float>(width), 15.0f);
+        const int padx = static_cast<int>(padded);
+        if (width + padx == target) return width;
+    }
+    return -1;
+}
+
+cv::Mat box_points(int box_w, int box_h) {
+    cv::Mat pts(4, 2, CV_32FC1);
+    auto *p0 = pts.ptr<float>(0);
+    auto *p1 = pts.ptr<float>(1);
+    auto *p2 = pts.ptr<float>(2);
+    auto *p3 = pts.ptr<float>(3);
+    p0[0] = 0.0f;       p0[1] = 0.0f;
+    p1[0] = box_w - 1;  p1[1] = 0.0f;
+    p2[0] = box_w - 1;  p2[1] = box_h - 1;
+    p3[0] = 0.0f;       p3[1] = box_h - 1;
+    return pts;
+}
+
+void check_crop_span(cv::wechat_qrcode::Align &aligner, const cv::Mat &img, int raw_w, int raw_h) {
+    const int bw = box_width_for_raw_span(raw_w);
+    const int bh = box_width_for_raw_span(raw_h);
+    CHECK(bw > 0 && bh > 0);
+    const cv::Mat cropped = aligner.crop(img, box_points(bw, bh), 0.1f, 0.1f, 15);
+    CHECK(!cropped.empty());
+    CHECK(aligner.cropX() == 0 && aligner.cropY() == 0);
+    CHECK(cropped.cols == (raw_w & -2));
+    CHECK(cropped.rows == (raw_h & -2));
+    CHECK(cropped.cols % 2 == 0 && cropped.rows % 2 == 0);
+    CHECK(aligner.cropX() + cropped.cols <= img.cols);
+    CHECK(aligner.cropY() + cropped.rows <= img.rows);
+}
+
+void test_even_crop_and_half_scale_math() {
+    std::vector<unsigned char> big(1100u * 1100u, 255);
+    const cv::Mat big_img = gray_mat(big, 1100, 1100);
+    cv::wechat_qrcode::Align aligner;
+    for (int span : {319, 320, 321, 639, 640, 641, 642, 643, 644, 1023, 1024, 1025}) {
+        check_crop_span(aligner, big_img, span, span);
+    }
+    // Mixed odd/even spans.
+    check_crop_span(aligner, big_img, 641, 640);
+    check_crop_span(aligner, big_img, 640, 641);
+    check_crop_span(aligner, big_img, 755, 754);
+    check_crop_span(aligner, big_img, 754, 755);
+    // SR-threshold spans: 163 -> 162, 159 -> 158.
+    check_crop_span(aligner, big_img, 163, 159);
+
+    cv::wechat_qrcode::SuperScale scaler;
+    const int even_sizes[][2] = {{640, 640}, {320, 240}};
+    for (const auto &size : even_sizes) {
+        const int w = size[0];
+        const int h = size[1];
+        for (Pattern kind : kAllPatterns) {
+            auto src = make_pattern(w, h, kind);
+            cv::Mat src_img = gray_mat(src, w, h);
+            const cv::Mat dst = scaler.processImageScale(src_img, 0.5f, false);
+            CHECK(!dst.empty());
+            CHECK(dst.cols == w / 2 && dst.rows == h / 2);
+            for (int y = 0; y < h / 2; ++y) {
+                for (int x = 0; x < w / 2; ++x) {
+                    const unsigned char got =
+                        dst.data[static_cast<size_t>(y) * static_cast<size_t>(dst.cols) + x];
+                    CHECK(got == area2x2(src, w, x, y));
+                }
+            }
+        }
+    }
+
+    // Odd dimensions truncate to w/2 x h/2, and the bilinear sampler drifts
+    // measurably from the naive 2x2 area model: a lone impulse in the last
+    // (dropped) column/row still bleeds into the final output pixel.
+    for (int odd : {641, 643}) {
+        std::vector<unsigned char> src(static_cast<size_t>(odd) * static_cast<size_t>(odd), 0);
+        src[static_cast<size_t>(odd - 1) * static_cast<size_t>(odd) + (odd - 1)] = 255;
+        cv::Mat src_img = gray_mat(src, odd, odd);
+        const cv::Mat dst = scaler.processImageScale(src_img, 0.5f, false);
+        const int expect = odd / 2;  // 320 for 641, 321 for 643
+        CHECK(!dst.empty());
+        CHECK(dst.cols == expect && dst.rows == expect);
+        int max_diff = 0;
+        for (int y = 0; y < expect; ++y) {
+            for (int x = 0; x < expect; ++x) {
+                const int got =
+                    dst.data[static_cast<size_t>(y) * static_cast<size_t>(dst.cols) + x];
+                const int want = area2x2(src, odd, x, y);
+                max_diff = std::max(max_diff, std::abs(got - want));
+            }
+        }
+        CHECK(max_diff > 0);
+        // The impulse sits outside every 2x2 block, so the area model predicts
+        // 0 in the last pixel while bilinear bleeds it in.
+        CHECK(area2x2(src, odd, expect - 1, expect - 1) == 0);
+        const unsigned char last =
+            dst.data[static_cast<size_t>(expect - 1) * static_cast<size_t>(dst.cols) + (expect - 1)];
+        CHECK(last != 0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Odd/even decode-path stability across canvas sizes
+// ---------------------------------------------------------------------------
+
+struct GrayFrame {
+    int w = 0;
+    int h = 0;
+    std::vector<unsigned char> pixels;
+
+    GrayFrame(int width, int height, const char *const *matrix, int dim)
+        : w(width), h(height), pixels(static_cast<size_t>(width) * static_cast<size_t>(height), 255) {
+        const int quiet = 4;
+        const int mods = dim + 2 * quiet;
+        const int min_dim = std::min(w, h);
+        // ~90% of the smaller canvas, integer math only.
+        int module = (min_dim * 9 / 10) / mods;
+        if (module < 1) module = 1;
+        const int box = mods * module;
+        const int ox = (w - box) / 2;
+        const int oy = (h - box) / 2;
+        render_qr_onto_canvas(pixels, w, h, w, gray, matrix, dim, ox, oy, module, quiet);
+    }
+};
+
+void check_decode(zzt_qrcode_detector_h detector, const GrayFrame &frame, const char *expected) {
+    Result result;
+    CHECK(zzt_qrcode_detect_and_decode_pixels(detector, frame.pixels.data(), gray, frame.w, frame.h, 0,
+                                              &result.handle) == ZZT_QRCODE_OK);
+    CHECK(result.size() == 1);
+    CHECK(result.text() == expected);
+    check_decode_points_in_bounds(result, frame.w, frame.h);
+}
+
+void test_odd_even_decode_path_stability() {
+    FailMaskGuard guard;
+    std::vector<std::pair<int, int>> canvases;
+    for (int s : {319, 320, 321, 639, 640, 641, 642, 643, 644, 753, 754, 755, 1023, 1024, 1025}) {
+        canvases.emplace_back(s, s);
+    }
+    canvases.emplace_back(641, 640);
+    canvases.emplace_back(640, 641);
+    canvases.emplace_back(755, 754);
+    canvases.emplace_back(754, 755);
+
+    struct Version {
+        const char *const *matrix;
+        int dim;
+        const char *text;
+    };
+    const Version versions[] = {{kQrV1Hello, 21, "HELLO"}, {kQrV2Test, 25, "ZZT-QRCODE-V2-TEST-001"}};
+
+    for (unsigned mask : {0u, 1u}) {
+        zzt_qrcode_test_set_model_init_fail_mask(mask);
+        Detector detector;
+        for (const auto &canvas : canvases) {
+            for (const auto &version : versions) {
+                GrayFrame frame(canvas.first, canvas.second, version.matrix, version.dim);
+                Profile p;
+                CaptureScope capture(&p);
+                check_decode(detector.handle, frame, version.text);
+                CHECK(p.candidate_trace_count >= 1);
+                CHECK(p.scale_event_count >= 1);
+                CHECK(!p.candidate_trace_dropped && !p.scale_event_dropped);
+
+                // The decoded candidate.
+                const zzt_qrcode_profile_candidate_t *decoded = nullptr;
+                uint32_t decoded_index = 0;
+                for (uint32_t i = 0; i < p.candidate_trace_count; ++i) {
+                    if (p.candidates[i].decoded) {
+                        decoded = &p.candidates[i];
+                        decoded_index = i;
+                        break;
+                    }
+                }
+                CHECK(decoded != nullptr);
+                CHECK(decoded->winning_binarizer >= 0 && decoded->winning_binarizer <= 3);
+
+                if (mask == 0) {
+                    // NN-SSD crops are always even.
+                    CHECK(decoded->used_nn_detector == 1);
+                    CHECK(decoded->crop_width % 2 == 0 && decoded->crop_height % 2 == 0);
+                } else {
+                    CHECK(decoded->used_nn_detector == 0);
+                    CHECK(decoded->crop_x == 0 && decoded->crop_y == 0);
+                    CHECK(decoded->crop_width == frame.w && decoded->crop_height == frame.h);
+                }
+                if (decoded->crop_width >= 640 && decoded->crop_height >= 640) {
+                    CHECK(decoded->winning_scale == 0.5f && decoded->scale_attempts == 1);
+                    bool saw_half = false;
+                    for (uint32_t i = 0; i < p.scale_event_count; ++i) {
+                        const auto &event = p.scale_events[i];
+                        if (event.candidate_index != decoded_index) continue;
+                        CHECK(event.scale == 0.5f && event.scale_mode == ZZT_PROFILE_SCALE_MODE_BILINEAR);
+                        CHECK(event.binarizer_attempts == 1 && event.winning_binarizer == 0);
+                        CHECK(event.decoded_count == 1);
+                        saw_half = true;
+                    }
+                    CHECK(saw_half);
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. SSD bicubic resize + forward hooks
+// ---------------------------------------------------------------------------
+
+void check_f32_range(const ncnn::Mat &m, int expect_w, int expect_h) {
+    CHECK(!m.empty());
+    CHECK(m.w == expect_w && m.h == expect_h);
+    const float *values = m.channel(0);
+    const size_t total = static_cast<size_t>(expect_w) * static_cast<size_t>(expect_h);
+    for (size_t i = 0; i < total; ++i) {
+        CHECK(std::isfinite(values[i]));
+        CHECK(values[i] >= 0.0f && values[i] <= 1.0f);
+    }
+}
+
+void test_ssd_bicubic_and_forward_hooks() {
+    // Non-identity resizes: only finiteness and range are pinned.
+    for (Pattern kind : kAllPatterns) {
+        auto src = make_pattern(256, 256, kind);
+        const ncnn::Mat dst = ssd_resize_bicubic_gray_u8_to_f32(src.data(), 256, 256, 133, 97);
+        check_f32_range(dst, 133, 97);
+    }
+
+    // Identity: exact multiplication by (1.f / 255.f).
+    for (Pattern kind : kAllPatterns) {
+        auto src = make_pattern(256, 256, kind);
+        const ncnn::Mat dst = ssd_resize_bicubic_gray_u8_to_f32(src.data(), 256, 256, 256, 256);
+        CHECK(!dst.empty());
+        const float *values = dst.channel(0);
+        for (size_t i = 0; i < src.size(); ++i) {
+            CHECK(values[i] == static_cast<float>(src[i]) * (1.f / 255.f));
+        }
+    }
+
+    // 1920x1080 V1 QR -> 533x300, plus forward-hook parity with forward().
+    std::vector<unsigned char> qr(1920u * 1080u, 255);
+    render_qr_onto_canvas(qr, 1920, 1080, 1920, gray, kQrV1Hello, 21, 219, 279, 18, 4);
+    const ncnn::Mat resized = ssd_resize_bicubic_gray_u8_to_f32(qr.data(), 1920, 1080, 533, 300);
+    check_f32_range(resized, 533, 300);
+
+    cv::wechat_qrcode::SSDDetector detector;
+    CHECK(detector.init() == 0);
+    cv::Mat img = gray_mat(qr, 1920, 1080);
+    const std::vector<cv::Mat> boxes = detector.forward(img, 533, 300);
+    CHECK(!boxes.empty());
+
+    const auto detections = ssd_forward_from_f32(detector, resized, 1920, 1080);
+    CHECK(detections.size() == boxes.size());
+    for (size_t i = 0; i < boxes.size(); ++i) {
+        const float *pt0 = boxes[i].ptr<float>(0);
+        const float *pt1 = boxes[i].ptr<float>(1);
+        const float *pt2 = boxes[i].ptr<float>(2);
+        CHECK(detections[i].score > 1E-5f);
+        CHECK(std::isfinite(detections[i].score));
+        CHECK(detections[i].x0 == pt0[0]);  // exact, delta == 0.0f
+        CHECK(detections[i].y0 == pt0[1]);
+        CHECK(detections[i].x1 == pt2[0]);
+        CHECK(detections[i].y1 == pt2[1]);
+        CHECK(pt1[0] == pt2[0] && pt1[1] == pt0[1]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. SuperScale SR boundary + bicubic fallback
+// ---------------------------------------------------------------------------
+
+std::vector<unsigned char> make_gradient(int w, int h) {
+    std::vector<unsigned char> pixels(static_cast<size_t>(w) * static_cast<size_t>(h), 0);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            pixels[static_cast<size_t>(y) * w + x] = static_cast<unsigned char>(32 + x + y / 4);
+        }
+    }
+    return pixels;
+}
+
+void check_bicubic_monotonic(const cv::Mat &dst) {
+    CHECK(!dst.empty());
+    const int y = dst.rows / 2;
+    const unsigned char *row = dst.data + static_cast<size_t>(y) * static_cast<size_t>(dst.cols);
+    // Interior of a linear ramp stays monotonic under bicubic interpolation.
+    for (int x = 3; x + 3 < dst.cols; ++x) {
+        CHECK(row[x] <= row[x + 1]);
+    }
+    CHECK(row[dst.cols / 4] < row[(3 * dst.cols) / 4]);
+}
+
+void test_superscale_sr_boundary_and_bicubic_fallback() {
+    cv::wechat_qrcode::SuperScale scaler;
+    CHECK(scaler.init() == 0);
+
+    {  // sqrt(162*158) = 159.99 < 160 -> SR: 2w-1 x 2h-1.
+        auto src = make_gradient(162, 158);
+        cv::Mat src_img = gray_mat(src, 162, 158);
+        const cv::Mat dst = scaler.processImageScale(src_img, 2.0f, true);
+        CHECK(!dst.empty());
+        CHECK(dst.cols == 323 && dst.rows == 315);
+    }
+    {  // sqrt(160*160) = 160.0, not < 160 -> bicubic.
+        auto src = make_gradient(160, 160);
+        cv::Mat src_img = gray_mat(src, 160, 160);
+        const cv::Mat dst = scaler.processImageScale(src_img, 2.0f, true);
+        CHECK(!dst.empty());
+        CHECK(dst.cols == 320 && dst.rows == 320);
+        check_bicubic_monotonic(dst);
+    }
+    {  // sqrt(163*159) = 160.99 > 160 -> bicubic.
+        auto src = make_gradient(163, 159);
+        cv::Mat src_img = gray_mat(src, 163, 159);
+        const cv::Mat dst = scaler.processImageScale(src_img, 2.0f, true);
+        CHECK(!dst.empty());
+        CHECK(dst.cols == 326 && dst.rows == 318);
+        check_bicubic_monotonic(dst);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Small-kernel adaptive Gaussian threshold
+// ---------------------------------------------------------------------------
+
+void test_adaptive_threshold_small_kernels() {
+    const int widths[] = {36, 56, 76, 96, 116};
+    const int kernels[] = {3, 5, 7, 9, 11};
+    for (size_t wi = 0; wi < 5; ++wi) {
+        const int w = widths[wi];
+        const int h = w;
+        const int bs = kernels[wi];
+        const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
+        std::vector<unsigned char> out(total, 0xFF);
+
+        // Flat gray -> all 0 (constant image is brighter than mean - bias).
+        {
+            std::vector<unsigned char> flat(total, 128);
+            adaptive_threshold_gaussian(flat.data(), out.data(), h, w, bs, 10);
+            for (unsigned char v : out) CHECK(v == 0);
+        }
+
+        // 2x2 dark square on bright surround: the dark pixels are pulled up
+        // by their white neighbours yet still read as dark (1); every bright
+        // pixel reads as light (0).
+        {
+            std::vector<unsigned char> img(total, 255);
+            const int dx = w / 2 - 1;
+            const int dy = h / 2 - 1;
+            for (int yy = dy; yy < dy + 2; ++yy) {
+                for (int xx = dx; xx < dx + 2; ++xx) {
+                    img[static_cast<size_t>(yy) * static_cast<size_t>(w) + static_cast<size_t>(xx)] = 0;
+                }
+            }
+            adaptive_threshold_gaussian(img.data(), out.data(), h, w, bs, 10);
+            for (size_t i = 0; i < total; ++i) {
+                CHECK(out[i] == (img[i] == 0 ? 1 : 0));
+            }
+        }
+
+        // Deterministic low-contrast noise and QR: strictly {0,1}, repeatable.
+        for (bool use_qr : {false, true}) {
+            auto img = make_pattern(w, h, Pattern::Noise);
+            if (use_qr) {
+                const int module = w / 29, offset = (w - 29 * module) / 2;
+                render_qr_onto_canvas(img, w, h, w, gray, kQrV1Hello, 21, offset, offset, module, 4);
+            }
+            for (auto &pixel : img) pixel = static_cast<unsigned char>(104 + (pixel >> 2));
+            std::vector<unsigned char> out2(total, 0xFF);
+            adaptive_threshold_gaussian(img.data(), out.data(), h, w, bs, 10);
+            adaptive_threshold_gaussian(img.data(), out2.data(), h, w, bs, 10);
+            for (size_t i = 0; i < total; ++i) {
+                CHECK(out[i] == 0 || out[i] == 1);
+            }
+            CHECK(out == out2);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Colored QR grayscale conversion
+// ---------------------------------------------------------------------------
+
+struct Rgb {
+    unsigned char r, g, b;
+};
+
+void write_colored_pixel(unsigned char *px, zzt_qrcode_pixel_format_t format, Rgb c) {
+    switch (format) {
+        case ZZT_QRCODE_PIXEL_RGB:
+            px[0] = c.r; px[1] = c.g; px[2] = c.b;
+            break;
+        case ZZT_QRCODE_PIXEL_BGR:
+            px[0] = c.b; px[1] = c.g; px[2] = c.r;
+            break;
+        case ZZT_QRCODE_PIXEL_RGBA:
+            px[0] = c.r; px[1] = c.g; px[2] = c.b; px[3] = 255;
+            break;
+        case ZZT_QRCODE_PIXEL_BGRA:
+            px[0] = c.b; px[1] = c.g; px[2] = c.r; px[3] = 255;
+            break;
+        case ZZT_QRCODE_PIXEL_ARGB:
+            px[0] = 255; px[1] = c.r; px[2] = c.g; px[3] = c.b;
+            break;
+        case ZZT_QRCODE_PIXEL_ABGR:
+            px[0] = 255; px[1] = c.b; px[2] = c.g; px[3] = c.r;
+            break;
+        default:
+            px[0] = px[1] = px[2] = 0;
+            break;
+    }
+}
+
+void test_colored_qr_grayscale_conversion() {
+    // Pin the exact (R*77 + G*150 + B*29) >> 8 conversion.
+    {
+        const unsigned char rgb[] = {0, 0, 0,        255, 255, 255, 128, 128, 128,
+                                     255, 0, 0,      0, 255, 0,     0, 0, 255};
+        const unsigned char expect[] = {0, 255, 128, 76, 149, 28};
+        unsigned char out[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+        convert_rgb_to_gray_u8(rgb, 6, 1, out);
+        CHECK(std::memcmp(out, expect, sizeof(expect)) == 0);
+    }
+
+    struct ColorPair {
+        Rgb dark;
+        Rgb light;
+    };
+    const ColorPair pairs[] = {
+        {{10, 20, 180}, {250, 240, 40}},    // dark blue on yellow
+        {{180, 10, 10}, {40, 245, 245}},    // dark red on cyan
+        {{10, 120, 20}, {245, 80, 245}},    // dark green on magenta
+    };
+    const zzt_qrcode_pixel_format_t formats[] = {ZZT_QRCODE_PIXEL_RGB, ZZT_QRCODE_PIXEL_BGR,
+                                                 ZZT_QRCODE_PIXEL_RGBA, ZZT_QRCODE_PIXEL_BGRA,
+                                                 ZZT_QRCODE_PIXEL_ARGB, ZZT_QRCODE_PIXEL_ABGR};
+
+    Detector detector;
+    const int canvas = 384;
+    const int module = 10;
+    const int quiet = 4;
+    const int dim = 21;
+    const int box = (dim + 2 * quiet) * module;  // 290
+    const int offset = (canvas - box) / 2;       // 47
+    const float origin = static_cast<float>(offset + quiet * module);
+    const float finder_lo = origin + 3.5f * static_cast<float>(module);
+    const float finder_hi = origin + (dim - 4 + 0.5f) * static_cast<float>(module);
+    const float tolerance = static_cast<float>(module);
+
+    for (const auto &pair : pairs) {
+        for (zzt_qrcode_pixel_format_t format : formats) {
+            const int bpp = bytes_per_pixel(format);
+            for (int order = 0; order < 2; ++order) {
+                const bool bottom_up = order == 1;
+                std::vector<unsigned char> buffer(
+                    static_cast<size_t>(canvas) * static_cast<size_t>(canvas) *
+                        static_cast<size_t>(bpp),
+                    0);
+                std::vector<unsigned char> mask(canvas * canvas, 255);
+                render_qr_onto_canvas(mask, canvas, canvas, canvas, gray, kQrV1Hello, dim,
+                                      offset, offset, module, quiet, false, false, bottom_up);
+                for (size_t i = 0; i < mask.size(); ++i)
+                    write_colored_pixel(buffer.data() + i * bpp, format, mask[i] ? pair.light : pair.dark);
+
+                Result result;
+                const zzt_qrcode_row_order_t row_order =
+                    bottom_up ? ZZT_QRCODE_ROW_ORDER_BOTTOM_UP : ZZT_QRCODE_ROW_ORDER_TOP_DOWN;
+                CHECK(zzt_qrcode_detect_and_decode_pixels_ex(detector.handle, buffer.data(), format,
+                                                             canvas, canvas, 0, row_order,
+                                                             &result.handle) == ZZT_QRCODE_OK);
+                CHECK(result.size() == 1);
+                CHECK(result.text(0) == "HELLO");
+
+                const auto pts = result.points(0);
+                CHECK(pts.size() == 6);
+                // Order: bottomLeft, topLeft, topRight finder centres.
+                CHECK(std::abs(pts[0] - finder_lo) <= tolerance);
+                CHECK(std::abs(pts[1] - finder_hi) <= tolerance);
+                CHECK(std::abs(pts[2] - finder_lo) <= tolerance);
+                CHECK(std::abs(pts[3] - finder_lo) <= tolerance);
+                CHECK(std::abs(pts[4] - finder_hi) <= tolerance);
+                CHECK(std::abs(pts[5] - finder_lo) <= tolerance);
+            }
+        }
+    }
+}
+
+}  // namespace
+
+int main() try {
+    test_even_crop_and_half_scale_math();
+    test_odd_even_decode_path_stability();
+    test_ssd_bicubic_and_forward_hooks();
+    test_superscale_sr_boundary_and_bicubic_fallback();
+    test_adaptive_threshold_small_kernels();
+    test_colored_qr_grayscale_conversion();
+    std::cout << "All porting consistency tests passed.\n";
+    return 0;
+} catch (const std::exception &e) {
+    std::cerr << "FAIL: " << e.what() << '\n';
+    return 1;
+}

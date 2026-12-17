@@ -18,6 +18,9 @@
 #include "opencv2/wechat_qrcode.hpp"
 #include "qrcode_result.h"
 #include "simpleocv.h"
+#ifdef ZZT_QRCODE_ENABLE_PORTING_EVAL_HOOKS
+#include "porting_eval_hooks.h"
+#endif
 
 namespace {
 
@@ -308,7 +311,22 @@ static bool utf16_to_utf8(const char16_t* src, std::string& out) {
 
 }  // namespace
 
+#ifdef ZZT_QRCODE_ENABLE_PORTING_EVAL_HOOKS
+namespace zzt::qrcode::eval_hooks {
+
+void convert_rgb_to_gray_u8(const unsigned char* rgb, int width, int height, unsigned char* gray) {
+    if (!rgb || !gray || width <= 0 || height <= 0) {
+        return;
+    }
+    convert_pixels_to_gray<3, 0, 1, 2, false>(rgb, width, height,
+                                               static_cast<size_t>(width) * 3u, gray);
+}
+
+}  // namespace zzt::qrcode::eval_hooks
+#endif
+
 template <typename F>
+
 static zzt_qrcode_error_t catch_exceptions(const char* fn, F&& body) {
     try {
         return body();

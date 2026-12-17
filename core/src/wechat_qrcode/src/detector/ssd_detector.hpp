@@ -10,8 +10,25 @@
 
 #include <stdio.h>
 
+#include <vector>
+
 #include "net.h"
 #include "simpleocv.h"
+
+namespace cv {
+namespace wechat_qrcode {
+class SSDDetector;
+}  // namespace wechat_qrcode
+}  // namespace cv
+
+#ifdef ZZT_QRCODE_ENABLE_PORTING_EVAL_HOOKS
+namespace zzt::qrcode::eval_hooks {
+struct SsdDetection;
+std::vector<SsdDetection> ssd_forward_from_f32(cv::wechat_qrcode::SSDDetector& detector,
+                                               const ncnn::Mat& ncnn_input, int orig_w, int orig_h);
+}  // namespace zzt::qrcode::eval_hooks
+#endif
+
 namespace cv {
 namespace wechat_qrcode {
 
@@ -24,7 +41,12 @@ public:
     std::vector<Mat> forward(Mat img, const int target_width, const int target_height);
 
 private:
+#ifdef ZZT_QRCODE_ENABLE_PORTING_EVAL_HOOKS
+    friend std::vector<zzt::qrcode::eval_hooks::SsdDetection> zzt::qrcode::eval_hooks::ssd_forward_from_f32(
+        cv::wechat_qrcode::SSDDetector&, const ncnn::Mat&, int, int);
+#endif
     ncnn::Net net_;
+
 };
 
 }  // namespace wechat_qrcode

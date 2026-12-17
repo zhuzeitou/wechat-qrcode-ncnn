@@ -30,7 +30,11 @@ add_executable(qrcode_model_fallback_test model_fallback_test.cpp)
 add_executable(qrcode_inference_profile_test inference_profile_test.cpp "${core_dir}/src/inference_profile.cpp")
 target_compile_definitions(qrcode_inference_profile_test PRIVATE ZZT_ENABLE_INFERENCE_PROFILING=1)
 
-set(private_test_programs qrcode_model_fallback_test qrcode_inference_profile_test)
+add_executable(qrcode_porting_consistency_test porting_consistency_test.cpp "${core_dir}/src/inference_profile.cpp")
+target_compile_definitions(qrcode_porting_consistency_test PRIVATE
+        ZZT_ENABLE_INFERENCE_PROFILING=1 ZZT_QRCODE_ENABLE_PORTING_EVAL_HOOKS=1)
+
+set(private_test_programs qrcode_model_fallback_test qrcode_inference_profile_test qrcode_porting_consistency_test)
 foreach(program IN LISTS private_test_programs)
     target_sources(${program} PRIVATE
             "${core_dir}/src/qrcode.cpp" "${core_dir}/src/logger.cpp" "${core_dir}/src/qrcode_result.cpp"

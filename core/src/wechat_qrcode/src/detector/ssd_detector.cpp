@@ -7,6 +7,9 @@
 #include "../precomp.hpp"
 #include "ssd_detector.hpp"
 #include "inference_profile.h"
+#ifdef ZZT_QRCODE_ENABLE_PORTING_EVAL_HOOKS
+#include "porting_eval_hooks.h"
+#endif
 #include "datareader.h"
 #ifdef DETECT_USE_OPT_MODEL
 #include "detect_opt.id.h"
@@ -135,6 +138,51 @@ ncnn::Mat resizeBicubicGrayU8ToF32(const unsigned char* src,
 
     return dst;
 }
+
+struct SsdRawDetection {
+    float score;
+    float x0;
+    float y0;
+    float x1;
+    float y1;
+};
+
+inline void appendSsdDetections(const ncnn::Mat& prob, int img_w, int img_h,
+                                std::vector<Mat>* point_list,
+                                std::vector<SsdRawDetection>* detections) {
+    if (prob.empty() || prob.dims < 2 || prob.w < 6) {
+        return;
+    }
+    const ncnn::Mat prob_plane = (prob.dims >= 3) ? prob.channel(0) : prob;
+    for (int row = 0; row < prob_plane.h; row++) {
+        const float* prob_score = prob_plane.row(row);
+        if (prob_score[0] == 1 && prob_score[1] > 1E-5) {
+            float x0 = std::clamp(prob_score[2] * img_w, 0.f, img_w - 1.f);
+            float y0 = std::clamp(prob_score[3] * img_h, 0.f, img_h - 1.f);
+            float x1 = std::clamp(prob_score[4] * img_w, 0.f, img_w - 1.f);
+            float y1 = std::clamp(prob_score[5] * img_h, 0.f, img_h - 1.f);
+            if (x1 <= x0 || y1 <= y0) {
+                continue;
+            }
+            if (detections) {
+                detections->push_back(SsdRawDetection{prob_score[1], x0, y0, x1, y1});
+            }
+            if (!point_list) {
+                continue;
+            }
+            auto point = cv::Mat(4, 2, CV_32FC1);
+            point.ptr<float>(0)[0] = x0;
+            point.ptr<float>(0)[1] = y0;
+            point.ptr<float>(1)[0] = x1;
+            point.ptr<float>(1)[1] = y0;
+            point.ptr<float>(2)[0] = x1;
+            point.ptr<float>(2)[1] = y1;
+            point.ptr<float>(3)[0] = x0;
+            point.ptr<float>(3)[1] = y1;
+            point_list->push_back(point);
+        }
+    }
+}
 }  // namespace
 
 int SSDDetector::init() {
@@ -192,31 +240,41 @@ vector<Mat> SSDDetector::forward(Mat img, const int target_width, const int targ
     }
 
     ZZT_PROFILE_STAGE(ssd_postprocess_ns);
-    const ncnn::Mat prob_plane = (prob.dims >= 3) ? prob.channel(0) : prob;
-    for (int row = 0; row < prob_plane.h; row++) {
-        const float* prob_score = prob_plane.row(row);
-        if (prob_score[0] == 1 && prob_score[1] > 1E-5) {
-            float x0 = std::clamp(prob_score[2] * img_w, 0.f, img_w - 1.f);
-            float y0 = std::clamp(prob_score[3] * img_h, 0.f, img_h - 1.f);
-            float x1 = std::clamp(prob_score[4] * img_w, 0.f, img_w - 1.f);
-            float y1 = std::clamp(prob_score[5] * img_h, 0.f, img_h - 1.f);
-            if (x1 <= x0 || y1 <= y0) {
-                continue;
-            }
-            auto point = cv::Mat(4, 2, CV_32FC1);
-            point.ptr<float>(0)[0] = x0;
-            point.ptr<float>(0)[1] = y0;
-            point.ptr<float>(1)[0] = x1;
-            point.ptr<float>(1)[1] = y0;
-            point.ptr<float>(2)[0] = x1;
-            point.ptr<float>(2)[1] = y1;
-            point.ptr<float>(3)[0] = x0;
-            point.ptr<float>(3)[1] = y1;
-            point_list.push_back(point);
-        }
-    }
+    appendSsdDetections(prob, img_w, img_h, &point_list, nullptr);
     ZZT_PROFILE_ADD(ssd_candidate_count, static_cast<uint32_t>(point_list.size()));
     return point_list;
 }
 }  // namespace wechat_qrcode
 }  // namespace cv
+
+#ifdef ZZT_QRCODE_ENABLE_PORTING_EVAL_HOOKS
+namespace zzt::qrcode::eval_hooks {
+
+ncnn::Mat ssd_resize_bicubic_gray_u8_to_f32(const unsigned char* src, int src_w, int src_h, int dst_w,
+                                            int dst_h) {
+    return cv::wechat_qrcode::resizeBicubicGrayU8ToF32(src, src_w, src_h, dst_w, dst_h);
+}
+
+std::vector<SsdDetection> ssd_forward_from_f32(cv::wechat_qrcode::SSDDetector& detector,
+                                               const ncnn::Mat& ncnn_input, int orig_w, int orig_h) {
+    std::vector<SsdDetection> detections;
+    if (ncnn_input.empty() || orig_w <= 0 || orig_h <= 0) {
+        return detections;
+    }
+    ncnn::Mat prob;
+    ncnn::Extractor ex = detector.net_.create_extractor();
+    if (ex.input(::detect_param_id::BLOB_data, ncnn_input) != 0 ||
+        ex.extract(::detect_param_id::BLOB_detection_output, prob) != 0) {
+        return detections;
+    }
+    std::vector<cv::wechat_qrcode::SsdRawDetection> raw;
+    cv::wechat_qrcode::appendSsdDetections(prob, orig_w, orig_h, nullptr, &raw);
+    detections.reserve(raw.size());
+    for (const auto& d : raw) {
+        detections.push_back(SsdDetection{d.score, d.x0, d.y0, d.x1, d.y1});
+    }
+    return detections;
+}
+
+}  // namespace zzt::qrcode::eval_hooks
+#endif
