@@ -373,14 +373,40 @@ void test_ssd_bicubic_and_forward_hooks() {
         check_f32_range(dst, 133, 97);
     }
 
-    // Identity: exact multiplication by (1.f / 255.f).
-    for (Pattern kind : kAllPatterns) {
-        auto src = make_pattern(256, 256, kind);
-        const ncnn::Mat dst = ssd_resize_bicubic_gray_u8_to_f32(src.data(), 256, 256, 256, 256);
-        CHECK(!dst.empty());
-        const float *values = dst.channel(0);
-        for (size_t i = 0; i < src.size(); ++i) {
-            CHECK(values[i] == static_cast<float>(src[i]) * (1.f / 255.f));
+    // Identity: exact binary32 multiplication by (1.f / 255.f).
+    //
+    // Production stores the product into float storage, so its output is the
+    // exact product rounded (round-to-nearest) to binary32. The reference
+    // must apply that same rounding before `==`; a bare `float * float`
+    // expression does not guarantee it. On 32-bit x86 FLT_EVAL_METHOD == 2
+    // (x87 80-bit evaluation, and GCC's -fexcess-precision=fast default for
+    // GNU++ keeps excess precision even across float assignments), so the
+    // unrounded reference can differ from the correctly stored float by
+    // <1 binary32 ulp and fail spuriously, while ARM/SSE evaluate in
+    // binary32 and pass. Hence:
+    //   * an integer <= 255 (8 bits) times a binary32 value (24-bit
+    //     significand) needs <= 31 significand bits, so the product formed
+    //     in double (53 bits) is exact -- converting it to float is a single
+    //     rounding of the exact product, never double rounding; and
+    //   * storing that result through a volatile float forces the binary32
+    //     rounding that production's store performs (the store cannot be
+    //     elided or kept in an excess-precision register).
+    // The reference is thus bit-identical to a hardware binary32 multiply
+    // (SSE mulss / ARM fmuls / x87-rounded store), and `==` stays exact --
+    // no tolerance, skip, or weakening.
+    {
+        constexpr double kInv255 = static_cast<double>(1.f / 255.f);
+        for (Pattern kind : kAllPatterns) {
+            auto src = make_pattern(256, 256, kind);
+            const ncnn::Mat dst =
+                ssd_resize_bicubic_gray_u8_to_f32(src.data(), 256, 256, 256, 256);
+            CHECK(!dst.empty());
+            const float *values = dst.channel(0);
+            for (size_t i = 0; i < src.size(); ++i) {
+                volatile float expected32 =
+                    static_cast<float>(static_cast<double>(src[i]) * kInv255);
+                CHECK(values[i] == expected32);
+            }
         }
     }
 
