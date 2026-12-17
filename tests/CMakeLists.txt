@@ -52,6 +52,41 @@ foreach(program IN LISTS private_test_programs)
     add_test(NAME ${program} COMMAND ${program})
 endforeach()
 
+option(ZZT_BUILD_PORTING_EVAL "Build internal porting consistency evaluation probe" OFF)
+if (ZZT_BUILD_PORTING_EVAL)
+    # Only these two translation units depend on the embedded model and blob IDs.
+    set(eval_wechat_sources ${wechat_sources})
+    list(FILTER eval_wechat_sources EXCLUDE REGEX "(detector/ssd_detector|scale/super_scale)\\.cpp$")
+    add_library(zzt_porting_eval_common OBJECT
+            "${core_dir}/src/qrcode.cpp" "${core_dir}/src/logger.cpp" "${core_dir}/src/qrcode_result.cpp"
+            "${core_dir}/src/inference_profile.cpp" ${eval_wechat_sources})
+    target_compile_features(zzt_porting_eval_common PUBLIC cxx_std_17)
+    target_include_directories(zzt_porting_eval_common PUBLIC
+            "${core_dir}/include" "${core_dir}/src" "${core_dir}/src/wechat_qrcode/include"
+            "${core_dir}/src/wechat_qrcode/src")
+    target_compile_definitions(zzt_porting_eval_common PUBLIC ZZT_QRCODE_EXPORT
+            ZZT_ENABLE_INFERENCE_PROFILING=1 ZZT_QRCODE_ENABLE_MODEL_FALLBACK_TEST
+            ZZT_QRCODE_ENABLE_PORTING_EVAL_HOOKS=1)
+    target_link_libraries(zzt_porting_eval_common PUBLIC ncnn Threads::Threads)
+    if ((WIN32 AND NOT MSVC) OR APPLE)
+        target_link_libraries(zzt_porting_eval_common PUBLIC iconv)
+    endif ()
+
+    function(add_porting_probe target variant)
+        add_executable(${target} porting_eval_probe.cpp
+                "${core_dir}/src/wechat_qrcode/src/detector/ssd_detector.cpp"
+                "${core_dir}/src/wechat_qrcode/src/scale/super_scale.cpp")
+        target_link_libraries(${target} PRIVATE zzt_porting_eval_common)
+        target_compile_definitions(${target} PRIVATE ZZT_PORTING_MODEL_VARIANT="${variant}" ${ARGN})
+        set_target_properties(${target} PROPERTIES MACOSX_BUNDLE OFF)
+    endfunction()
+    add_porting_probe(qrcode_porting_eval opt_opt DETECT_USE_OPT_MODEL SR_USE_OPT_MODEL)
+    add_porting_probe(qrcode_porting_eval_plain_ssd plain_opt SR_USE_OPT_MODEL)
+    add_porting_probe(qrcode_porting_eval_plain_sr opt_plain DETECT_USE_OPT_MODEL)
+    add_porting_probe(qrcode_porting_eval_plain_both plain_plain)
+    add_test(NAME qrcode_porting_eval_smoke COMMAND qrcode_porting_eval --smoke)
+endif ()
+
 set_target_properties(${public_test_programs} ${private_test_programs} PROPERTIES
     MACOSX_BUNDLE OFF
 )
