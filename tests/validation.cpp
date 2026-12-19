@@ -11,6 +11,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -26,6 +27,21 @@
 #include "qr_test_fixtures.h"
 
 using namespace zzt::test_fixtures;
+
+extern "C" int test_c_api_enum_abi_from_c(void);
+
+template <typename Enum, typename Base>
+constexpr bool enum_abi_matches = sizeof(Enum) == 4 && alignof(Enum) == 4 &&
+                                  std::is_same_v<std::underlying_type_t<Enum>, Base>;
+
+static_assert(enum_abi_matches<zzt_qrcode_pixel_format_t, int32_t>);
+static_assert(enum_abi_matches<zzt_qrcode_row_order_t, int32_t>);
+static_assert(enum_abi_matches<zzt_qrcode_error_t, int32_t>);
+static_assert(enum_abi_matches<zzt_qrcode_log_level_t, int32_t>);
+static_assert(enum_abi_matches<zzt_qrcode_detector_log_flags_t, uint32_t>);
+#ifdef ZZT_QRCODE_ENUM_BASE
+#error "ZZT_QRCODE_ENUM_BASE must not leak from qrcode.h"
+#endif
 
 #define EXPECT_TRUE(condition, message) do { if (!(condition)) { std::cerr << "FAIL: " << message << " (line " << __LINE__ << ")\n"; return 1; } } while (false)
 #define EXPECT_EQ(actual, expected, message) do { const auto actual_value = (actual); const auto expected_value = (expected); if (actual_value != expected_value) { std::cerr << "FAIL: " << message << " (expected " << expected_value << ", got " << actual_value << ")\n"; return 1; } } while (false)
@@ -311,6 +327,111 @@ int test_options_handles_and_result_lifetime() {
     EXPECT_TRUE(events.back().detector != 0 && events.back().result != 0, "result keeps stable IDs");
     EXPECT_EQ(zzt_qrcode_release_result(result), ZZT_QRCODE_OK, "release retained result");
     EXPECT_TRUE(custom.destroys == 1, "retained custom sink destroyed once");
+    return 0;
+}
+
+int test_enum_abi_and_invalid_values() {
+    Capture runtime, custom;
+    zzt_qrcode_log_sink_id_t runtime_id = 0, custom_id = 0;
+    auto runtime_options = options(&runtime, ZZT_QRCODE_LOG_LEVEL_WARN);
+    EXPECT_EQ(zzt_qrcode_add_runtime_log_sink(&runtime_options, &runtime_id), ZZT_QRCODE_OK, "add enum ABI runtime sink");
+    zzt_qrcode_logger_h logger = nullptr;
+    EXPECT_EQ(zzt_qrcode_create_logger(&logger), ZZT_QRCODE_OK, "create enum ABI logger");
+    auto custom_options = options(&custom, ZZT_QRCODE_LOG_LEVEL_WARN);
+    EXPECT_EQ(zzt_qrcode_logger_add_sink(logger, &custom_options, &custom_id), ZZT_QRCODE_OK, "add enum ABI custom sink");
+
+    for (const int32_t level : {INT32_MIN, -1, 5, 8, 99, INT32_MAX}) {
+        const auto invalid_level = static_cast<zzt_qrcode_log_level_t>(level);
+        EXPECT_EQ(zzt_qrcode_set_runtime_log_sink_level(runtime_id, invalid_level), ZZT_QRCODE_ERROR_INVALID_ARGUMENT,
+                  "reject invalid runtime sink level");
+        EXPECT_EQ(zzt_qrcode_logger_set_sink_level(logger, custom_id, invalid_level), ZZT_QRCODE_ERROR_INVALID_ARGUMENT,
+                  "reject invalid custom sink level");
+    }
+
+    zzt_qrcode_detector_options_t detector_options = ZZT_QRCODE_DETECTOR_OPTIONS_INIT;
+    detector_options.logger = logger;
+    detector_options.log_flags = ZZT_QRCODE_DETECTOR_LOG_PROPAGATE_TO_RUNTIME;
+    zzt_qrcode_detector_h detector = nullptr;
+    clear(runtime);
+    clear(custom);
+    EXPECT_EQ(zzt_qrcode_create_detector_with_options(&detector_options, &detector), ZZT_QRCODE_OK,
+              "create propagated enum ABI detector");
+    EXPECT_TRUE(detector != nullptr, "enum ABI detector created");
+    // Both thresholds stay at WARN: the creation INFO event is suppressed on each route.
+    EXPECT_EQ(count_events(snapshot(runtime), ZZT_QRCODE_LOG_LEVEL_INFO, "zzt_qrcode_create_detector_with_options"),
+              static_cast<size_t>(0), "runtime threshold preserved (INFO suppressed)");
+    EXPECT_EQ(count_events(snapshot(custom), ZZT_QRCODE_LOG_LEVEL_INFO, "zzt_qrcode_create_detector_with_options"),
+              static_cast<size_t>(0), "custom threshold preserved (INFO suppressed)");
+
+    const unsigned char pixel = 0;
+    const zzt_qrcode_region_t region{0, 0, 1, 1};
+    auto rejected = [&](const char *operation, const std::string &detail, auto call) {
+        clear(runtime);
+        clear(custom);
+        auto result = reinterpret_cast<zzt_qrcode_result_h>(1);
+        EXPECT_EQ(call(&result), ZZT_QRCODE_ERROR_INVALID_ARGUMENT, "invalid enum value rejected");
+        EXPECT_TRUE(result == nullptr, "rejected decode clears output");
+        for (Capture *capture : {&runtime, &custom}) {
+            const auto events = snapshot(*capture);
+            EXPECT_EQ(events.size(), static_cast<size_t>(1), "exactly one WARN per sink");
+            const Event &event = events.front();
+            EXPECT_EQ(event.level, ZZT_QRCODE_LOG_LEVEL_WARN, "rejected decode WARN level");
+            EXPECT_EQ(event.error, ZZT_QRCODE_ERROR_INVALID_ARGUMENT, "rejected decode WARN error");
+            EXPECT_TRUE(event.operation == operation, "rejected decode WARN operation");
+            EXPECT_EQ(event.message, std::string("Warning in ") + operation + ": " + detail, "rejected decode WARN message");
+            EXPECT_TRUE(event.detector != 0 && event.result == 0, "rejected decode WARN context");
+        }
+        return 0;
+    };
+
+    auto check_extended = [&](zzt_qrcode_pixel_format_t format, zzt_qrcode_row_order_t order,
+                              const std::string &detail) {
+        if (rejected("zzt_qrcode_detect_and_decode_pixels_ex", detail, [&](auto out) {
+                return zzt_qrcode_detect_and_decode_pixels_ex(detector, &pixel, format, 1, 1, 1, order, out);
+            })) return 1;
+        return rejected("zzt_qrcode_detect_and_decode_pixels_roi", detail, [&](auto out) {
+            return zzt_qrcode_detect_and_decode_pixels_roi(detector, &pixel, format, 1, 1, 1, order, &region, out);
+        });
+    };
+    for (const int32_t value : {INT32_MIN, -1, 7, 99, INT32_MAX}) {
+        const auto format = static_cast<zzt_qrcode_pixel_format_t>(value);
+        const std::string detail = "unsupported pixel format (format=" + std::to_string(value) +
+                                   ", width=1, height=1, stride=1)";
+        if (rejected("zzt_qrcode_detect_and_decode_pixels", detail, [&](auto out) {
+                return zzt_qrcode_detect_and_decode_pixels(detector, &pixel, format, 1, 1, 1, out);
+            })) return 1;
+        if (check_extended(format, ZZT_QRCODE_ROW_ORDER_TOP_DOWN, detail)) return 1;
+    }
+    for (const int32_t value : {INT32_MIN, -1, 2, 99, INT32_MAX}) {
+        if (check_extended(ZZT_QRCODE_PIXEL_GRAY, static_cast<zzt_qrcode_row_order_t>(value),
+                           "invalid row order (format=0, width=1, height=1, stride=1)")) return 1;
+    }
+    for (const uint32_t flags : {2u, 0x80000000u, UINT32_MAX}) {
+        zzt_qrcode_detector_options_t invalid_options = ZZT_QRCODE_DETECTOR_OPTIONS_INIT;
+        invalid_options.log_flags = static_cast<zzt_qrcode_detector_log_flags_t>(flags);
+        zzt_qrcode_detector_h invalid_detector = reinterpret_cast<zzt_qrcode_detector_h>(1);
+        clear(runtime);
+        clear(custom);
+        EXPECT_EQ(zzt_qrcode_create_detector_with_options(&invalid_options, &invalid_detector),
+                  ZZT_QRCODE_ERROR_INVALID_ARGUMENT, "reject invalid detector log flags");
+        EXPECT_TRUE(invalid_detector == nullptr, "rejected detector creation clears output");
+        const auto events = snapshot(runtime);
+        EXPECT_EQ(events.size(), static_cast<size_t>(1), "flags rejection warns runtime once");
+        EXPECT_EQ(events.front().level, ZZT_QRCODE_LOG_LEVEL_WARN, "flags rejection WARN level");
+        EXPECT_EQ(events.front().error, ZZT_QRCODE_ERROR_INVALID_ARGUMENT, "flags rejection WARN error");
+        EXPECT_TRUE(events.front().operation == "zzt_qrcode_create_detector_with_options", "flags rejection WARN operation");
+        EXPECT_EQ(events.front().message,
+                  std::string("Warning in zzt_qrcode_create_detector_with_options: invalid log flags"),
+                  "flags rejection WARN message");
+        EXPECT_TRUE(events.front().detector == 0 && events.front().result == 0, "flags rejection WARN context");
+        EXPECT_TRUE(snapshot(custom).empty(), "runtime-only flags warning");
+    }
+
+    EXPECT_EQ(zzt_qrcode_release_detector(detector), ZZT_QRCODE_OK, "release enum ABI detector");
+    EXPECT_EQ(zzt_qrcode_remove_runtime_log_sink(runtime_id), ZZT_QRCODE_OK, "remove enum ABI runtime sink");
+    EXPECT_EQ(zzt_qrcode_logger_remove_sink(logger, custom_id), ZZT_QRCODE_OK, "remove enum ABI custom sink");
+    EXPECT_EQ(zzt_qrcode_release_logger(logger), ZZT_QRCODE_OK, "release enum ABI logger");
+    EXPECT_EQ(test_c_api_enum_abi_from_c(), 0, "C enum ABI validation");
     return 0;
 }
 
@@ -1823,6 +1944,7 @@ int main() {
     if (int result = test_quiescent_removal_and_reentry()) return result;
     if (int result = test_nested_and_routes()) return result;
     if (int result = test_options_handles_and_result_lifetime()) return result;
+    if (int result = test_enum_abi_and_invalid_values()) return result;
     if (int result = test_decode_completion()) return result;
     if (int result = test_decode_filter_boundaries()) return result;
     if (int result = test_detector_lifecycle()) return result;

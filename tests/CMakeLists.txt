@@ -6,8 +6,8 @@ add_executable(qrcodetest main.cpp)
 target_compile_features(qrcodetest PRIVATE cxx_std_17)
 target_link_libraries(qrcodetest PRIVATE zzt_qrcode)
 
-add_executable(qrcode_validation_test validation.cpp)
-target_compile_features(qrcode_validation_test PRIVATE cxx_std_17)
+add_executable(qrcode_validation_test validation.cpp c_abi_test.c)
+target_compile_features(qrcode_validation_test PRIVATE c_std_11 cxx_std_17)
 target_link_libraries(qrcode_validation_test PRIVATE zzt_qrcode Threads::Threads)
 
 add_test(NAME qrcode_validation_test COMMAND qrcode_validation_test)

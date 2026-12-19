@@ -40,10 +40,18 @@ typedef struct zzt_qrcode_result_t *zzt_qrcode_result_h;
 #endif
 #endif
 
+/* A fixed base lets C++ validate unknown ABI values before interpreting them.
+ * Keep ordinary C enums for callers using standards earlier than C23. */
+#if defined(__cplusplus) || (defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L)
+#define ZZT_QRCODE_ENUM_BASE(type) : type
+#else
+#define ZZT_QRCODE_ENUM_BASE(type)
+#endif
+
 /**
  * Pixel format enum
  */
-typedef enum {
+typedef enum ZZT_QRCODE_ENUM_BASE(int32_t) {
     ZZT_QRCODE_PIXEL_GRAY = 0,  // Single channel Gray
     ZZT_QRCODE_PIXEL_RGB = 1,   // 3 channels RGB
     ZZT_QRCODE_PIXEL_BGR = 2,   // 3 channels BGR
@@ -54,7 +62,7 @@ typedef enum {
 } zzt_qrcode_pixel_format_t;
 
 /** Which image row is stored at the start of the pixel buffer. */
-typedef enum {
+typedef enum ZZT_QRCODE_ENUM_BASE(int32_t) {
     ZZT_QRCODE_ROW_ORDER_TOP_DOWN = 0,
     ZZT_QRCODE_ROW_ORDER_BOTTOM_UP = 1
 } zzt_qrcode_row_order_t;
@@ -70,7 +78,7 @@ typedef struct {
 /**
  * Error code enum
  */
-typedef enum {
+typedef enum ZZT_QRCODE_ENUM_BASE(int32_t) {
     ZZT_QRCODE_OK = 0,                       // Success
     ZZT_QRCODE_ERROR_INVALID_HANDLE = -1,    // Invalid handle
     ZZT_QRCODE_ERROR_INVALID_INDEX = -2,     // Invalid index
@@ -92,7 +100,7 @@ typedef enum {
  *       decode failures.
  * ERROR: allocation failure and caught native exceptions.
  */
-typedef enum {
+typedef enum ZZT_QRCODE_ENUM_BASE(int32_t) {
     ZZT_QRCODE_LOG_LEVEL_VERBOSE = 0,
     ZZT_QRCODE_LOG_LEVEL_DEBUG = 1,
     ZZT_QRCODE_LOG_LEVEL_INFO = 2,
@@ -154,10 +162,12 @@ ZZT_QRCODE_API zzt_qrcode_error_t zzt_qrcode_logger_set_sink_level(
         zzt_qrcode_logger_h logger, zzt_qrcode_log_sink_id_t sink_id,
         zzt_qrcode_log_level_t min_level);
 
-typedef enum {
+typedef enum ZZT_QRCODE_ENUM_BASE(uint32_t) {
     ZZT_QRCODE_DETECTOR_LOG_NONE = 0,
     ZZT_QRCODE_DETECTOR_LOG_PROPAGATE_TO_RUNTIME = 1u << 0,
 } zzt_qrcode_detector_log_flags_t;
+
+#undef ZZT_QRCODE_ENUM_BASE
 
 typedef struct {
     uint32_t struct_size;
