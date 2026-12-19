@@ -32,7 +32,6 @@ private:
     vector<COUNTER_TYPE> row_counters_offset;
     vector<bool> row_counters_recorded;
     vector<COUNTER_TYPE> row_counter_offset_end;
-    vector<COUNTER_TYPE> row_point_offset;
 
     vector<COUNTER_TYPE> cols_counters;
     vector<COUNTER_TYPE> cols_counters_offset;
@@ -92,7 +91,6 @@ public:
     bool getRowFirstIsWhite(int y);
     COUNTER_TYPE getRowCounterOffsetEnd(int y);
     bool getRowLastIsWhite(int y);
-    COUNTER_TYPE* getRowPointInRecords(int y);
 
     bool isInitColsCounters;
     void initColsCounters();

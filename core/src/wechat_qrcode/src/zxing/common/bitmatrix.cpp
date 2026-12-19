@@ -50,7 +50,6 @@ void BitMatrix::initRowCounters() {
 
     row_counters = vector<COUNTER_TYPE>(width * height, 0);
     row_counters_offset = vector<COUNTER_TYPE>(width * height, 0);
-    row_point_offset = vector<COUNTER_TYPE>(width * height, 0);
     row_counter_offset_end = vector<COUNTER_TYPE>(height, 0);
 
     row_counters_recorded = vector<bool>(height, false);
@@ -256,15 +255,6 @@ int BitMatrix::getWidth() const { return width; }
 
 int BitMatrix::getHeight() const { return height; }
 
-COUNTER_TYPE* BitMatrix::getRowPointInRecords(int y) {
-    if (!row_point_offset[y]) {
-        setRowRecords(y);
-    }
-    int offset = y * width;
-    COUNTER_TYPE* counters = &row_point_offset[0] + offset;
-    return (COUNTER_TYPE*)counters;
-}
-
 COUNTER_TYPE* BitMatrix::getRowRecords(int y) {
     if (!row_counters_recorded[y]) {
         setRowRecords(y);
@@ -303,7 +293,6 @@ COUNTER_TYPE BitMatrix::getRowCounterOffsetEnd(int y) {
 void BitMatrix::setRowRecords(int y) {
     COUNTER_TYPE* cur_row_counters = &row_counters[0] + y * width;
     COUNTER_TYPE* cur_row_counters_offset = &row_counters_offset[0] + y * width;
-    COUNTER_TYPE* cur_row_point_in_counters = &row_point_offset[0] + y * width;
     int end = width;
 
     bool* rowBit = getRowBoolPtr(y);
@@ -324,7 +313,6 @@ void BitMatrix::setRowRecords(int y) {
                 cur_row_counters_offset[counterPosition] = i;
             }
         }
-        cur_row_point_in_counters[i] = counterPosition;
         i++;
     }
 
