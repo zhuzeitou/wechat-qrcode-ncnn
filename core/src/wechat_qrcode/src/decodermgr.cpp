@@ -9,6 +9,7 @@
 #include "inference_profile.h"
 
 #include <climits>
+
 using zxing::BinaryBitmap;
 using zxing::DecodeHints;
 using zxing::ErrorHandler;
@@ -29,19 +30,13 @@ int DecoderMgr::decodeImage(const cv::Mat& src, bool use_nn_detector, vector<str
 
     decode_hints_.setUseNNDetector(use_nn_detector);
 
-    Ref<ImgSource> source;
+    // Each binarizer writes its own bit matrix and reads the same grayscale snapshot.
+    const auto source = ImgSource::create(src.data, width, height);
     qbarUicomBlock_ = new UnicomBlock(height, width);
 
-    // Four Binarizers
-    int tryBinarizeTime = 4;
-    for (int tb = 0; tb < tryBinarizeTime; tb++) {
+    for (int tb = 0; tb < 4; ++tb) {
         ZZT_PROFILE_INC(binarizer_attempts);
-        if (source == NULL || height * width > source->getMaxSize()) {
-            source = ImgSource::create(src.data, width, height);
-        } else {
-            source->reset(src.data, width, height);
-        }
-        int ret = TryDecode(source, zx_results);
+        const int ret = TryDecode(source, zx_results);
         if (!ret) {
             for(size_t k = 0; k < zx_results.size(); k++) {
                 results.emplace_back(zx_results[k]->getText()->getText());

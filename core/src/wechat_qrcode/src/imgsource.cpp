@@ -73,23 +73,6 @@ Ref<ImgSource> ImgSource::create(const unsigned char* pixels, int width, int hei
         new ImgSource(pixels, width, height, left, top, cropWidth, cropHeight, err_handler));
 }
 
-void ImgSource::reset(const unsigned char* pixels, int width, int height) {
-    if (!validImage(pixels, width, height)) {
-        matrix_ = ArrayRef<char>();
-        setWidth(0);
-        setHeight(0);
-        return;
-    }
-    const auto* src = reinterpret_cast<const char*>(pixels);
-    if (matrix_) {
-        matrix_->values().assign(src, src + width * height);
-    } else {
-        matrix_ = new zxing::Array<char>(src, src + width * height);
-    }
-    setWidth(width);
-    setHeight(height);
-}
-
 ArrayRef<char> ImgSource::getRow(int y, ArrayRef<char> row, ErrorHandler& err_handler) const {
     if (!matrix_ || y < 0 || y >= getHeight()) {
         err_handler = zxing::IllegalArgumentErrorHandler("Requested row is outside the image");

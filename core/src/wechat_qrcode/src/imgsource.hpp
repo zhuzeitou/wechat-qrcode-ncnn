@@ -29,7 +29,6 @@ public:
     static zxing::Ref<ImgSource> create(const unsigned char* pixels, int width, int height, int left,
                                         int top, int cropWidth, int cropHeight,
                                         zxing::ErrorHandler& err_handler);
-    void reset(const unsigned char* pixels, int width, int height);
     zxing::ArrayRef<char> getRow(int y, zxing::ArrayRef<char> row,
                                  zxing::ErrorHandler& err_handler) const override;
     zxing::ArrayRef<char> getMatrix() const override;
@@ -42,8 +41,6 @@ public:
     bool isRotateSupported() const override;
     zxing::Ref<LuminanceSource> rotateCounterClockwise(
         zxing::ErrorHandler& err_handler) const override;
-
-    int getMaxSize() const { return matrix_ ? matrix_->size() : 0; }
 };
 }  // namespace wechat_qrcode
 }  // namespace cv
