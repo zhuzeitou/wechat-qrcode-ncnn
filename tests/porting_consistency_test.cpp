@@ -3,6 +3,7 @@
 #include "qr_test_fixtures.h"
 #include "opencv2/wechat_qrcode.hpp"
 
+#include "decodermgr.hpp"
 #include "detector/align.hpp"
 #include "imgsource.hpp"
 #include "scale/super_scale.hpp"
@@ -791,6 +792,78 @@ void test_imgsource_storage_and_crop() {
     }
 }
 
+// Exercise a source whose returned pixels live only as long as the returned handle.
+class MaterializedSource : public cv::wechat_qrcode::ImgSource {
+    int length_;
+
+public:
+    MaterializedSource(const unsigned char *pixels, int length)
+        : ImgSource(pixels, 40, 40), length_(length) {}
+
+    zxing::ArrayRef<char> getMatrix() const override {
+        if (length_ == 0) return zxing::ArrayRef<char>();
+        return zxing::ArrayRef<char>(ImgSource::getMatrix()->data(), length_);
+    }
+};
+
+void test_small_size_fallback_and_binarizer_immutability() {
+    using namespace cv::wechat_qrcode;
+    auto pixels = make_pattern(40, 40, Pattern::Checker);
+    for (int length : {0, 1599, 1600}) {
+        zxing::Ref<zxing::LuminanceSource> source(new MaterializedSource(pixels.data(), length));
+        zxing::AdaptiveThresholdMeanBinarizer adaptive(source);
+        zxing::ErrorHandler err;
+        auto bits = adaptive.getBlackMatrix(err);
+        if (length < 1600) {
+            CHECK(err.ErrCode() != 0 && bits.empty());
+            err.Reset();
+            CHECK(adaptive.getBlackRow(0, zxing::Ref<zxing::BitArray>(), err).empty());
+            CHECK(err.ErrCode() != 0);
+        } else {
+            CHECK(!err.ErrCode() && bits);
+            for (int i = 0; i < length; ++i) CHECK(bits->getPtr()[i] == (pixels[i] == 0));
+        }
+    }
+
+    const int sizes[][2] = {{20, 20}, {21, 21}, {24, 24}, {25, 25}, {29, 29}, {30, 30},
+                            {39, 39}, {40, 40}, {41, 41}, {24, 100}, {100, 24}, {39, 100}, {100, 39}};
+    for (const auto &[w, h] : sizes) {
+        auto input = make_pattern(w, h, Pattern::Checker);
+        auto source = ImgSource::create(input.data(), w, h);
+        BinarizerMgr manager;
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            auto bin = manager.Binarize(source);
+            zxing::ErrorHandler err;
+            auto bits = bin->getBlackMatrix(err);
+            CHECK(std::memcmp(source->getMatrix()->data(), input.data(), input.size()) == 0);
+            const int method = manager.GetCurBinarizer();
+            // The Gaussian kernel is only defined for widths >= 30; smaller windows
+            // still exercise source ownership, including the <25 histogram fallback.
+            if (method != BinarizerMgr::AdaptiveThreshold || w >= 30 || std::min(w, h) < 25) {
+                CHECK(!err.ErrCode() && bits && bits->getWidth() == w && bits->getHeight() == h);
+                if (method == BinarizerMgr::Hybrid || method == BinarizerMgr::AdaptiveThreshold) {
+                    for (int i = 0; i < w * h; ++i) CHECK(bits->getPtr()[i] == (input[i] == 0));
+                }
+            }
+            manager.SwitchBinarizer();
+        }
+    }
+
+    for (int side : {20, 29, 35, 39, 40}) {
+        GrayFrame frame(side, side, kQrV1Hello, 21);
+        DecoderMgr decoder;
+        std::vector<std::string> texts;
+        std::vector<std::vector<cv::Point2f>> points;
+        int status = decoder.decodeImage(gray_mat(frame.pixels, side, side), false, texts, points);
+        if (side == 20) {
+            CHECK(status == -1 && texts.empty() && points.empty());
+        } else {
+            CHECK(status == 0 && texts.size() == 1 && texts[0] == "HELLO");
+            CHECK(decoder.lastBinarizer() == BinarizerMgr::Hybrid);
+        }
+    }
+}
+
 }  // namespace
 
 int main() try {
@@ -801,6 +874,7 @@ int main() try {
     test_adaptive_threshold_small_kernels();
     test_colored_qr_grayscale_conversion();
     test_imgsource_storage_and_crop();
+    test_small_size_fallback_and_binarizer_immutability();
     std::cout << "All porting consistency tests passed.\n";
     return 0;
 } catch (const std::exception &e) {
