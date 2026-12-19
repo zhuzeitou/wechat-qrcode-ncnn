@@ -8,6 +8,8 @@
 #include "imgsource.hpp"
 #include "scale/super_scale.hpp"
 #include "zxing/common/binarizer/global_histogram_binarizer.hpp"
+#include "zxing/common/binarizer/fast_window_binarizer.hpp"
+#include "zxing/common/unicomblock.hpp"
 
 #include <algorithm>
 #include <array>
@@ -864,6 +866,204 @@ void test_small_size_fallback_and_binarizer_immutability() {
     }
 }
 
+void test_fast_window_and_inversion() {
+    using namespace cv::wechat_qrcode;
+
+    // --- FastWindowBinarizer: parity vs independent 6x6 integral reference ---
+    // Block (ai,aj) averages the window [top,bottom)x[left,right) recomputed by
+    // brute force; pixels outside the aw*6 x ah*6 block grid stay 0.
+    auto fast_window_ref = [](const std::vector<unsigned char> &src, int w, int h) {
+        constexpr int kBlock = 6;
+        const int r = static_cast<int>(std::min(w, h) * 0.13f / kBlock / 2 + 1);
+        std::vector<unsigned char> want(w * h, 0);
+        for (int ai = 0, ah = h / kBlock; ai < ah; ++ai) {
+            const int top = std::max(0, (ai - r + 1) * kBlock);
+            const int bottom = std::min(h, (ai + r) * kBlock);
+            for (int aj = 0, aw = w / kBlock; aj < aw; ++aj) {
+                const int left = std::max(0, (aj - r + 1) * kBlock);
+                const int right = std::min(w, (aj + r) * kBlock);
+                int sum = 0;
+                for (int y = top; y < bottom; ++y)
+                    for (int x = left; x < right; ++x) sum += src[y * w + x];
+                const int avg = sum / ((bottom - top) * (right - left));
+                for (int y = ai * kBlock; y < (ai + 1) * kBlock; ++y)
+                    for (int x = aj * kBlock; x < (aj + 1) * kBlock; ++x)
+                        want[y * w + x] = src[y * w + x] < avg;
+            }
+        }
+        return want;
+    };
+    const int sizes[][2] = {{37, 41}, {43, 59}, {100, 73}, {127, 129},
+                            {256, 256}, {20, 20}, {24, 100}, {100, 24}};
+    for (const auto &[w, h] : sizes) {
+        const auto check = [&](const std::vector<unsigned char> &pixels) {
+            auto source = ImgSource::create(pixels.data(), w, h);
+            zxing::FastWindowBinarizer bin(source);
+            zxing::ErrorHandler err;
+            CHECK(bin.getInvertedMatrix(err).empty());
+            const auto bits = bin.getBlackMatrix(err);
+            CHECK(!err.ErrCode() && bits && bits->getWidth() == w && bits->getHeight() == h);
+            const auto want = fast_window_ref(pixels, w, h);
+            const auto inverted = bin.getInvertedMatrix(err);
+            CHECK(!err.ErrCode() && inverted && inverted->getWidth() == w && inverted->getHeight() == h);
+            CHECK(bin.getInvertedMatrix(err)->getPtr() == inverted->getPtr());
+            zxing::BitMatrix copy(1, err);
+            copy.copyOf(bits, err);
+            CHECK(!err.ErrCode() && copy.getWidth() == w && copy.getHeight() == h);
+            copy.flipAll();
+            for (size_t i = 0; i < want.size(); ++i) {
+                CHECK(inverted->getPtr()[i] == !want[i]);
+                CHECK(copy.getPtr()[i] == !want[i]);
+            }
+            CHECK(std::memcmp(bits->getPtr(), want.data(), want.size()) == 0);
+            CHECK(std::memcmp(source->getMatrix()->data(), pixels.data(), pixels.size()) == 0);
+        };
+        check(std::vector<unsigned char>(w * h, 0));
+        check(std::vector<unsigned char>(w * h, 255));
+        check(make_pattern(w, h, Pattern::Checker));
+        check(make_pattern(w, h, Pattern::Noise));
+        check(GrayFrame(w, h, kQrV1Hello, 21).pixels);
+    }
+
+    // --- DecoderMgr end-to-end: black-on-white and inverted white-on-black V1/V2 ---
+    // Inverted cases decode through QRCodeReader's getInvertedMatrix fallback,
+    // with no SSD involvement (use_nn_detector=false).
+    auto decode_qr = [](const char *const *matrix, int dim, const char *expected, bool inverted) {
+        constexpr int side = 192;
+        GrayFrame frame(side, side, matrix, dim);
+        if (inverted)
+            for (auto &p : frame.pixels) p = static_cast<unsigned char>(255 - p);
+        DecoderMgr decoder;
+        std::vector<std::string> texts;
+        std::vector<std::vector<cv::Point2f>> points;
+        CHECK(decoder.decodeImage(gray_mat(frame.pixels, side, side), false, texts, points) == 0);
+        CHECK(texts.size() == 1 && texts[0] == expected && points.size() == 1);
+    };
+    decode_qr(kQrV1Hello, 21, "HELLO", false);
+    decode_qr(kQrV1Hello, 21, "HELLO", true);
+    decode_qr(kQrV2Test, 25, "ZZT-QRCODE-V2-TEST-001", false);
+    decode_qr(kQrV2Test, 25, "ZZT-QRCODE-V2-TEST-001", true);
+}
+
+zxing::Ref<zxing::BitMatrix> make_matrix(int w, int h, const std::vector<unsigned char> &bits) {
+    zxing::ErrorHandler err;
+    zxing::Ref<zxing::BitMatrix> m(new zxing::BitMatrix(w, h, err));
+    CHECK(!err.ErrCode() && bits.size() == static_cast<size_t>(w * h));
+    std::memcpy(m->getPtr(), bits.data(), bits.size());
+    return m;
+}
+
+void test_row_counters() {
+    auto check_row = [](zxing::BitMatrix &bm, int y, const std::vector<int> &counters,
+                        const std::vector<int> &offsets) {
+        CHECK(bm.getRowCounterOffsetEnd(y) == static_cast<int>(counters.size()));
+        const auto *rec = bm.getRowRecords(y);
+        const auto *off = bm.getRowRecordsOffset(y);
+        int sum = 0;
+        for (size_t i = 0; i < counters.size(); ++i) {
+            CHECK(rec[i] == counters[i] && off[i] == offsets[i]);
+            sum += counters[i];
+        }
+        CHECK(sum == bm.getWidth());
+        CHECK(bm.getRowFirstIsWhite(y) == (bm.get(0, y) == 0));
+        CHECK(bm.getRowLastIsWhite(y) == (bm.get(bm.getWidth() - 1, y) == 0));
+    };
+    {
+        // Rows: all-white, all-black, alternating 0/1, finder 1:1:3:1:1, alternating 1/0, all-white.
+        auto bm = make_matrix(7, 6, {0, 0, 0, 0, 0, 0, 0,  1, 1, 1, 1, 1, 1, 1,
+                                     0, 1, 0, 1, 0, 1, 0,  1, 0, 1, 1, 1, 0, 1,
+                                     1, 0, 1, 0, 1, 0, 1,  0, 0, 0, 0, 0, 0, 0});
+        bm->initRowCounters();
+        check_row(*bm, 3, {1, 1, 3, 1, 1}, {0, 1, 2, 5, 6});  // queried first: rows 0-2 still lazy
+        const auto *finder_rec = bm->getRowRecords(3);
+        check_row(*bm, 5, {7}, {0});
+        check_row(*bm, 0, {7}, {0});
+        check_row(*bm, 4, {1, 1, 1, 1, 1, 1, 1}, {0, 1, 2, 3, 4, 5, 6});
+        check_row(*bm, 1, {7}, {0});
+        check_row(*bm, 2, {1, 1, 1, 1, 1, 1, 1}, {0, 1, 2, 3, 4, 5, 6});
+        CHECK(bm->getRowRecords(3) == finder_rec);  // repeated query: cached, runs not recomputed
+        check_row(*bm, 3, {1, 1, 3, 1, 1}, {0, 1, 2, 5, 6});
+    }
+    {
+        auto bm = make_matrix(1, 3, {0, 1, 1});  // width=1 rows
+        bm->initRowCounters();
+        check_row(*bm, 0, {1}, {0});
+        check_row(*bm, 2, {1}, {0});
+        check_row(*bm, 1, {1}, {0});
+        CHECK(bm->getRowFirstIsWhite(0) && bm->getRowLastIsWhite(0));
+        CHECK(!bm->getRowFirstIsWhite(1) && !bm->getRowLastIsWhite(1));
+    }
+}
+
+void test_connected_components() {
+    auto check_comp = [](zxing::UnicomBlock &ub, int y, int x, int index, int size,
+                         int min_y, int min_x, int max_y, int max_x) {
+        CHECK(ub.GetUnicomBlockIndex(y, x) == index);
+        CHECK(ub.GetUnicomBlockSize(y, x) == size);  // historical pixel count + 1
+        int got_min_y = -1, got_min_x = -1, got_max_y = -1, got_max_x = -1;
+        CHECK(ub.GetMinPoint(y, x, got_min_y, got_min_x) == 0 && got_min_y == min_y && got_min_x == min_x);
+        CHECK(ub.GetMaxPoint(y, x, got_max_y, got_max_x) == 0 && got_max_y == max_y && got_max_x == max_x);
+    };
+    {
+        auto mat_a = make_matrix(5, 4, {1, 1, 0, 0, 1,  1, 0, 0, 0, 1,
+                                       0, 0, 1, 1, 0,  0, 0, 1, 0, 0});
+        auto mat_zero = make_matrix(5, 4, std::vector<unsigned char>(5 * 4, 0));
+        zxing::UnicomBlock ub(4, 5);
+        ub.Init();
+        for (int cycle = 0; cycle < 12; ++cycle) {  // >10 Reset cycles, alternating matrices
+            ub.Reset(cycle % 2 == 0 ? mat_a : mat_zero);
+            if (cycle % 2 == 0) {
+                check_comp(ub, 0, 0, 1, 4, 0, 0, 1, 1);
+                CHECK(ub.GetUnicomBlockIndex(1, 0) == 1 && ub.GetUnicomBlockSize(1, 0) == 4);
+                check_comp(ub, 0, 4, 2, 3, 0, 4, 1, 4);
+                check_comp(ub, 0, 2, 3, 10, 0, 0, 3, 3);
+                check_comp(ub, 2, 2, 4, 4, 2, 2, 3, 3);
+                check_comp(ub, 2, 4, 5, 4, 2, 3, 3, 4);
+            } else {
+                check_comp(ub, 2, 2, 1, 21, 0, 0, 3, 4);
+            }
+        }
+        ub.Reset(mat_a);
+        int lo_y = 0, lo_x = 0;
+        CHECK(ub.GetUnicomBlockIndex(4, 0) == 0 && ub.GetUnicomBlockIndex(0, 5) == 0);
+        CHECK(ub.GetUnicomBlockSize(4, 0) == 0 && ub.GetUnicomBlockSize(0, 5) == 0);
+        CHECK(ub.GetMinPoint(4, 0, lo_y, lo_x) == -1 && ub.GetMaxPoint(0, 5, lo_y, lo_x) == -1);
+    }
+    {
+        // 260x260 checkerboard: 67600 isolated components; the ushort index wraps past 65535.
+        std::vector<unsigned char> checker(260 * 260);
+        for (int y = 0; y < 260; ++y)
+            for (int x = 0; x < 260; ++x)
+                checker[y * 260 + x] = (x + y) & 1;
+        auto big = make_matrix(260, 260, checker);
+        zxing::UnicomBlock ub(260, 260);
+        ub.Init();
+        ub.Reset(big);
+        for (int y = 0; y < 260; ++y)
+            for (int x = 0; x < 260; ++x) {
+                const int n = y * 260 + x + 1;
+                CHECK(ub.GetUnicomBlockIndex(y, x) == static_cast<unsigned short>(n));
+            }
+        CHECK(ub.GetUnicomBlockSize(0, 0) == 2 && ub.GetUnicomBlockSize(259, 259) == 2);
+        int lo_y = -1, lo_x = -1, hi_y = -1, hi_x = -1;
+        CHECK(ub.GetMinPoint(259, 259, lo_y, lo_x) == 0 && lo_y == 259 && lo_x == 259);
+        CHECK(ub.GetMaxPoint(259, 259, hi_y, hi_x) == 0 && hi_y == 259 && hi_x == 259);
+        // Single 67600-pixel component: size caps at 0xFFFF.
+        auto ones = make_matrix(260, 260, std::vector<unsigned char>(260 * 260, 1));
+        ub.Reset(ones);
+        CHECK(ub.GetUnicomBlockIndex(0, 0) == 1);
+        CHECK(ub.GetUnicomBlockSize(0, 0) == 0xFFFF);
+        CHECK(ub.GetMinPoint(0, 0, lo_y, lo_x) == 0 && lo_y == 0 && lo_x == 0);
+        CHECK(ub.GetMaxPoint(0, 0, hi_y, hi_x) == 0 && hi_y == 259 && hi_x == 259);
+    }
+}
+
+void test_zxing_working_memory() {
+    test_fast_window_and_inversion();
+    test_row_counters();
+    test_connected_components();
+}
+
 }  // namespace
 
 int main() try {
@@ -875,6 +1075,7 @@ int main() try {
     test_colored_qr_grayscale_conversion();
     test_imgsource_storage_and_crop();
     test_small_size_fallback_and_binarizer_immutability();
+    test_zxing_working_memory();
     std::cout << "All porting consistency tests passed.\n";
     return 0;
 } catch (const std::exception &e) {
