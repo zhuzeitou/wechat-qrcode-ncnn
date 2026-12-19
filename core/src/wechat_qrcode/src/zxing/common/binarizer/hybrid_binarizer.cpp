@@ -20,29 +20,20 @@ const int BLOCK_SIZE_POWER = 3;
 const int BLOCK_SIZE = 1 << BLOCK_SIZE_POWER;  // ...0100...00
 const int BLOCK_SIZE_MASK = BLOCK_SIZE - 1;    // ...0011...11
 const int MINIMUM_DIMENSION = BLOCK_SIZE * 5;
-#ifdef USE_SET_INT
-const int BITS_PER_BYTE = 8;
-const int BITS_PER_WORD = BitMatrix::bitsPerWord;
-#endif
 }  // namespace
 
 HybridBinarizer::HybridBinarizer(Ref<LuminanceSource> source) : GlobalHistogramBinarizer(source) {
-    int subWidth = width >> BLOCK_SIZE_POWER;
-    if ((width & BLOCK_SIZE_MASK) != 0) {
-        subWidth++;
+    if (width < MINIMUM_DIMENSION || height < MINIMUM_DIMENSION) return;
+
+    gray_ = source->getMatrix();
+    if (!gray_ || static_cast<uint64_t>(gray_->size()) < static_cast<uint64_t>(width) * height) {
+        gray_ = ArrayRef<char>();
+        return;
     }
-    int subHeight = height >> BLOCK_SIZE_POWER;
-    if ((height & BLOCK_SIZE_MASK) != 0) {
-        subHeight++;
-    }
 
-    grayByte_ = source->getByteMatrix();
-
-    blocks_ = getBlockArray(subWidth * subHeight);
-
-    subWidth_ = subWidth;
-    subHeight_ = subHeight;
-
+    subWidth_ = (width + BLOCK_SIZE_MASK) >> BLOCK_SIZE_POWER;
+    subHeight_ = (height + BLOCK_SIZE_MASK) >> BLOCK_SIZE_POWER;
+    blocks_ = getBlockArray(subWidth_ * subHeight_);
     initBlocks();
     initBlockIntegral();
 }
@@ -61,8 +52,6 @@ int HybridBinarizer::initBlockIntegral() {
 
     int* integral = blockIntegral_->data();
 
-    // unsigned char* therow = grayByte_->getByteRow(0);
-
     // first row only
     int rs = 0;
 
@@ -79,7 +68,6 @@ int HybridBinarizer::initBlockIntegral() {
     int offsetIntegral = 0;
 
     for (int i = 0; i < subHeight_; ++i) {
-        // therow = grayByte_->getByteRow(i);
         offsetBlock = i * subWidth_;
         offsetIntegral = (i + 1) * blockIntegralWidth;
         rs = 0;
@@ -166,9 +154,8 @@ ArrayRef<int> HybridBinarizer::getBlackPoints() {
 }
 
 // Original code 20140606
-void HybridBinarizer::calculateThresholdForBlock(Ref<ByteMatrix>& _luminances, int subWidth,
+void HybridBinarizer::calculateThresholdForBlock(const unsigned char* luminances, int subWidth,
                                                  int subHeight, int SIZE_POWER,
-                                                 // ArrayRef<int> &blackPoints,
                                                  Ref<BitMatrix> const& matrix,
                                                  ErrorHandler& err_handler) {
     int block_size = 1 << SIZE_POWER;
@@ -205,82 +192,45 @@ void HybridBinarizer::calculateThresholdForBlock(Ref<ByteMatrix>& _luminances, i
                   blockIntegral[offset2] + blockIntegral[offset2 + blocksize];
 
             int average = sum / blockArea;
-            thresholdBlock(_luminances, xoffset, yoffset, average, matrix, err_handler);
+            thresholdBlock(luminances, xoffset, yoffset, average, matrix, err_handler);
             if (err_handler.ErrCode()) return;
         }
     }
 }
 
 #ifdef USE_SET_INT
-void HybridBinarizer::thresholdFourBlocks(Ref<ByteMatrix>& luminances, int xoffset, int yoffset,
-                                          int* thresholds, int stride,
-                                          Ref<BitMatrix> const& matrix) {
-    int setIntCircle = BITS_PER_WORD / BITS_PER_BYTE;
-    for (int y = 0; y < BLOCK_SIZE; y++) {
-        unsigned char* pTemp = luminances->getByteRow(yoffset + y);
-        pTemp = pTemp + xoffset;
-        unsigned int valueInt = 0;
-        int bitPosition = 0;
-        for (int k = 0; k < setIntCircle; k++) {
-            for (int x = 0; x < BLOCK_SIZE; x++) {
-                int pixel = *pTemp++;
-                if (pixel <= thresholds[k]) {
-                    // bitPosition=(3-k)*8+x;
-                    valueInt |= (unsigned int)1 << bitPosition;
-                }
-                bitPosition++;
-            }
-        }
-        matrix->setIntOneTime(xoffset, yoffset + y, valueInt);
+void HybridBinarizer::thresholdFourBlocks(const unsigned char* luminances, int xoffset, int yoffset,
+                                          const int* thresholds, Ref<BitMatrix> const& matrix,
+                                          ErrorHandler& err_handler) {
+    for (int k = 0; k < 4; ++k) {
+        thresholdBlock(luminances, xoffset + k * BLOCK_SIZE, yoffset, thresholds[k], matrix,
+                       err_handler);
+        if (err_handler.ErrCode()) return;
     }
-    return;
 }
 #endif
 
-// Applies a single threshold to a block of pixels
-void HybridBinarizer::thresholdBlock(Ref<ByteMatrix>& _luminances, int xoffset, int yoffset,
+void HybridBinarizer::thresholdBlock(const unsigned char* luminances, int xoffset, int yoffset,
                                      int threshold, Ref<BitMatrix> const& matrix,
                                      ErrorHandler& err_handler) {
-    int rowBitsSize = matrix->getRowBitsSize();
-    int rowSize = width;
-
-    int rowBitStep = rowBitsSize - BLOCK_SIZE;
-    int rowStep = rowSize - BLOCK_SIZE;
-
-    unsigned char* pTemp = _luminances->getByteRow(yoffset, err_handler);
-    if (err_handler.ErrCode()) return;
-    bool* bpTemp = matrix->getRowBoolPtr(yoffset);
-
-    pTemp += xoffset;
-    bpTemp += xoffset;
-
-    for (int y = 0; y < BLOCK_SIZE; y++) {
-        for (int x = 0; x < BLOCK_SIZE; x++) {
-            // comparison needs to be <= so that black == 0 pixels are black
-            // even if the threshold is 0.
-            *bpTemp++ = (*pTemp++ <= threshold) ? true : false;
-        }
-
-        pTemp += rowBitStep;
-        bpTemp += rowStep;
-    }
+    thresholdIrregularBlock(luminances, xoffset, yoffset, BLOCK_SIZE, BLOCK_SIZE, threshold,
+                            matrix, err_handler);
 }
 
-void HybridBinarizer::thresholdIrregularBlock(Ref<ByteMatrix>& _luminances, int xoffset,
+void HybridBinarizer::thresholdIrregularBlock(const unsigned char* luminances, int xoffset,
                                               int yoffset, int blockWidth, int blockHeight,
                                               int threshold, Ref<BitMatrix> const& matrix,
                                               ErrorHandler& err_handler) {
-    for (int y = 0; y < blockHeight; y++) {
-        unsigned char* pTemp = _luminances->getByteRow(yoffset + y, err_handler);
-        if (err_handler.ErrCode()) return;
-        pTemp = pTemp + xoffset;
-        for (int x = 0; x < blockWidth; x++) {
-            // comparison needs to be <= so that black == 0 pixels are black
-            // even if the threshold is 0.
-            int pixel = *pTemp++;
-            if (pixel <= threshold) {
-                matrix->set(xoffset + x, yoffset + y);
-            }
+    if (yoffset < 0 || yoffset > height - blockHeight || xoffset < 0 || xoffset > width - blockWidth) {
+        err_handler = IllegalArgumentErrorHandler("Block is outside the image.");
+        return;
+    }
+    auto* bits = matrix->getPtr();
+    for (int y = 0; y < blockHeight; ++y) {
+        const int offset = (yoffset + y) * width + xoffset;
+        for (int x = 0; x < blockWidth; ++x) {
+            // Black pixels must remain black even at a zero threshold.
+            bits[offset + x] = luminances[offset + x] <= threshold;
         }
     }
 }
@@ -300,11 +250,10 @@ inline int getBlackPointFromNeighbors(ArrayRef<BINARIZER_BLOCK> block, int subWi
 
 // Calculates a single black point for each block of pixels and saves it away.
 int HybridBinarizer::initBlocks() {
-    Ref<ByteMatrix>& _luminances = grayByte_;
     int subWidth = subWidth_;
     int subHeight = subHeight_;
 
-    unsigned char* bytes = _luminances->bytes;
+    const auto* bytes = reinterpret_cast<const unsigned char*>(gray_->data());
 
     const int minDynamicRange = 24;
 
@@ -322,7 +271,6 @@ int HybridBinarizer::initBlocks() {
             for (int yy = 0, offset = yoffset * width + xoffset; yy < BLOCK_SIZE;
                  yy++, offset += width) {
                 for (int xx = 0; xx < BLOCK_SIZE; xx++) {
-                    // int pixel = luminances->bytes[offset + xx] & 0xFF;
                     int pixel = bytes[offset + xx];
                     sum += pixel;
 
@@ -399,10 +347,15 @@ int HybridBinarizer::getBlockThreshold(int x, int y, int subWidth, int sum, int 
 
 int HybridBinarizer::binarizeByBlock(ErrorHandler& err_handler) {
     if (width >= MINIMUM_DIMENSION && height >= MINIMUM_DIMENSION) {
+        if (!gray_) {
+            err_handler = IllegalArgumentErrorHandler("Incomplete grayscale matrix.");
+            return -1;
+        }
         Ref<BitMatrix> newMatrix(new BitMatrix(width, height, err_handler));
         if (err_handler.ErrCode()) return -1;
 
-        calculateThresholdForBlock(grayByte_, subWidth_, subHeight_, BLOCK_SIZE_POWER, newMatrix,
+        const auto* bytes = reinterpret_cast<const unsigned char*>(gray_->data());
+        calculateThresholdForBlock(bytes, subWidth_, subHeight_, BLOCK_SIZE_POWER, newMatrix,
                                    err_handler);
         if (err_handler.ErrCode()) return -1;
 

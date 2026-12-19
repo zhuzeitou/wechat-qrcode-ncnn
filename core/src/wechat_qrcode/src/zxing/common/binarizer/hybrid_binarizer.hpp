@@ -15,7 +15,6 @@
 #include "../../errorhandler.hpp"
 #include "../bitarray.hpp"
 #include "../bitmatrix.hpp"
-#include "../bytematrix.hpp"
 #include "global_histogram_binarizer.hpp"
 
 #include <vector>
@@ -25,8 +24,7 @@ namespace zxing {
 
 class HybridBinarizer : public GlobalHistogramBinarizer {
 private:
-    Ref<ByteMatrix> grayByte_;
-    // ArrayRef<int> integral_;
+    ArrayRef<char> gray_;
     ArrayRef<int> blockIntegral_;
     ArrayRef<BINARIZER_BLOCK> blocks_;
 
@@ -58,21 +56,20 @@ private:
                           int minDynamicRange, int SIZE_POWER);
 
 
-    void calculateThresholdForBlock(Ref<ByteMatrix>& luminances, int subWidth, int subHeight,
+    void calculateThresholdForBlock(const unsigned char* luminances, int subWidth, int subHeight,
                                     int SIZE_POWER, Ref<BitMatrix> const& matrix,
                                     ErrorHandler& err_handler);
 
-
-    void thresholdBlock(Ref<ByteMatrix>& luminances, int xoffset, int yoffset, int threshold,
+    void thresholdBlock(const unsigned char* luminances, int xoffset, int yoffset, int threshold,
                         Ref<BitMatrix> const& matrix, ErrorHandler& err_handler);
 
-    void thresholdIrregularBlock(Ref<ByteMatrix>& luminances, int xoffset, int yoffset,
+    void thresholdIrregularBlock(const unsigned char* luminances, int xoffset, int yoffset,
                                  int blockWidth, int blockHeight, int threshold,
                                  Ref<BitMatrix> const& matrix, ErrorHandler& err_handler);
 
 #ifdef USE_SET_INT
-    void thresholdFourBlocks(Ref<ByteMatrix>& luminances, int xoffset, int yoffset, int* thresholds,
-                             int stride, Ref<BitMatrix> const& matrix);
+    void thresholdFourBlocks(const unsigned char* luminances, int xoffset, int yoffset,
+                             const int* thresholds, Ref<BitMatrix> const& matrix, ErrorHandler& err_handler);
 #endif
 
     // Add for binarize image when call getBlackMatrix
