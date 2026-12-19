@@ -18,63 +18,56 @@ void UnicomBlock::Init() {
     if (m_bInit) return;
     const size_t pixels = static_cast<size_t>(m_iHeight) * m_iWidth;
     m_vcIndex.resize(pixels);
-    // Only the index needs a sentinel. BFS writes every queued position
-    // and its component metadata before any query can read them.
-    m_vcCount.reset(new unsigned int[pixels]);
-    m_vcMinPnt.reset(new int[pixels]);
-    m_vcMaxPnt.reset(new int[pixels]);
+    // Only the index needs a sentinel. BFS writes each position before dequeue.
     m_vcQueue.reset(new int[pixels]);
     m_bInit = true;
 }
 
 void UnicomBlock::Reset(Ref<BitMatrix> poImage) {
     m_poImage = poImage;
-    if (m_iNowIdx != 0) std::fill(m_vcIndex.begin(), m_vcIndex.end(), 0u);
-    m_iNowIdx = 0;
+    if (componentCount_ != 0) std::fill(m_vcIndex.begin(), m_vcIndex.end(), 0u);
+    componentCount_ = 0;
+}
+
+unsigned int UnicomBlock::componentIndex(int y, int x) {
+    const int pos = y * m_iWidth + x;
+    if (!m_vcIndex[pos]) Bfs(y, x);
+    return m_vcIndex[pos];
 }
 
 unsigned short UnicomBlock::GetUnicomBlockIndex(int y, int x) {
     if (y >= m_iHeight || x >= m_iWidth) return 0;
-    if (m_vcIndex[y * m_iWidth + x]) return m_vcIndex[y * m_iWidth + x];
-    Bfs(y, x);
-    return m_vcIndex[y * m_iWidth + x];
+    // Preserve the reader's 16-bit IDs, but never truncate a metadata lookup.
+    return static_cast<unsigned short>(componentIndex(y, x));
 }
 
 int UnicomBlock::GetUnicomBlockSize(int y, int x) {
     if (y >= m_iHeight || x >= m_iWidth) return 0;
-    if (m_vcIndex[y * m_iWidth + x]) return m_vcCount[y * m_iWidth + x];
-    Bfs(y, x);
-    return m_vcCount[y * m_iWidth + x];
+    return component(componentIndex(y, x)).count;
 }
 
 int UnicomBlock::GetMinPoint(int y, int x, int &iMinY, int &iMinX) {
     if (y >= m_iHeight || x >= m_iWidth) return -1;
-    if (m_vcIndex[y * m_iWidth + x]) {
-        iMinY = m_vcMinPnt[y * m_iWidth + x] >> 16;
-        iMinX = m_vcMinPnt[y * m_iWidth + x] & (0xFFFF);
-        return 0;
-    }
-    Bfs(y, x);
-    iMinY = m_vcMinPnt[y * m_iWidth + x] >> 16;
-    iMinX = m_vcMinPnt[y * m_iWidth + x] & (0xFFFF);
+    const int point = component(componentIndex(y, x)).minPoint;
+    iMinY = point >> 16;
+    iMinX = point & 0xFFFF;
     return 0;
 }
 
 int UnicomBlock::GetMaxPoint(int y, int x, int &iMaxY, int &iMaxX) {
     if (y >= m_iHeight || x >= m_iWidth) return -1;
-    if (m_vcIndex[y * m_iWidth + x]) {
-        iMaxY = m_vcMaxPnt[y * m_iWidth + x] >> 16;
-        iMaxX = m_vcMaxPnt[y * m_iWidth + x] & (0xFFFF);
-        return 0;
-    }
-    Bfs(y, x);
-    iMaxY = m_vcMaxPnt[y * m_iWidth + x] >> 16;
-    iMaxX = m_vcMaxPnt[y * m_iWidth + x] & (0xFFFF);
+    const int point = component(componentIndex(y, x)).maxPoint;
+    iMaxY = point >> 16;
+    iMaxX = point & 0xFFFF;
     return 0;
 }
 
 void UnicomBlock::Bfs(int y, int x) {
-    m_iNowIdx++;
+    if (componentCount_ == pages_.size() * kPageSize) {
+        const auto count = std::min(kPageSize, m_vcIndex.size() - componentCount_);
+        pages_.push_back(std::unique_ptr<ComponentInfo[]>(new ComponentInfo[count]));
+    }
+    const unsigned int index = ++componentCount_;
 
     int iFront = 0;
     int iTail = 0;
@@ -85,7 +78,7 @@ void UnicomBlock::Bfs(int y, int x) {
 
     const bool bValue = (m_poImage->get(x, y) != (unsigned char)0);
 
-    m_vcIndex[y * m_iWidth + x] = m_iNowIdx;
+    m_vcIndex[y * m_iWidth + x] = index;
     m_vcQueue[iTail++] = y << 16 | x;
 
     while (iFront < iTail) {
@@ -109,7 +102,7 @@ void UnicomBlock::Bfs(int y, int x) {
                     bValue != (m_poImage->get(iNextX, iNextY) != (unsigned char)0))
                     continue;
 
-                m_vcIndex[iPosition] = m_iNowIdx;
+                m_vcIndex[iPosition] = index;
                 m_vcQueue[iTail++] = iNextY << 16 | iNextX;
             }
         }
@@ -119,12 +112,6 @@ void UnicomBlock::Bfs(int y, int x) {
 
     const int iMinCombine = iMinY << 16 | iMinX;
     const int iMaxCombine = iMaxY << 16 | iMaxX;
-    for (int i = 0; i < iTail; ++i) {
-        const int iPosition = (m_vcQueue[i] >> 16) * m_iWidth + (m_vcQueue[i] & (0xFFFF));
-
-        m_vcCount[iPosition] = iCount;
-        m_vcMinPnt[iPosition] = iMinCombine;
-        m_vcMaxPnt[iPosition] = iMaxCombine;
-    }
+    component(index) = {iCount, iMinCombine, iMaxCombine};
 }
 }  // namespace zxing
