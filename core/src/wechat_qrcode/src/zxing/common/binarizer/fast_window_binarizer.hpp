@@ -8,8 +8,8 @@
 // Modified from ZXing. Copyright ZXing authors.
 // Licensed under the Apache License, Version 2.0 (the "License").
 
-#ifndef __ZXING_COMMON_DETECTOR_RESULT_HPP__
-#define __ZXING_COMMON_DETECTOR_RESULT_HPP__
+#ifndef __ZXING_COMMON_FAST_WINDOW_BINARIZER_HPP__
+#define __ZXING_COMMON_FAST_WINDOW_BINARIZER_HPP__
 
 #include "../../binarizer.hpp"
 #include "../../errorhandler.hpp"
@@ -53,4 +53,4 @@ private:
 
 }  // namespace zxing
 
-#endif  // __ZXING_COMMON_DETECTOR_RESULT_HPP__
+#endif  // __ZXING_COMMON_FAST_WINDOW_BINARIZER_HPP__
