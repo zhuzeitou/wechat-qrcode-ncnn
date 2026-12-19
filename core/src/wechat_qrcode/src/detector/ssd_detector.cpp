@@ -52,13 +52,17 @@ void buildAxis(CubicTaps* taps, int src, int dst) {
 struct SsdBicubicWorkspace {
     int src_w = 0, src_h = 0, dst_w = 0, dst_h = 0;
     std::unique_ptr<CubicTaps[]> taps;
+    std::unique_ptr<float[]> rows;
 
     void prepare(int sw, int sh, int dw, int dh) {
         if (sw == src_w && sh == src_h && dw == dst_w && dh == dst_h) return;
 
         // Allocate before replacing a valid plan. Only geometry survives a frame.
-        if (dw != dst_w || dh != dst_h)
-            taps.reset(new CubicTaps[static_cast<size_t>(dw) + dh]);
+        if (dw != dst_w || dh != dst_h) {
+            std::unique_ptr<CubicTaps[]> next(new CubicTaps[static_cast<size_t>(dw) + dh]);
+            if (dw != dst_w) rows.reset(new float[static_cast<size_t>(dw) * 4]);
+            taps.swap(next);
+        }
         buildAxis(taps.get(), sw, dw);
         buildAxis(taps.get() + dw, sh, dh);
         src_w = sw;
@@ -80,7 +84,8 @@ class ScopedSsdWorkspace {
 public:
     ScopedSsdWorkspace(int dw, int dh)
         : cached_(!g_ssd_workspace_in_use &&
-                  static_cast<size_t>(dw) + dh <= kMaxBicubicWorkspaceBytes / sizeof(CubicTaps)) {
+                  (static_cast<uint64_t>(dw) + dh) * sizeof(CubicTaps) +
+                          static_cast<uint64_t>(dw) * 4 * sizeof(float) <= kMaxBicubicWorkspaceBytes) {
         if (cached_) g_ssd_workspace_in_use = true;
     }
     ~ScopedSsdWorkspace() {
@@ -118,7 +123,8 @@ ncnn::Mat resizeBicubicGrayU8ToF32(const unsigned char* src,
     workspace.prepare(src_w, src_h, dst_w, dst_h);
     const auto* horizontal = workspace.taps.get();
     const auto* vertical = horizontal + dst_w;
-    std::vector<float> row_cache(static_cast<size_t>(dst_w) * 4);
+    auto* row_cache = workspace.rows.get();
+    // Reuse storage only: no row is valid until populated from this frame.
     int cached_sy[4] = {-1, -1, -1, -1};
 
     for (int dy = 0; dy < dst_h; ++dy) {
@@ -150,7 +156,7 @@ ncnn::Mat resizeBicubicGrayU8ToF32(const unsigned char* src,
                 const unsigned char* src_row =
                     src + static_cast<size_t>(sy_taps[t]) * static_cast<size_t>(src_w);
                 float* cache_row =
-                    row_cache.data() + static_cast<size_t>(slot) * static_cast<size_t>(dst_w);
+                    row_cache + static_cast<size_t>(slot) * static_cast<size_t>(dst_w);
                 for (int dx = 0; dx < dst_w; ++dx) {
                     const auto* xidx = horizontal[dx].index;
                     const auto* alpha = horizontal[dx].weight;
@@ -161,7 +167,7 @@ ncnn::Mat resizeBicubicGrayU8ToF32(const unsigned char* src,
                 }
                 cached_sy[slot] = sy_taps[t];
             }
-            tap_ptrs[t] = row_cache.data() + static_cast<size_t>(slot) * static_cast<size_t>(dst_w);
+            tap_ptrs[t] = row_cache + static_cast<size_t>(slot) * static_cast<size_t>(dst_w);
         }
 
         float* dst_row = dst.row(dy);
