@@ -18,33 +18,20 @@ namespace wechat_qrcode {
 class ImgSource : public zxing::LuminanceSource {
 private:
     typedef LuminanceSource Super;
-    zxing::ArrayRef<char> _matrix;
-    unsigned char* rgbs;
-    unsigned char* luminances;
-    int dataWidth;
-    int dataHeight;
-    int left;
-    int top;
-    void makeGray();
-    void makeGrayReset();
-
-    void arrayCopy(unsigned char* src, int inputOffset, char* dst, int outputOffset,
-                   int length) const;
-
-
-    ~ImgSource();
+    zxing::ArrayRef<char> matrix_;
 
 public:
-    ImgSource(unsigned char* pixels, int width, int height);
-    ImgSource(unsigned char* pixels, int width, int height, int left, int top, int cropWidth,
+    ImgSource(const unsigned char* pixels, int width, int height);
+    ImgSource(const unsigned char* pixels, int width, int height, int left, int top, int cropWidth,
               int cropHeight, zxing::ErrorHandler& err_handler);
 
-    static zxing::Ref<ImgSource> create(unsigned char* pixels, int width, int height);
-    static zxing::Ref<ImgSource> create(unsigned char* pixels, int width, int height, int left,
-                                        int top, int cropWidth, int cropHeight, zxing::ErrorHandler& err_handler);
-    void reset(unsigned char* pixels, int width, int height);
+    static zxing::Ref<ImgSource> create(const unsigned char* pixels, int width, int height);
+    static zxing::Ref<ImgSource> create(const unsigned char* pixels, int width, int height, int left,
+                                        int top, int cropWidth, int cropHeight,
+                                        zxing::ErrorHandler& err_handler);
+    void reset(const unsigned char* pixels, int width, int height);
     zxing::ArrayRef<char> getRow(int y, zxing::ArrayRef<char> row,
-                                    zxing::ErrorHandler& err_handler) const override;
+                                 zxing::ErrorHandler& err_handler) const override;
     zxing::ArrayRef<char> getMatrix() const override;
     zxing::Ref<zxing::ByteMatrix> getByteMatrix() const override;
 
@@ -56,7 +43,7 @@ public:
     zxing::Ref<LuminanceSource> rotateCounterClockwise(
         zxing::ErrorHandler& err_handler) const override;
 
-    int getMaxSize() { return dataHeight * dataWidth; }
+    int getMaxSize() const { return matrix_ ? matrix_->size() : 0; }
 };
 }  // namespace wechat_qrcode
 }  // namespace cv

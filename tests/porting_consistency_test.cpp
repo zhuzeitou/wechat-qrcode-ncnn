@@ -4,12 +4,17 @@
 #include "opencv2/wechat_qrcode.hpp"
 
 #include "detector/align.hpp"
+#include "imgsource.hpp"
 #include "scale/super_scale.hpp"
+#include "zxing/common/binarizer/global_histogram_binarizer.hpp"
 
 #include <algorithm>
+#include <array>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -658,6 +663,134 @@ void test_colored_qr_grayscale_conversion() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 7. ImgSource compact storage, crops, and snapshot independence
+// ---------------------------------------------------------------------------
+
+void test_imgsource_storage_and_crop() {
+    using ImgSource = cv::wechat_qrcode::ImgSource;
+    const char kData[] = "ABCDEFGH" "IJKLMNOP" "QRSTUVWX" "YZabcdef" "ghijklmn";
+    const auto *letters = reinterpret_cast<const unsigned char *>(kData);
+    constexpr int kW = 8, kH = 5;
+    const std::initializer_list<const char *> kRows = {"ABCDEFGH", "IJKLMNOP", "QRSTUVWX", "YZabcdef", "ghijklmn"};
+    const auto check_rows = [](const zxing::LuminanceSource &s, std::initializer_list<const char *> rows) {
+        const int w = s.getWidth(), h = s.getHeight();
+        CHECK(h == static_cast<int>(rows.size()));
+        const auto matrix = s.getMatrix();
+        CHECK(matrix && matrix->size() == w * h);
+        const auto bytes = s.getByteMatrix();
+        CHECK(!bytes.empty() && bytes->getWidth() == w && bytes->getHeight() == h);
+        zxing::ErrorHandler err;
+        int y = 0;
+        for (const char *row : rows) {
+            CHECK(std::strlen(row) == static_cast<size_t>(w));
+            CHECK(std::memcmp(matrix->data() + y * w, row, static_cast<size_t>(w)) == 0);
+            CHECK(std::memcmp(bytes->bytes + y * w, row, static_cast<size_t>(w)) == 0);
+            const auto got = s.getRow(y, zxing::ArrayRef<char>(), err);
+            CHECK(got && got->size() == w && std::memcmp(got->data(), row, static_cast<size_t>(w)) == 0);
+            ++y;
+        }
+    };
+
+    auto src = ImgSource::create(letters, kW, kH);
+    CHECK(src != nullptr);
+    check_rows(*src, kRows);
+
+    zxing::ErrorHandler err;
+    for (int size : {0, kW - 1}) {
+        auto row = src->getRow(1, zxing::ArrayRef<char>(size), err);
+        CHECK(!err.ErrCode() && row && row->size() == kW && std::memcmp(row->data(), "IJKLMNOP", kW) == 0);
+    }
+    zxing::ArrayRef<char> big(kW + 3);
+    for (int i = 0; i < big->size(); ++i) big[i] = '?';
+    const auto wide = src->getRow(2, big, err);
+    CHECK(wide && wide->data() == big->data() && std::memcmp(wide->data(), "QRSTUVWX", kW) == 0);
+    CHECK(big[kW] == '?' && big[kW + 2] == '?');  // Oversized scratch tail untouched.
+    for (int bad_y : {-1, kH}) {
+        zxing::ErrorHandler row_err;
+        CHECK(!src->getRow(bad_y, zxing::ArrayRef<char>(), row_err));
+        CHECK(row_err.ErrCode() != 0);
+    }
+    {  // operator std::string(): luminance bands map to '#', '+', '.', ' '.
+        const unsigned char px[] = {0, 64, 128, 255, 255, 128, 64, 0};
+        const auto s = ImgSource::create(px, 4, 2);
+        const zxing::LuminanceSource &base = *s;
+        CHECK(static_cast<std::string>(base) == "#+. \n .+#\n");
+    }
+
+    CHECK(src->isCropSupported());
+    const auto parent = src->crop(2, 1, 4, 3, err);
+    CHECK(!parent.empty());
+    check_rows(*parent, {"KLMN", "STUV", "abcd"});
+    const auto nested = parent->crop(1, 1, 2, 2, err);
+    CHECK(!nested.empty());
+    check_rows(*nested, {"TU", "bc"});
+    const auto full_width = src->crop(0, 2, kW, 2, err);
+    CHECK(!full_width.empty());
+    check_rows(*full_width, {"QRSTUVWX", "YZabcdef"});
+    {  // Outside parent (3+2 > 4) but inside original (2+3+2 <= 8): must fail.
+        zxing::ErrorHandler nerr;
+        CHECK(parent->crop(3, 0, 2, 1, nerr).empty());
+        CHECK(nerr.ErrCode() != 0);
+    }
+    for (const auto &bad : std::initializer_list<std::array<int, 4>>{
+             {-1, 0, 1, 1}, {0, -1, 1, 1}, {0, 0, 0, 1}, {0, 0, 1, 0}, {0, 0, -2, 1},
+             {7, 0, 2, 1}, {0, 4, 1, 2}, {INT_MAX, 0, 1, 1}, {0, 0, INT_MAX, 1}, {1, 0, INT_MAX, INT_MAX}}) {
+        zxing::ErrorHandler berr;
+        CHECK(src->crop(bad[0], bad[1], bad[2], bad[3], berr).empty());
+        CHECK(berr.ErrCode() != 0);
+    }
+
+    {  // Invalid direct construction: non-null object, 0x0, empty matrix/ByteMatrix.
+        ImgSource bad(nullptr, 4, 4);
+        CHECK(bad.getWidth() == 0 && bad.getHeight() == 0 && !bad.getMatrix() && bad.getByteMatrix().empty());
+        ImgSource overflow(letters, INT_MAX, 2);  // Overflow-safe area check.
+        CHECK(overflow.getWidth() == 0 && overflow.getHeight() == 0 && !overflow.getMatrix());
+        zxing::ErrorHandler berr;
+        ImgSource bad_crop(letters, kW, kH, 6, 0, 3, 1, berr);
+        CHECK(bad_crop.getWidth() == 0 && bad_crop.getHeight() == 0 && !bad_crop.getMatrix());
+        CHECK(bad_crop.getByteMatrix().empty());
+        CHECK(berr.ErrCode() != 0);
+    }
+
+    {  // Caller mutation after construction must not leak into the snapshot.
+        unsigned char buf[kW * kH];
+        std::memcpy(buf, letters, sizeof(buf));
+        auto owned = ImgSource::create(buf, kW, kH);
+        std::memset(buf, 'z', sizeof(buf));
+        check_rows(*owned, kRows);
+    }
+    zxing::Ref<zxing::LuminanceSource> orphan;
+    {
+        std::vector<unsigned char> tmp(letters, letters + kW * kH);
+        auto owned = ImgSource::create(tmp.data(), kW, kH);
+        orphan = owned->crop(2, 1, 4, 3, err);
+    }  // Caller buffer and parent destroyed; compact copies must stay valid.
+    CHECK(!orphan.empty());
+    check_rows(*orphan, {"KLMN", "STUV", "abcd"});
+
+    // A caller passing the whole matrix as scratch must not overwrite the first row.
+    auto aliased = src->getRow(1, src->getMatrix(), err);
+    CHECK(aliased && std::memcmp(aliased->data(), "IJKLMNOP", kW) == 0);
+    check_rows(*src, kRows);
+
+    CHECK(!src->isRotateSupported());
+    zxing::ErrorHandler rerr;
+    CHECK(src->rotateCounterClockwise(rerr).empty() && rerr.ErrCode() != 0);
+    {  // 32x32 bimodal image through GlobalHistogramBinarizer (getRow-driven).
+        std::vector<unsigned char> bimodal(32 * 32);
+        for (int i = 0; i < 32 * 32; ++i) bimodal[i] = (i % 32 < 16) ? 0 : 255;
+        auto s = ImgSource::create(bimodal.data(), 32, 32);
+        zxing::GlobalHistogramBinarizer binarizer(s);
+        zxing::ErrorHandler berr;
+        const auto black = binarizer.getBlackMatrix(berr);
+        CHECK(!black.empty() && berr.ErrCode() == 0);
+        CHECK(black->getWidth() == 32 && black->getHeight() == 32);
+        for (int y = 0; y < 32; ++y)
+            for (int x = 0; x < 32; ++x) CHECK(black->get(x, y) == (x < 16 ? 1 : 0));
+    }
+}
+
 }  // namespace
 
 int main() try {
@@ -667,6 +800,7 @@ int main() try {
     test_superscale_sr_boundary_and_bicubic_fallback();
     test_adaptive_threshold_small_kernels();
     test_colored_qr_grayscale_conversion();
+    test_imgsource_storage_and_crop();
     std::cout << "All porting consistency tests passed.\n";
     return 0;
 } catch (const std::exception &e) {

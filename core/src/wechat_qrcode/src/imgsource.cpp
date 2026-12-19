@@ -10,6 +10,9 @@
 #include "precomp.hpp"
 #include "imgsource.hpp"
 
+#include <climits>
+#include <cstring>
+
 using zxing::ArrayRef;
 using zxing::ByteMatrix;
 using zxing::ErrorHandler;
@@ -18,171 +21,112 @@ using zxing::Ref;
 namespace cv {
 namespace wechat_qrcode {
 
-// Initialize the ImgSource
-ImgSource::ImgSource(unsigned char* pixels, int width, int height)
-    : Super(width, height) {
-    luminances = new unsigned char[width * height];
-    memset(luminances, 0, width * height);
+namespace {
+bool validImage(const unsigned char* pixels, int width, int height) {
+    return pixels && width > 0 && height > 0 && width <= INT_MAX / height;
+}
+}  // namespace
 
-    rgbs = pixels;
+ImgSource::ImgSource(const unsigned char* pixels, int width, int height) : Super(0, 0) {
+    if (!validImage(pixels, width, height)) return;
 
-    dataWidth = width;
-    dataHeight = height;
-    left = 0;
-    top = 0;
-
-    // Make gray luminances first
-    makeGray();
+    const auto* src = reinterpret_cast<const char*>(pixels);
+    matrix_ = new zxing::Array<char>(src, src + width * height);
+    setWidth(width);
+    setHeight(height);
 }
 
-// Added for crop function
-ImgSource::ImgSource(unsigned char* pixels, int width, int height, int left_, int top_,
-                     int cropWidth, int cropHeight,
-                     ErrorHandler& err_handler)
-    : Super(cropWidth, cropHeight) {
-    rgbs = pixels;
-
-    dataWidth = width;
-    dataHeight = height;
-    left = left_;
-    top = top_;
-
-    // super(width, height);
-    if ((left_ + cropWidth) > dataWidth || (top_ + cropHeight) > dataHeight || top_ < 0 ||
-        left_ < 0) {
+ImgSource::ImgSource(const unsigned char* pixels, int width, int height, int left, int top,
+                     int cropWidth, int cropHeight, ErrorHandler& err_handler)
+    : Super(0, 0) {
+    if (!validImage(pixels, width, height) || left < 0 || top < 0 || cropWidth <= 0 ||
+        cropHeight <= 0 || cropWidth > width - left || cropHeight > height - top) {
         err_handler =
             zxing::IllegalArgumentErrorHandler("Crop rectangle does not fit within image data.");
         return;
     }
 
-    luminances = new unsigned char[width * height];
-
-    // Make gray luminances first
-    makeGray();
-}
-
-ImgSource::~ImgSource() {
-    if (luminances != NULL) {
-        delete[] luminances;
+    const auto* start = reinterpret_cast<const char*>(pixels) + top * width + left;
+    const int area = cropWidth * cropHeight;
+    if (cropWidth == width) {
+        matrix_ = new zxing::Array<char>(start, start + area);
+    } else {
+        matrix_ = new zxing::Array<char>();
+        auto& values = matrix_->values();
+        values.reserve(area);
+        for (int y = 0; y < cropHeight; ++y) {
+            const char* row = start + y * width;
+            values.insert(values.end(), row, row + cropWidth);
+        }
     }
+    setWidth(cropWidth);
+    setHeight(cropHeight);
 }
 
-Ref<ImgSource> ImgSource::create(unsigned char* pixels, int width, int height) {
+Ref<ImgSource> ImgSource::create(const unsigned char* pixels, int width, int height) {
     return Ref<ImgSource>(new ImgSource(pixels, width, height));
 }
 
-Ref<ImgSource> ImgSource::create(unsigned char* pixels, int width, int height, int left, int top,
-                                 int cropWidth, int cropHeight,
-                                 zxing::ErrorHandler& err_handler) {
-    return Ref<ImgSource>(new ImgSource(pixels, width, height, left, top, cropWidth, cropHeight, err_handler));
+Ref<ImgSource> ImgSource::create(const unsigned char* pixels, int width, int height, int left,
+                                 int top, int cropWidth, int cropHeight, ErrorHandler& err_handler) {
+    return Ref<ImgSource>(
+        new ImgSource(pixels, width, height, left, top, cropWidth, cropHeight, err_handler));
 }
 
-void ImgSource::reset(unsigned char* pixels, int width, int height) {
-    rgbs = pixels;
-    left = 0;
-    top = 0;
-
+void ImgSource::reset(const unsigned char* pixels, int width, int height) {
+    if (!validImage(pixels, width, height)) {
+        matrix_ = ArrayRef<char>();
+        setWidth(0);
+        setHeight(0);
+        return;
+    }
+    const auto* src = reinterpret_cast<const char*>(pixels);
+    if (matrix_) {
+        matrix_->values().assign(src, src + width * height);
+    } else {
+        matrix_ = new zxing::Array<char>(src, src + width * height);
+    }
     setWidth(width);
     setHeight(height);
-    dataWidth = width;
-    dataHeight = height;
-    makeGrayReset();
 }
 
-ArrayRef<char> ImgSource::getRow(int y, zxing::ArrayRef<char> row,
-                                 zxing::ErrorHandler& err_handler) const {
-    if (y < 0 || y >= getHeight()) {
+ArrayRef<char> ImgSource::getRow(int y, ArrayRef<char> row, ErrorHandler& err_handler) const {
+    if (!matrix_ || y < 0 || y >= getHeight()) {
         err_handler = zxing::IllegalArgumentErrorHandler("Requested row is outside the image");
         return ArrayRef<char>();
     }
 
-    int width = getWidth();
-    if (row->data() == NULL || row->empty() || row->size() < width) {
-        row = zxing::ArrayRef<char>(width);
+    const int width = getWidth();
+    const char* src = matrix_->data() + y * width;
+    if (!row || row->size() < width || row.array_ == matrix_.array_) {
+        return ArrayRef<char>(new zxing::Array<char>(src, src + width));
     }
-    int offset = (y + top) * dataWidth + left;
-
-    char* rowPtr = &row[0];
-    arrayCopy(luminances, offset, rowPtr, 0, width);
-
+    std::memcpy(row->data(), src, width);
     return row;
 }
 
-/** This is a more efficient implementation. */
-ArrayRef<char> ImgSource::getMatrix() const {
-    int width = getWidth();
-    int height = getHeight();
-
-    int area = width * height;
-
-    // If the caller asks for the entire underlying image, save the copy and
-    // give them the original data. The docs specifically warn that
-    // result.length must be ignored.
-    if (width == dataWidth && height == dataHeight) {
-        return _matrix;
-    }
-
-    zxing::ArrayRef<char> newMatrix = zxing::ArrayRef<char>(area);
-
-    int inputOffset = top * dataWidth + left;
-
-    // If the width matches the full width of the underlying data, perform a
-    // single copy.
-    if (width == dataWidth) {
-        arrayCopy(luminances, inputOffset, &newMatrix[0], 0, area);
-        return newMatrix;
-    }
-
-    // Otherwise copy one cropped row at a time.
-    for (int y = 0; y < height; y++) {
-        int outputOffset = y * width;
-        arrayCopy(luminances, inputOffset, &newMatrix[0], outputOffset, width);
-        inputOffset += dataWidth;
-    }
-    return newMatrix;
-}
-
-
-void ImgSource::makeGray() {
-    int area = dataWidth * dataHeight;
-    _matrix = zxing::ArrayRef<char>(area);
-    arrayCopy(rgbs, 0, &_matrix[0], 0, area);
-}
-
-void ImgSource::makeGrayReset() {
-    int area = dataWidth * dataHeight;
-    arrayCopy(rgbs, 0, &_matrix[0], 0, area);
-}
-
-void ImgSource::arrayCopy(unsigned char* src, int inputOffset, char* dst, int outputOffset,
-                          int length) const {
-    const unsigned char* srcPtr = src + inputOffset;
-    char* dstPtr = dst + outputOffset;
-
-    memcpy(dstPtr, srcPtr, length * sizeof(unsigned char));
-}
+ArrayRef<char> ImgSource::getMatrix() const { return matrix_; }
 
 bool ImgSource::isCropSupported() const { return true; }
 
-Ref<LuminanceSource> ImgSource::crop(int left_, int top_, int width, int height,
+Ref<LuminanceSource> ImgSource::crop(int left, int top, int width, int height,
                                      ErrorHandler& err_handler) const {
-    return ImgSource::create(rgbs, dataWidth, dataHeight, left + left_, top + top_, width, height, err_handler);
+    const auto* src = matrix_ ? reinterpret_cast<const unsigned char*>(matrix_->data()) : nullptr;
+    auto cropped = create(src, getWidth(), getHeight(), left, top, width, height, err_handler);
+    if (err_handler.ErrCode()) return Ref<LuminanceSource>();
+    return cropped;
 }
 
 bool ImgSource::isRotateSupported() const { return false; }
 
 Ref<LuminanceSource> ImgSource::rotateCounterClockwise(ErrorHandler& err_handler) const {
-    // Intentionally flip the left, top, width, and height arguments as
-    // needed. dataWidth and dataHeight are always kept unrotated.
-    int width = getWidth();
-    int height = getHeight();
-
-    return ImgSource::create(rgbs, dataWidth, dataHeight, top, left, height, width, err_handler);
+    err_handler = zxing::IllegalArgumentErrorHandler("Rotation is not supported.");
+    return Ref<LuminanceSource>();
 }
 
-
 Ref<ByteMatrix> ImgSource::getByteMatrix() const {
-    return Ref<ByteMatrix>(new ByteMatrix(getWidth(), getHeight(), getMatrix()));
+    if (!matrix_ || getWidth() <= 0 || getHeight() <= 0) return Ref<ByteMatrix>();
+    return Ref<ByteMatrix>(new ByteMatrix(getWidth(), getHeight(), matrix_));
 }
 }  // namespace wechat_qrcode
 }  // namespace cv
