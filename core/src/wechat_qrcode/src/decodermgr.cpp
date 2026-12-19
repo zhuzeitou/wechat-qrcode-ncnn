@@ -8,8 +8,7 @@
 #include "decodermgr.hpp"
 #include "inference_profile.h"
 
-
-using zxing::ArrayRef;
+#include <climits>
 using zxing::BinaryBitmap;
 using zxing::DecodeHints;
 using zxing::ErrorHandler;
@@ -19,15 +18,12 @@ using zxing::Result;
 using zxing::UnicomBlock;
 namespace cv {
 namespace wechat_qrcode {
-int DecoderMgr::decodeImage(cv::Mat src, bool use_nn_detector, vector<string>& results, vector<vector<Point2f>>& zxing_points) {
-    int width = src.cols;
-    int height = src.rows;
-    if (width <= 20 || height <= 20)
-        return -1;  // image data is not enough for providing reliable results
-
-    std::vector<uint8_t> scaled_img_data(src.data, src.data + width * height);
-    zxing::ArrayRef<uint8_t> scaled_img_zx =
-        zxing::ArrayRef<uint8_t>(new zxing::Array<uint8_t>(scaled_img_data));
+int DecoderMgr::decodeImage(const cv::Mat& src, bool use_nn_detector, vector<string>& results,
+                            vector<vector<Point2f>>& zxing_points) {
+    const int width = src.cols;
+    const int height = src.rows;
+    if (!src.data || width <= 20 || height <= 20 || width > INT_MAX / height)
+        return -1;
 
     vector<zxing::Ref<zxing::Result>> zx_results;
 
@@ -41,9 +37,9 @@ int DecoderMgr::decodeImage(cv::Mat src, bool use_nn_detector, vector<string>& r
     for (int tb = 0; tb < tryBinarizeTime; tb++) {
         ZZT_PROFILE_INC(binarizer_attempts);
         if (source == NULL || height * width > source->getMaxSize()) {
-            source = ImgSource::create(scaled_img_zx.data(), width, height);
+            source = ImgSource::create(src.data, width, height);
         } else {
-            source->reset(scaled_img_zx.data(), width, height);
+            source->reset(src.data, width, height);
         }
         int ret = TryDecode(source, zx_results);
         if (!ret) {

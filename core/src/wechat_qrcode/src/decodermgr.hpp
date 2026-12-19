@@ -29,7 +29,8 @@ public:
     DecoderMgr() { reader_ = new zxing::qrcode::QRCodeReader(); };
     ~DecoderMgr(){};
 
-    int decodeImage(cv::Mat src, bool use_nn_detector, vector<string>& result, vector<vector<Point2f>>& zxing_points);
+    int decodeImage(const cv::Mat& src, bool use_nn_detector, vector<string>& results,
+                    vector<vector<Point2f>>& zxing_points);
 
 #ifdef ZZT_ENABLE_INFERENCE_PROFILING
     int lastBinarizer() const { return binarizer_mgr_.GetCurBinarizer(); }
