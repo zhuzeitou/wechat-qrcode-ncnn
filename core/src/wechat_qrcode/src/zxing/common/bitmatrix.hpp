@@ -49,6 +49,7 @@ public:
     BitMatrix(int _width, int _height, ErrorHandler& err_handler);
 
     void copyOf(Ref<BitMatrix> _bits, ErrorHandler& err_handler);
+    Ref<BitMatrix> createInverted(ErrorHandler& err_handler) const;
     void xxor(Ref<BitMatrix> _bits);
 
     ~BitMatrix();

@@ -95,6 +95,15 @@ void BitMatrix::copyOf(Ref<BitMatrix> _bits, ErrorHandler& err_handler) {
     }
 }
 
+Ref<BitMatrix> BitMatrix::createInverted(ErrorHandler& err_handler) const {
+    if (err_handler.ErrCode()) return Ref<BitMatrix>();
+    Ref<BitMatrix> inverted(new BitMatrix(width, height, err_handler));
+    const auto* src = bits->data();
+    auto* dst = inverted->getPtr();
+    for (int i = 0, n = bits->size(); i < n; ++i) dst[i] = src[i] == 0;
+    return inverted;
+}
+
 void BitMatrix::xxor(Ref<BitMatrix> _bits) {
     if (width != _bits->getWidth() || height != _bits->getHeight()) {
         return;
