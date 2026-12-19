@@ -9,6 +9,7 @@
 #define __ZXING_COMMON_UNICOMBLOCK_HPP__
 #include "bitmatrix.hpp"
 #include "counted.hpp"
+#include <memory>
 
 namespace zxing {
 class UnicomBlock : public Counted {
@@ -32,13 +33,13 @@ private:
     int m_iHeight;
     int m_iWidth;
 
-    unsigned int m_iNowIdx;
+    unsigned int m_iNowIdx = 0;
     bool m_bInit;
     std::vector<unsigned int> m_vcIndex;
-    std::vector<unsigned int> m_vcCount;
-    std::vector<int> m_vcMinPnt;
-    std::vector<int> m_vcMaxPnt;
-    std::vector<int> m_vcQueue;
+    std::unique_ptr<unsigned int[]> m_vcCount;
+    std::unique_ptr<int[]> m_vcMinPnt;
+    std::unique_ptr<int[]> m_vcMaxPnt;
+    std::unique_ptr<int[]> m_vcQueue;
     static short SEARCH_POS[4][2];
 
     Ref<BitMatrix> m_poImage;

@@ -16,17 +16,20 @@ UnicomBlock::~UnicomBlock() {}
 
 void UnicomBlock::Init() {
     if (m_bInit) return;
-    m_vcIndex = std::vector<unsigned int>(m_iHeight * m_iWidth, 0);
-    m_vcCount = std::vector<unsigned int>(m_iHeight * m_iWidth, 0);
-    m_vcMinPnt = std::vector<int>(m_iHeight * m_iWidth, 0);
-    m_vcMaxPnt = std::vector<int>(m_iHeight * m_iWidth, 0);
-    m_vcQueue = std::vector<int>(m_iHeight * m_iWidth, 0);
+    const size_t pixels = static_cast<size_t>(m_iHeight) * m_iWidth;
+    m_vcIndex.resize(pixels);
+    // Only the index needs a sentinel. BFS writes every queued position
+    // and its component metadata before any query can read them.
+    m_vcCount.reset(new unsigned int[pixels]);
+    m_vcMinPnt.reset(new int[pixels]);
+    m_vcMaxPnt.reset(new int[pixels]);
+    m_vcQueue.reset(new int[pixels]);
     m_bInit = true;
 }
 
 void UnicomBlock::Reset(Ref<BitMatrix> poImage) {
     m_poImage = poImage;
-    memset(&m_vcIndex[0], 0, m_vcIndex.size() * sizeof(m_vcIndex[0]));
+    if (m_iNowIdx != 0) std::fill(m_vcIndex.begin(), m_vcIndex.end(), 0u);
     m_iNowIdx = 0;
 }
 
