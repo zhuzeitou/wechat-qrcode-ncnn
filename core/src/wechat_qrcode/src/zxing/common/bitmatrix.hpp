@@ -15,6 +15,7 @@
 #include "array.hpp"
 #include "bitarray.hpp"
 #include "counted.hpp"
+#include <memory>
 using namespace std;
 
 namespace zxing {
@@ -28,8 +29,8 @@ private:
     int height;
     int rowBitsSize;
 
-    vector<COUNTER_TYPE> row_counters;
-    vector<COUNTER_TYPE> row_counters_offset;
+    std::unique_ptr<COUNTER_TYPE[]> row_counters;
+    std::unique_ptr<COUNTER_TYPE[]> row_counters_offset;
     vector<bool> row_counters_recorded;
     vector<COUNTER_TYPE> row_counter_offset_end;
 

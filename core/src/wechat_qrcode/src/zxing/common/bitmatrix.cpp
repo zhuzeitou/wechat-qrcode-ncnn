@@ -48,8 +48,10 @@ void BitMatrix::initRowCounters() {
         return;
     }
 
-    row_counters = vector<COUNTER_TYPE>(width * height, 0);
-    row_counters_offset = vector<COUNTER_TYPE>(width * height, 0);
+    // setRowRecords initializes the valid run prefix on first access.
+    const size_t pixels = static_cast<size_t>(width) * height;
+    row_counters.reset(new COUNTER_TYPE[pixels]);
+    row_counters_offset.reset(new COUNTER_TYPE[pixels]);
     row_counter_offset_end = vector<COUNTER_TYPE>(height, 0);
 
     row_counters_recorded = vector<bool>(height, false);
@@ -259,18 +261,14 @@ COUNTER_TYPE* BitMatrix::getRowRecords(int y) {
     if (!row_counters_recorded[y]) {
         setRowRecords(y);
     }
-    int offset = y * width;
-    COUNTER_TYPE* counters = &row_counters[0] + offset;
-    return (COUNTER_TYPE*)counters;
+    return row_counters.get() + y * width;
 }
 
 COUNTER_TYPE* BitMatrix::getRowRecordsOffset(int y) {
     if (!row_counters_recorded[y]) {
         setRowRecords(y);
     }
-    int offset = y * width;
-    COUNTER_TYPE* counters = &row_counters_offset[0] + offset;
-    return (COUNTER_TYPE*)counters;
+    return row_counters_offset.get() + y * width;
 }
 
 bool BitMatrix::getRowFirstIsWhite(int y) {
@@ -291,37 +289,23 @@ COUNTER_TYPE BitMatrix::getRowCounterOffsetEnd(int y) {
 }
 
 void BitMatrix::setRowRecords(int y) {
-    COUNTER_TYPE* cur_row_counters = &row_counters[0] + y * width;
-    COUNTER_TYPE* cur_row_counters_offset = &row_counters_offset[0] + y * width;
-    int end = width;
-
-    bool* rowBit = getRowBoolPtr(y);
-    bool isWhite = !rowBit[0];
-    int counterPosition = 0;
-    int i = 0;
-    cur_row_counters_offset[0] = 0;
-    while (i < end) {
-        if (rowBit[i] ^ isWhite) {  // that is, exactly one is true
-            cur_row_counters[counterPosition]++;
-        } else {
-            counterPosition++;
-            if (counterPosition == end) {
-                break;
-            } else {
-                cur_row_counters[counterPosition] = 1;
-                isWhite = !isWhite;
-                cur_row_counters_offset[counterPosition] = i;
-            }
-        }
-        i++;
+    const int offset = y * width;
+    auto* counts = row_counters.get() + offset;
+    auto* starts = row_counters_offset.get() + offset;
+    const auto* row = bits->data() + offset;
+    int run = 0;
+    int start = 0;
+    for (int x = 1; x < width; ++x) {
+        if (row[x] == row[x - 1]) continue;
+        starts[run] = static_cast<COUNTER_TYPE>(start);
+        counts[run] = static_cast<COUNTER_TYPE>(x - start);
+        ++run;
+        start = x;
     }
-
-    // use the last row__onedReaderData->counter_size to record
-    // _onedReaderData->counter_size
-    row_counter_offset_end[y] = counterPosition < end ? (counterPosition + 1) : end;
-
+    starts[run] = static_cast<COUNTER_TYPE>(start);
+    counts[run] = static_cast<COUNTER_TYPE>(width - start);
+    row_counter_offset_end[y] = static_cast<COUNTER_TYPE>(run + 1);
     row_counters_recorded[y] = true;
-    return;
 }
 
 COUNTER_TYPE* BitMatrix::getColsPointInRecords(int x) {
