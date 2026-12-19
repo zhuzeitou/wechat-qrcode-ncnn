@@ -9,12 +9,11 @@ on:
 
 jobs:
   build-aar:
-    name: Android AAR (${{ matrix.module }})
+    name: Android AAR (Java and Kotlin)
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        module: [zzt_qrcode_kotlin, zzt_qrcode_java]
+    defaults:
+      run:
+        working-directory: android
 
     steps:
       - name: Checkout
@@ -34,27 +33,35 @@ jobs:
           path: android/zzt_qrcode_native/prebuilt
 
       - name: Run Unit Tests
-        working-directory: android
         run: |
           chmod +x ./gradlew
-          ./gradlew :${{ matrix.module }}:testDebugUnitTest
+          ./gradlew --no-parallel --continue :zzt_qrcode_java:testDebugUnitTest :zzt_qrcode_kotlin:testDebugUnitTest
 
       - name: Compile Instrumented Tests
-        working-directory: android
-        run: ./gradlew :${{ matrix.module }}:compileDebugAndroidTestSources
-
-      - name: Build AAR
-        working-directory: android
         run: |
-          chmod +x ./gradlew
-          ./gradlew :${{ matrix.module }}:assembleRelease
+          ./gradlew --no-parallel --continue \
+            :zzt_qrcode_java:compileDebugAndroidTestSources \
+            :zzt_qrcode_kotlin:compileDebugAndroidTestSources
 
-      - name: Verify AAR
-        run: bash android/verify-aar.sh android/${{ matrix.module }}/build/outputs/aar/${{ matrix.module }}-release.aar
+      - name: Build AARs
+        run: ./gradlew --no-parallel --continue :zzt_qrcode_java:assembleRelease :zzt_qrcode_kotlin:assembleRelease
 
-      - name: Upload AAR Artifacts
+      - name: Verify AARs
+        run: |
+          for module in zzt_qrcode_java zzt_qrcode_kotlin; do
+            bash verify-aar.sh "$module/build/outputs/aar/$module-release.aar"
+          done
+
+      - name: Upload Java AAR
         uses: actions/upload-artifact@v6
         with:
-          name: aar-${{ matrix.module }}
-          path: android/${{ matrix.module }}/build/outputs/aar/${{ matrix.module }}-release.aar
+          name: aar-zzt_qrcode_java
+          path: android/zzt_qrcode_java/build/outputs/aar/zzt_qrcode_java-release.aar
+          if-no-files-found: error
+
+      - name: Upload Kotlin AAR
+        uses: actions/upload-artifact@v6
+        with:
+          name: aar-zzt_qrcode_kotlin
+          path: android/zzt_qrcode_kotlin/build/outputs/aar/zzt_qrcode_kotlin-release.aar
           if-no-files-found: error
