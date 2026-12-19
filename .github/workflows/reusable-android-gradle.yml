@@ -58,18 +58,11 @@ jobs:
           ./gradlew :${{ matrix.module }}:assembleRelease
 
       - name: Verify AAR
-        run: |
-          echo "Checking ${{ matrix.module }} AAR..."
-          aar=$(find android/${{ matrix.module }}/build -name "*.aar" | head -1)
-          if [ -n "$aar" ]; then
-            echo "✅ AAR found: $aar"
-          else
-            echo "❌ AAR not found"
-            exit 1
-          fi
+        run: bash android/verify-aar.sh android/${{ matrix.module }}/build/outputs/aar/${{ matrix.module }}-release.aar
 
       - name: Upload AAR Artifacts
         uses: actions/upload-artifact@v6
         with:
           name: aar-${{ matrix.module }}
-          path: android/${{ matrix.module }}/build/outputs/aar/*.aar
+          path: android/${{ matrix.module }}/build/outputs/aar/${{ matrix.module }}-release.aar
+          if-no-files-found: error
