@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <future>
 #include <initializer_list>
 #include <iostream>
 #include <stdexcept>
@@ -444,6 +445,163 @@ void test_ssd_bicubic_and_forward_hooks() {
         CHECK(detections[i].y1 == pt2[1]);
         CHECK(pt1[0] == pt2[0] && pt1[1] == pt0[1]);
     }
+}
+
+void bicubic_coeffs(double frac, double coeffs[4]) {
+    const double a = -0.75;
+    const double f0 = frac + 1.0;
+    const double f2 = 1.0 - frac;
+    coeffs[0] = a * f0 * f0 * f0 - 5.0 * a * f0 * f0 + 8.0 * a * f0 - 4.0 * a;
+    coeffs[1] = (a + 2.0) * frac * frac * frac - (a + 3.0) * frac * frac + 1.0;
+    coeffs[2] = (a + 2.0) * f2 * f2 * f2 - (a + 3.0) * f2 * f2 + 1.0;
+    coeffs[3] = 1.0 - coeffs[0] - coeffs[1] - coeffs[2];
+}
+
+// Use exactly representable sample positions for the independent double-precision
+// reference. Non-dyadic scales are checked for bitwise repeatability below.
+void check_bicubic_parity(const unsigned char *src, int src_w, int src_h, int dst_w, int dst_h) {
+    const ncnn::Mat dst = ssd_resize_bicubic_gray_u8_to_f32(src, src_w, src_h, dst_w, dst_h);
+    check_f32_range(dst, dst_w, dst_h);
+    const double scale_x = static_cast<double>(src_w) / static_cast<double>(dst_w);
+    const double scale_y = static_cast<double>(src_h) / static_cast<double>(dst_h);
+    const float *values = dst.channel(0);
+    for (int dy = 0; dy < dst_h; ++dy) {
+        const double fy = (dy + 0.5) * scale_y - 0.5;
+        const int sy = static_cast<int>(std::floor(fy));
+        double cy[4];
+        bicubic_coeffs(fy - sy, cy);
+        int yidx[4];
+        for (int t = 0; t < 4; ++t) yidx[t] = std::clamp(sy - 1 + t, 0, src_h - 1);
+        for (int dx = 0; dx < dst_w; ++dx) {
+            const double fx = (dx + 0.5) * scale_x - 0.5;
+            const int sx = static_cast<int>(std::floor(fx));
+            double cx[4];
+            bicubic_coeffs(fx - sx, cx);
+            double acc = 0.0;
+            for (int ty = 0; ty < 4; ++ty) {
+                for (int tx = 0; tx < 4; ++tx) {
+                    const int ix = std::clamp(sx - 1 + tx, 0, src_w - 1);
+                    acc += cy[ty] * cx[tx] * src[yidx[ty] * src_w + ix];
+                }
+            }
+            const double expected = std::clamp(acc * (1.0 / 255.0), 0.0, 1.0);
+            CHECK(std::abs(values[dy * dst_w + dx] - expected) <= 1e-6);
+        }
+    }
+}
+
+void check_mat_bit_exact(const ncnn::Mat &a, const ncnn::Mat &b) {
+    CHECK(!a.empty() && !b.empty());
+    CHECK(a.w == b.w && a.h == b.h && a.c == b.c);
+    CHECK(std::memcmp(a.data, b.data, static_cast<size_t>(a.w) * a.h * sizeof(float)) == 0);
+}
+
+void test_ssd_bicubic_reference_parity() {
+    const int cases[][4] = {{256, 192, 128, 64}, {39, 31, 32, 16}, {9, 13, 16, 32},
+                             {3, 2, 8, 4}, {2, 3, 4, 1}, {7, 5, 1, 1}, {1, 1, 8, 4}};
+    for (const auto &[sw, sh, dw, dh] : cases) {
+        for (auto kind : kAllPatterns) {
+            auto pixels = make_pattern(sw, sh, kind);
+            check_bicubic_parity(pixels.data(), sw, sh, dw, dh);
+        }
+    }
+    for (unsigned char v : {0, 128, 255}) {
+        const std::vector<unsigned char> flat(37 * 19, v);
+        check_bicubic_parity(flat.data(), 37, 19, 32, 32);
+    }
+}
+
+void test_ssd_bicubic_cache_isolation_and_concurrency() {
+    struct Frame {
+        int sw, sh, dw, dh;
+        std::vector<unsigned char> pixels;
+        ncnn::Mat resize() const {
+            return ssd_resize_bicubic_gray_u8_to_f32(pixels.data(), sw, sh, dw, dh);
+        }
+    };
+    const Frame frames[] = {
+        {640, 480, 461, 346, make_pattern(640, 480, Pattern::Noise)},
+        {640, 480, 461, 346, make_pattern(640, 480, Pattern::Noise, 123)},
+        {640, 480, 320, 240, make_pattern(640, 480, Pattern::Noise)},
+        {1920, 1080, 533, 300, make_pattern(1920, 1080, Pattern::Noise)},
+        {3840, 2160, 533, 300, make_pattern(3840, 2160, Pattern::Noise)},
+        {320, 320, 320, 320, make_pattern(320, 320, Pattern::Checker)},
+        {4000, 8, 5000, 8, make_pattern(4000, 8, Pattern::Noise)},  // transient workspace
+    };
+    // Cold references: force a different plan before each resize. A saved
+    // output must remain intact even when the next call has the same shape.
+    std::vector<ncnn::Mat> expected;
+    for (const auto &frame : frames) {
+        const unsigned char zero = 0;
+        ssd_resize_bicubic_gray_u8_to_f32(&zero, 1, 1, 2, 2);
+        auto m = frame.resize();
+        check_f32_range(m, frame.dw, frame.dh);
+        expected.push_back(m.clone());
+    }
+    auto first = frames[0].resize();
+    check_mat_bit_exact(frames[1].resize(), expected[1]);
+    check_mat_bit_exact(first, expected[0]);
+    for (int i : {0, 2, 0, 3, 4, 3, 5, 3, 6, 3}) check_mat_bit_exact(frames[i].resize(), expected[i]);
+
+    cv::wechat_qrcode::SSDDetector ssd;
+    CHECK(ssd.init() == 0);
+    GrayFrame qr[] = {{1920, 1080, kQrV1Hello, 21}, {1280, 720, kQrV2Test, 25}};
+    const auto forward = [&](int i) {
+        auto &f = qr[i];
+        return ssd.forward(gray_mat(f.pixels, f.w, f.h), 533, 300);
+    };
+    const std::vector<cv::Mat> boxes[] = {forward(0), forward(1)};
+    CHECK(!boxes[0].empty() && !boxes[1].empty());
+    std::array<std::future<void>, 4> workers;
+    for (size_t t = 0; t < workers.size(); ++t) {
+        workers[t] = std::async(std::launch::async, [&, t] {
+            for (size_t k = 0; k < expected.size(); ++k) {
+                const size_t i = (t + k) % expected.size();
+                check_mat_bit_exact(frames[i].resize(), expected[i]);
+                const int j = (t + k) % 2;
+                const auto got = forward(j);
+                CHECK(got.size() == boxes[j].size());
+                for (size_t b = 0; b < got.size(); ++b)
+                    CHECK(std::memcmp(got[b].data, boxes[j][b].data, 8 * sizeof(float)) == 0);
+            }
+        });
+    }
+    for (auto &worker : workers) worker.get();
+}
+
+void test_ssd_bicubic_log_reentrancy() {
+    struct State {
+        zzt_qrcode_detector_h detector;
+        const GrayFrame &small, &large;
+        bool fired = false;
+        std::exception_ptr failure;
+        static void ZZT_QRCODE_CALLBACK callback(const zzt_qrcode_log_event_t *event, void *user) noexcept {
+            auto &s = *static_cast<State *>(user);
+            if (s.fired || event->level != ZZT_QRCODE_LOG_LEVEL_VERBOSE) return;
+            s.fired = true;
+            try {
+                check_decode(s.detector, s.small, "ZZT-QRCODE-V2-TEST-001");
+                check_decode(s.detector, s.large, "HELLO");
+            } catch (...) {
+                s.failure = std::current_exception();
+            }
+        }
+    };
+    Detector detector;
+    GrayFrame small(1280, 720, kQrV2Test, 25), large(1920, 1080, kQrV1Hello, 21);
+    State state{detector.handle, small, large};
+    zzt_qrcode_log_sink_options_t options = ZZT_QRCODE_LOG_SINK_OPTIONS_INIT;
+    options.callback = State::callback;
+    options.user_data = &state;
+    options.min_level = ZZT_QRCODE_LOG_LEVEL_VERBOSE;
+    struct SinkGuard {
+        zzt_qrcode_log_sink_id_t id = 0;
+        ~SinkGuard() { if (id) zzt_qrcode_remove_runtime_log_sink(id); }
+    } guard;
+    CHECK(zzt_qrcode_add_runtime_log_sink(&options, &guard.id) == ZZT_QRCODE_OK);
+    check_decode(detector.handle, large, "HELLO");
+    if (state.failure) std::rethrow_exception(state.failure);
+    CHECK(state.fired);
 }
 
 // ---------------------------------------------------------------------------
@@ -1070,6 +1228,9 @@ int main() try {
     test_even_crop_and_half_scale_math();
     test_odd_even_decode_path_stability();
     test_ssd_bicubic_and_forward_hooks();
+    test_ssd_bicubic_reference_parity();
+    test_ssd_bicubic_cache_isolation_and_concurrency();
+    test_ssd_bicubic_log_reentrancy();
     test_superscale_sr_boundary_and_bicubic_fallback();
     test_adaptive_threshold_small_kernels();
     test_colored_qr_grayscale_conversion();
