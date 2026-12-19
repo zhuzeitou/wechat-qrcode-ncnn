@@ -18,7 +18,8 @@ set(PREBUILT_INCLUDE "${PREBUILT_ABI_DIR}/include")
 set(USE_PREBUILT_CORE OFF)
 set(USE_PREBUILT_JNI OFF)
 
-if(ZZT_USE_PREBUILT)
+# Gradle supplies the ABIs eligible for Core import. Standalone CMake probes directly.
+if(ZZT_USE_PREBUILT AND (NOT DEFINED ZZT_PREBUILT_CORE_ABIS OR ANDROID_ABI IN_LIST ZZT_PREBUILT_CORE_ABIS))
     if(EXISTS "${CORE_SO}")
         set(USE_PREBUILT_CORE ON)
         message(STATUS "[ZZT] Found prebuilt core library: ${CORE_SO}")

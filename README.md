@@ -261,14 +261,24 @@ The Android integration consists of two parts:
 *   **`android/`**: Gradle project containing two library modules:
     *   **`zzt_qrcode_kotlin`**: (Recommended) Kotlin implementation with coroutine support.
     *   **`zzt_qrcode_java`**: Java implementation.
-    *   **`zzt_qrcode_native/`**: CMake sub-project that manages native library compilation. Supports both source build and prebuilt import via `ZZT_USE_PREBUILT` option.
+    *   **`zzt_qrcode_native/`**: Shared native build configuration for both modules.
 
 1.  Open the `android/` directory in **Android Studio**.
 2.  Sync Gradle.
 3.  Build the desired module (e.g., `:zzt_qrcode_kotlin:assembleRelease` or `:zzt_qrcode_java:assembleRelease`).
 
+Both modules use `zzt_qrcode_native/native.gradle.kts` and its CMake project. By default, they select native inputs per ABI from `android/zzt_qrcode_native/prebuilt/<abi>/lib/`:
+
+*   No `libzzt_qrcode.so`: build Core and JNI from source.
+*   Only `libzzt_qrcode.so`: build JNI against the prebuilt Core.
+*   Both `libzzt_qrcode.so` and `libzzt_qrcode_jni.so`: package the pair directly without recompiling it.
+
+To use the CMake outputs below, copy the ABI directories from `install_android/` into `android/zzt_qrcode_native/prebuilt/` before syncing Gradle.
+
+To ignore all prebuilt libraries and rebuild Core and JNI from source, run `./gradlew -PZZT_USE_PREBUILT=OFF :zzt_qrcode_kotlin:assembleRelease` from `android/` (or use `:zzt_qrcode_java:assembleRelease`). The same option can be set as `ZZT_USE_PREBUILT=OFF` in `gradle.properties`.
+
 > **Note on 16k Page Size**:
-> Android 15 introduces support for 16KB page sizes. To ensure compatibility, `ANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON` is enabled in `build.gradle.kts` and CMake arguments.
+> Android 15 introduces support for 16KB page sizes. The shared `native.gradle.kts` passes `-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON` to CMake.
 > If you are building manually via command line, you should add `-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON`.
 
 **Option 2: CMake Command Line**
