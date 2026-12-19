@@ -11,6 +11,7 @@
 #include "porting_eval_hooks.h"
 #endif
 #include "datareader.h"
+#include <memory>
 #ifdef DETECT_USE_OPT_MODEL
 #include "detect_opt.id.h"
 #include "detect_opt.mem.h"
@@ -31,6 +32,62 @@ inline void interpolateCubic(float fx, float coeffs[4]) {
     coeffs[2] = (A + 2.f) * fx2 * fx2 * fx2 - (A + 3.f) * fx2 * fx2 + 1.f;
     coeffs[3] = 1.f - coeffs[0] - coeffs[1] - coeffs[2];
 }
+
+struct CubicTaps {
+    int index[4];
+    float weight[4];
+};
+
+void buildAxis(CubicTaps* taps, int src, int dst) {
+    const double scale = static_cast<double>(src) / dst;
+    for (int i = 0; i < dst; ++i) {
+        const float pos = static_cast<float>((i + 0.5) * scale - 0.5);
+        const int start = static_cast<int>(std::floor(pos));
+        interpolateCubic(pos - start, taps[i].weight);
+        for (int k = 0; k < 4; ++k)
+            taps[i].index[k] = std::clamp(start - 1 + k, 0, src - 1);
+    }
+}
+
+struct SsdBicubicWorkspace {
+    int src_w = 0, src_h = 0, dst_w = 0, dst_h = 0;
+    std::unique_ptr<CubicTaps[]> taps;
+
+    void prepare(int sw, int sh, int dw, int dh) {
+        if (sw == src_w && sh == src_h && dw == dst_w && dh == dst_h) return;
+
+        // Allocate before replacing a valid plan. Only geometry survives a frame.
+        if (dw != dst_w || dh != dst_h)
+            taps.reset(new CubicTaps[static_cast<size_t>(dw) + dh]);
+        buildAxis(taps.get(), sw, dw);
+        buildAxis(taps.get() + dw, sh, dh);
+        src_w = sw;
+        src_h = sh;
+        dst_w = dw;
+        dst_h = dh;
+    }
+};
+
+constexpr size_t kMaxBicubicWorkspaceBytes = 128 * 1024;
+thread_local SsdBicubicWorkspace g_ssd_workspace;
+thread_local bool g_ssd_workspace_in_use = false;
+
+// Nested calls and unusual aspect ratios must not evict the normal frame's plan.
+class ScopedSsdWorkspace {
+    SsdBicubicWorkspace local_;
+    bool cached_;
+
+public:
+    ScopedSsdWorkspace(int dw, int dh)
+        : cached_(!g_ssd_workspace_in_use &&
+                  static_cast<size_t>(dw) + dh <= kMaxBicubicWorkspaceBytes / sizeof(CubicTaps)) {
+        if (cached_) g_ssd_workspace_in_use = true;
+    }
+    ~ScopedSsdWorkspace() {
+        if (cached_) g_ssd_workspace_in_use = false;
+    }
+    SsdBicubicWorkspace& get() { return cached_ ? g_ssd_workspace : local_; }
+};
 
 ncnn::Mat resizeBicubicGrayU8ToF32(const unsigned char* src,
                                    int src_w,
@@ -56,35 +113,17 @@ ncnn::Mat resizeBicubicGrayU8ToF32(const unsigned char* src,
         return dst;
     }
 
-    const double scale_x = static_cast<double>(src_w) / static_cast<double>(dst_w);
-    const double scale_y = static_cast<double>(src_h) / static_cast<double>(dst_h);
-
-    std::vector<int> xidx(static_cast<size_t>(dst_w) * 4);
-    std::vector<float> alpha(static_cast<size_t>(dst_w) * 4);
-    for (int dx = 0; dx < dst_w; ++dx) {
-        const float fx = static_cast<float>((dx + 0.5) * scale_x - 0.5);
-        const int sx = static_cast<int>(std::floor(fx));
-        const size_t base = static_cast<size_t>(dx) * 4;
-        interpolateCubic(fx - sx, &alpha[base]);
-        for (int k = 0; k < 4; ++k) {
-            xidx[base + k] = std::clamp(sx - 1 + k, 0, src_w - 1);
-        }
-    }
-
+    ScopedSsdWorkspace scope(dst_w, dst_h);
+    auto& workspace = scope.get();
+    workspace.prepare(src_w, src_h, dst_w, dst_h);
+    const auto* horizontal = workspace.taps.get();
+    const auto* vertical = horizontal + dst_w;
     std::vector<float> row_cache(static_cast<size_t>(dst_w) * 4);
     int cached_sy[4] = {-1, -1, -1, -1};
 
     for (int dy = 0; dy < dst_h; ++dy) {
-        const float fy = static_cast<float>((dy + 0.5) * scale_y - 0.5);
-        const int sy = static_cast<int>(std::floor(fy));
-        float beta[4];
-        interpolateCubic(fy - sy, beta);
-
-        int sy_taps[4];
-        for (int t = 0; t < 4; ++t) {
-            sy_taps[t] = std::clamp(sy - 1 + t, 0, src_h - 1);
-        }
-
+        const auto* beta = vertical[dy].weight;
+        const auto* sy_taps = vertical[dy].index;
         const float* tap_ptrs[4];
         for (int t = 0; t < 4; ++t) {
             int slot = -1;
@@ -113,11 +152,12 @@ ncnn::Mat resizeBicubicGrayU8ToF32(const unsigned char* src,
                 float* cache_row =
                     row_cache.data() + static_cast<size_t>(slot) * static_cast<size_t>(dst_w);
                 for (int dx = 0; dx < dst_w; ++dx) {
-                    const size_t base = static_cast<size_t>(dx) * 4;
-                    cache_row[dx] = static_cast<float>(src_row[xidx[base + 0]]) * alpha[base + 0] +
-                                    static_cast<float>(src_row[xidx[base + 1]]) * alpha[base + 1] +
-                                    static_cast<float>(src_row[xidx[base + 2]]) * alpha[base + 2] +
-                                    static_cast<float>(src_row[xidx[base + 3]]) * alpha[base + 3];
+                    const auto* xidx = horizontal[dx].index;
+                    const auto* alpha = horizontal[dx].weight;
+                    cache_row[dx] = static_cast<float>(src_row[xidx[0]]) * alpha[0] +
+                                    static_cast<float>(src_row[xidx[1]]) * alpha[1] +
+                                    static_cast<float>(src_row[xidx[2]]) * alpha[2] +
+                                    static_cast<float>(src_row[xidx[3]]) * alpha[3];
                 }
                 cached_sy[slot] = sy_taps[t];
             }
