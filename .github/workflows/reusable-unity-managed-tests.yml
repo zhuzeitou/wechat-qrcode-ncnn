@@ -41,13 +41,13 @@ jobs:
             pointer_size: 4
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: '8.0.x'
           architecture: ${{ matrix.dotnet_arch }}
           check-latest: false
-      - uses: actions/download-artifact@v8.0.1
+      - uses: actions/download-artifact@v8.0.2
         with:
           name: ${{ matrix.artifact }}
           path: native

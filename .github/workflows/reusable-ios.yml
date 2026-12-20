@@ -38,7 +38,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           submodules: recursive
 
@@ -73,7 +73,7 @@ jobs:
         run: cmake --install build --prefix install_output
 
       - name: Upload temporary artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: _tmp-ios-framework-${{ matrix.platform }}
           path: install_output/
@@ -83,7 +83,7 @@ jobs:
     runs-on: macos-latest
     name: Package XCFramework
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -92,7 +92,7 @@ jobs:
         run: python3 ios/Distribution/Scripts/versioning.py --version "$INPUT_FRAMEWORK_VERSION" --build "$INPUT_BUILD_VERSION" --github-output "$GITHUB_OUTPUT"
 
       - name: Download all frameworks
-        uses: actions/download-artifact@v8.0.1
+        uses: actions/download-artifact@v8.0.2
         with:
           pattern: _tmp-ios-framework-*
           path: frameworks
@@ -121,14 +121,14 @@ jobs:
             --framework-build-version "$BUILD_VERSION"
 
       - name: Upload XCFramework
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: ${{ inputs.xcframework-artifact-name }}
           path: output/xcframework/
           if-no-files-found: error
 
       - name: Upload Swift SDK
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: ${{ inputs.sdk-artifact-name }}
           path: output/swift-sdk/

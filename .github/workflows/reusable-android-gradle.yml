@@ -20,10 +20,10 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v6
         with:
           java-version: '17'
           distribution: 'temurin'
@@ -33,13 +33,13 @@ jobs:
         run: bash setup-ndk.sh
 
       - name: Download Core SDK
-        uses: actions/download-artifact@v8.0.1
+        uses: actions/download-artifact@v8.0.2
         with:
           name: ${{ inputs.native-artifact-name }}
           path: android/zzt_qrcode_native/prebuilt
 
       - name: Download temporary JNI libraries
-        uses: actions/download-artifact@v8.0.1
+        uses: actions/download-artifact@v8.0.2
         with:
           name: ${{ inputs.jni-artifact-name }}
           path: android/zzt_qrcode_native/prebuilt
@@ -65,14 +65,14 @@ jobs:
           done
 
       - name: Upload Java AAR
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: aar-zzt_qrcode_java
           path: android/zzt_qrcode_java/build/outputs/aar/zzt_qrcode_java-release.aar
           if-no-files-found: error
 
       - name: Upload Kotlin AAR
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: aar-zzt_qrcode_kotlin
           path: android/zzt_qrcode_kotlin/build/outputs/aar/zzt_qrcode_kotlin-release.aar

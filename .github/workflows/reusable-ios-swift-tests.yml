@@ -21,7 +21,7 @@ jobs:
     name: iOS Swift SDK (Simulator)
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -29,7 +29,7 @@ jobs:
         run: python3 -m unittest discover -s ios/Distribution/Tests -v
 
       - name: Download standalone Swift SDK
-        uses: actions/download-artifact@v8.0.1
+        uses: actions/download-artifact@v8.0.2
         with:
           name: ${{ inputs.sdk-artifact-name }}
           path: ${{ runner.temp }}/ios-swift-sdk
@@ -45,7 +45,7 @@ jobs:
             --expected-build-version "$EXPECTED_BUILD_VERSION" \
             --expected-source-commit "$GITHUB_SHA" --require-swift-dump
 
-      - uses: actions/download-artifact@v8.0.1
+      - uses: actions/download-artifact@v8.0.2
         with:
           name: ${{ inputs.ios-artifact-name }}
           path: ios/Frameworks

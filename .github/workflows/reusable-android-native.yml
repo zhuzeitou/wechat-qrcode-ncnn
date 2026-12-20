@@ -28,7 +28,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           submodules: recursive
 
@@ -61,7 +61,7 @@ jobs:
           cmake --install build --prefix ./install_android/${{ matrix.abi }}
 
       - name: Upload temporary artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: _tmp-android-abi-${{ matrix.abi }}
           path: install_android/
@@ -72,7 +72,7 @@ jobs:
     name: Assemble Android Native Libs
     steps:
       - name: Download all ABIs
-        uses: actions/download-artifact@v8.0.1
+        uses: actions/download-artifact@v8.0.2
         with:
           pattern: _tmp-android-abi-*
           path: final_install
@@ -89,14 +89,14 @@ jobs:
           done
 
       - name: Upload Core SDK
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: android-core-libs
           path: final_install/
           if-no-files-found: error
 
       - name: Upload temporary JNI libraries
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: _tmp-android-jni-libs
           path: jni_install/
