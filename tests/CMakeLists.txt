@@ -34,10 +34,15 @@ add_executable(qrcode_porting_consistency_test porting_consistency_test.cpp "${c
 target_compile_definitions(qrcode_porting_consistency_test PRIVATE
         ZZT_ENABLE_INFERENCE_PROFILING=1 ZZT_QRCODE_ENABLE_PORTING_EVAL_HOOKS=1)
 
-set(private_test_programs qrcode_model_fallback_test qrcode_inference_profile_test qrcode_porting_consistency_test)
+add_executable(qrcode_ncnn_pool_test ncnn_pool_test.cpp)
+target_compile_definitions(qrcode_ncnn_pool_test PRIVATE ZZT_QRCODE_ENABLE_PORTING_EVAL_HOOKS=1)
+
+set(private_test_programs qrcode_model_fallback_test qrcode_inference_profile_test
+        qrcode_porting_consistency_test qrcode_ncnn_pool_test)
 foreach(program IN LISTS private_test_programs)
     target_sources(${program} PRIVATE
             "${core_dir}/src/qrcode.cpp" "${core_dir}/src/logger.cpp" "${core_dir}/src/qrcode_result.cpp"
+            "${core_dir}/src/ncnn_pool_allocator.cpp"
             ${wechat_sources})
     target_compile_features(${program} PRIVATE cxx_std_17)
     target_include_directories(${program} PRIVATE
@@ -59,6 +64,7 @@ if (ZZT_BUILD_PORTING_EVAL)
     list(FILTER eval_wechat_sources EXCLUDE REGEX "(detector/ssd_detector|scale/super_scale)\\.cpp$")
     add_library(zzt_porting_eval_common OBJECT
             "${core_dir}/src/qrcode.cpp" "${core_dir}/src/logger.cpp" "${core_dir}/src/qrcode_result.cpp"
+            "${core_dir}/src/ncnn_pool_allocator.cpp"
             "${core_dir}/src/inference_profile.cpp" ${eval_wechat_sources})
     target_compile_features(zzt_porting_eval_common PUBLIC cxx_std_17)
     target_include_directories(zzt_porting_eval_common PUBLIC
