@@ -23,24 +23,22 @@ constexpr size_t kTileWidth = 256;
 #define ZZT_RESTRICT
 #endif
 
-static std::vector<double> generateGaussianKernel(int kernelSize) {
+void generateGaussianKernel(double* kernel, int kernelSize) {
     double sigma = 0.3 * (((kernelSize - 1) / 2.0) - 1) + 0.8;
     if (sigma < 0.1) sigma = 0.1;
 
-    std::vector<double> kernel(static_cast<size_t>(kernelSize));
     double sum = 0.0;
     const int center = kernelSize / 2;
 
     for (int x = 0; x < kernelSize; ++x) {
         double val = std::exp(-0.5 * std::pow((x - center) / sigma, 2));
-        kernel[static_cast<size_t>(x)] = val;
+        kernel[x] = val;
         sum += val;
     }
 
     for (int x = 0; x < kernelSize; ++x) {
-        kernel[static_cast<size_t>(x)] /= sum;
+        kernel[x] /= sum;
     }
-    return kernel;
 }
 
 // Each tap supplies a contiguous span of columns. Spans can overlap or repeat
@@ -91,15 +89,17 @@ void blurHorizontalRow(const unsigned char* ZZT_RESTRICT src, double* ZZT_RESTRI
 void adaptiveThresholdGaussianToBitMatrix(const unsigned char* grayImage,
                                           unsigned char* bitMatrix, int rows, int cols,
                                           int kernelSize, int bias) {
-    const auto kernel = generateGaussianKernel(kernelSize);
     const int padding = kernelSize / 2;
     const size_t width = cols;
     const int ringRows = std::min(rows, kernelSize);
     const size_t paddedWidth = width + 2 * padding;
-    const uint64_t elements = paddedWidth + static_cast<uint64_t>(ringRows) * width;
+    const uint64_t elements = paddedWidth + static_cast<uint64_t>(ringRows) * width + kernelSize;
     if (elements > SIZE_MAX / sizeof(double)) throw std::bad_array_new_length();
     std::unique_ptr<double[]> scratch(new double[static_cast<size_t>(elements)]);
-    auto* ring = scratch.get() + paddedWidth;
+    auto* kernel = scratch.get();
+    auto* padded = kernel + kernelSize;
+    auto* ring = padded + paddedWidth;
+    generateGaussianKernel(kernel, kernelSize);
     const auto row = [=](int sy) { return ring + (sy % ringRows) * width; };
 
     alignas(32) double blur[kTileWidth];
@@ -108,8 +108,7 @@ void adaptiveThresholdGaussianToBitMatrix(const unsigned char* grayImage,
         // The newest horizontal row can only evict one above the live window.
         const int bottom = y + std::min(padding, rows - 1 - y);
         for (; computed <= bottom; ++computed) {
-            blurHorizontalRow(grayImage + computed * width, scratch.get(), row(computed),
-                              width, kernel.data(), kernelSize);
+            blurHorizontalRow(grayImage + computed * width, padded, row(computed), width, kernel, kernelSize);
         }
 
         const auto* src = grayImage + y * width;
@@ -117,7 +116,7 @@ void adaptiveThresholdGaussianToBitMatrix(const unsigned char* grayImage,
         for (size_t start = 0; start < width; start += kTileWidth) {
             const size_t count = std::min(kTileWidth, width - start);
             // Accumulate bottom to top, including repeated edge rows.
-            convolveColumns(blur, count, kernel.data(), kernelSize, [&](int k) {
+            convolveColumns(blur, count, kernel, kernelSize, [&](int k) {
                 const int sy = y + std::clamp(padding - k, -y, rows - 1 - y);
                 return row(sy) + start;
             });
