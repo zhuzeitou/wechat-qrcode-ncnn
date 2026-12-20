@@ -33,6 +33,8 @@ if (NOT TARGET ncnn)
         set(NCNN_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
         set(NCNN_BUILD_BENCHMARK OFF CACHE BOOL "" FORCE)
 
+        # No embedded model uses Interp. SuperScale handles 2x bicubic directly;
+        # ncnn's Mat resize helpers would require re-enabling that layer.
         set(_zzt_ncnn_required_layers
             batchnorm
             cast
@@ -48,7 +50,6 @@ if (NOT TARGET ncnn)
             gemm
             innerproduct
             input
-            interp
             packing
             padding
             permute
