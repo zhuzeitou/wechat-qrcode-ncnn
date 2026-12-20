@@ -13,6 +13,10 @@
 
 #include "simpleocv.h"
 
+#ifdef ZZT_QRCODE_ENABLE_PORTING_EVAL_HOOKS
+#include "porting_eval_hooks.h"
+#endif
+
 #ifdef ZZT_QRCODE_ENABLE_MODEL_FALLBACK_TEST
 void zzt_qrcode_test_set_model_init_fail_mask(unsigned int mask);
 #endif
@@ -67,6 +71,11 @@ public:
 
     bool isNNDetectorLoaded() const;
     bool isNNSuperResolutionLoaded() const;
+
+#ifdef ZZT_QRCODE_ENABLE_PORTING_EVAL_HOOKS
+    friend zzt::qrcode::eval_hooks::DetectorPoolBinding zzt::qrcode::eval_hooks::detector_pool_binding(
+        const WeChatQRCode&);
+#endif
 
 protected:
     class Impl;

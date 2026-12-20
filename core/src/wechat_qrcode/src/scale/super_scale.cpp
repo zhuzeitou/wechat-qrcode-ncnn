@@ -7,6 +7,7 @@
 #include "../precomp.hpp"
 #include "super_scale.hpp"
 #include "inference_profile.h"
+#include "ncnn_pool_allocator.h"
 #include "datareader.h"
 #include <climits>
 #include <memory>
@@ -154,6 +155,11 @@ void upscale2xBicubicGrayU8(const unsigned char* src, int w, int h, unsigned cha
 }
 }  // namespace
 
+SuperScale::SuperScale(std::shared_ptr<zzt::qrcode::NcnnMemoryPool> pool)
+    : pool_(pool ? std::move(pool) : std::make_shared<zzt::qrcode::NcnnMemoryPool>()) {}
+
+SuperScale::~SuperScale() = default;
+
 int SuperScale::init() {
     return init(sr_param_bin, sizeof(sr_param_bin), sr_bin, sizeof(sr_bin));
 }
@@ -162,6 +168,7 @@ int SuperScale::init(const unsigned char* param_mem, size_t param_size,
                      const unsigned char* model_mem, size_t model_size) {
     net_loaded_ = false;
     srnet_.opt.num_threads = 1;
+    srnet_.opt.use_local_pool_allocator = false;
     if (!param_mem || !param_size || !model_mem || !model_size) {
         srnet_.clear();
         return -1;
@@ -255,6 +262,8 @@ int SuperScale::superResoutionScale(const Mat &src, Mat &dst) {
     {
         ZZT_PROFILE_STAGE(sr_infer_ns);
         ncnn::Extractor ex = srnet_.create_extractor();
+        ex.set_blob_allocator(pool_->blob_allocator());
+        ex.set_workspace_allocator(pool_->workspace_allocator());
         if (ex.input(sr_param_id::BLOB_data, blob) != 0 || ex.extract(sr_param_id::BLOB_fc, prob) != 0)
             return -1;
     }

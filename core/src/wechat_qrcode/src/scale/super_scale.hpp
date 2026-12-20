@@ -9,20 +9,27 @@
 #define __SCALE_SUPER_SCALE_HPP_
 
 #include <stdio.h>
+#include <memory>
 #include "net.h"
 #include "simpleocv.h"
+
+namespace zzt::qrcode {
+class NcnnMemoryPool;
+}
 namespace cv {
 namespace wechat_qrcode {
 
 class SuperScale {
 public:
-    SuperScale(){};
-    ~SuperScale(){};
+    explicit SuperScale(std::shared_ptr<zzt::qrcode::NcnnMemoryPool> pool = nullptr);
+    ~SuperScale();
+    const std::shared_ptr<zzt::qrcode::NcnnMemoryPool>& memoryPool() const noexcept { return pool_; }
     int init();
     int init(const unsigned char* param_mem, size_t param_size, const unsigned char* model_mem, size_t model_size);
     Mat processImageScale(const Mat &src, float scale, const bool &use_sr, int sr_max_size = 160);
 
 private:
+    std::shared_ptr<zzt::qrcode::NcnnMemoryPool> pool_;
     ncnn::Net srnet_;
     bool net_loaded_ = false;
     int superResoutionScale(const cv::Mat &src, cv::Mat &dst);

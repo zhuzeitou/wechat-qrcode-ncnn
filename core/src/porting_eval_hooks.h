@@ -2,12 +2,23 @@
 #define ZZT_QRCODE_PORTING_EVAL_HOOKS_H
 
 #ifdef ZZT_QRCODE_ENABLE_PORTING_EVAL_HOOKS
+#include <memory>
 #include <vector>
 #include "net.h"
 #include "simpleocv.h"
 #include "detector/ssd_detector.hpp"
 
+namespace cv::wechat_qrcode {
+class WeChatQRCode;
+}
+
 namespace zzt::qrcode::eval_hooks {
+struct DetectorPoolBinding {
+    std::shared_ptr<NcnnMemoryPool> shared_pool;
+    std::shared_ptr<NcnnMemoryPool> detector_pool;
+    std::shared_ptr<NcnnMemoryPool> sr_pool;
+};
+DetectorPoolBinding detector_pool_binding(const cv::wechat_qrcode::WeChatQRCode& detector);
 struct SsdDetection {
     float score;
     float x0, y0, x1, y1;

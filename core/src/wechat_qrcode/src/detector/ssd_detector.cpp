@@ -7,6 +7,7 @@
 #include "../precomp.hpp"
 #include "ssd_detector.hpp"
 #include "inference_profile.h"
+#include "ncnn_pool_allocator.h"
 #ifdef ZZT_QRCODE_ENABLE_PORTING_EVAL_HOOKS
 #include "porting_eval_hooks.h"
 #endif
@@ -231,6 +232,11 @@ inline void appendSsdDetections(const ncnn::Mat& prob, int img_w, int img_h,
 }
 }  // namespace
 
+SSDDetector::SSDDetector(std::shared_ptr<zzt::qrcode::NcnnMemoryPool> pool)
+    : pool_(pool ? std::move(pool) : std::make_shared<zzt::qrcode::NcnnMemoryPool>()) {}
+
+SSDDetector::~SSDDetector() = default;
+
 int SSDDetector::init() {
     return init(detect_param_bin, sizeof(detect_param_bin), detect_bin, sizeof(detect_bin));
 }
@@ -238,6 +244,7 @@ int SSDDetector::init() {
 int SSDDetector::init(const unsigned char* param_mem, size_t param_size,
                       const unsigned char* model_mem, size_t model_size) {
     net_.opt.num_threads = 1;
+    net_.opt.use_local_pool_allocator = false;
     if (!param_mem || !param_size || !model_mem || !model_size) {
         net_.clear();
         return -1;
@@ -277,6 +284,8 @@ vector<Mat> SSDDetector::forward(Mat img, const int target_width, const int targ
     {
         ZZT_PROFILE_STAGE(ssd_infer_ns);
         ncnn::Extractor ex = net_.create_extractor();
+        ex.set_blob_allocator(pool_->blob_allocator());
+        ex.set_workspace_allocator(pool_->workspace_allocator());
         if (ex.input(detect_param_id::BLOB_data, ncnn_input) != 0 ||
             ex.extract(detect_param_id::BLOB_detection_output, prob) != 0)
             return point_list;
@@ -309,6 +318,8 @@ std::vector<SsdDetection> ssd_forward_from_f32(cv::wechat_qrcode::SSDDetector& d
     }
     ncnn::Mat prob;
     ncnn::Extractor ex = detector.net_.create_extractor();
+    ex.set_blob_allocator(detector.pool_->blob_allocator());
+    ex.set_workspace_allocator(detector.pool_->workspace_allocator());
     if (ex.input(::detect_param_id::BLOB_data, ncnn_input) != 0 ||
         ex.extract(::detect_param_id::BLOB_detection_output, prob) != 0) {
         return detections;

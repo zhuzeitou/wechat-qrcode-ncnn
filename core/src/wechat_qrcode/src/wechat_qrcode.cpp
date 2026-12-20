@@ -8,6 +8,7 @@
 #include "opencv2/wechat_qrcode.hpp"
 #include "decodermgr.hpp"
 #include "inference_profile.h"
+#include "ncnn_pool_allocator.h"
 #include "detector/align.hpp"
 #include "detector/ssd_detector.hpp"
 #include "scale/super_scale.hpp"
@@ -60,6 +61,7 @@ public:
     int applyDetector(const Mat& img, std::vector<Mat>& points);
     Mat cropObj(const Mat& img, const Mat& point, Align& aligner);
     std::vector<float> getScaleList(const int width, const int height);
+    std::shared_ptr<zzt::qrcode::NcnnMemoryPool> memory_pool_ = std::make_shared<zzt::qrcode::NcnnMemoryPool>();
     std::shared_ptr<SSDDetector> detector_;
     std::shared_ptr<SuperScale> super_resolution_model_;
     bool use_nn_detector_, use_nn_sr_;
@@ -71,7 +73,7 @@ WeChatQRCode::WeChatQRCode() {
 
     // initialize detector model
     {
-        p->detector_ = make_shared<SSDDetector>();
+        p->detector_ = make_shared<SSDDetector>(p->memory_pool_);
         p->use_nn_detector_ = initialize_model(*p->detector_, 1);
         if (!p->use_nn_detector_) p->detector_.reset();
     }
@@ -80,7 +82,7 @@ WeChatQRCode::WeChatQRCode() {
     // it could also support non model weights by cubic resizing
     // so, we initialize it first.
     {
-        p->super_resolution_model_ = make_shared<SuperScale>();
+        p->super_resolution_model_ = make_shared<SuperScale>(p->memory_pool_);
         p->use_nn_sr_ = initialize_model(*p->super_resolution_model_, 2);
     }
 }
@@ -390,3 +392,13 @@ vector<float> WeChatQRCode::Impl::getScaleList(const int width, const int height
 }
 }  // namespace wechat_qrcode
 }  // namespace cv
+
+#ifdef ZZT_QRCODE_ENABLE_PORTING_EVAL_HOOKS
+namespace zzt::qrcode::eval_hooks {
+DetectorPoolBinding detector_pool_binding(const cv::wechat_qrcode::WeChatQRCode& detector) {
+    const auto& impl = *detector.p;
+    return {impl.memory_pool_, impl.detector_ ? impl.detector_->memoryPool() : nullptr,
+            impl.super_resolution_model_->memoryPool()};
+}
+}  // namespace zzt::qrcode::eval_hooks
+#endif

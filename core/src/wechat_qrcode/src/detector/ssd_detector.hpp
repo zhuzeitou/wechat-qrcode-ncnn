@@ -10,10 +10,15 @@
 
 #include <stdio.h>
 
+#include <memory>
 #include <vector>
 
 #include "net.h"
 #include "simpleocv.h"
+
+namespace zzt::qrcode {
+class NcnnMemoryPool;
+}
 
 namespace cv {
 namespace wechat_qrcode {
@@ -34,8 +39,9 @@ namespace wechat_qrcode {
 
 class SSDDetector {
 public:
-    SSDDetector(){};
-    ~SSDDetector(){};
+    explicit SSDDetector(std::shared_ptr<zzt::qrcode::NcnnMemoryPool> pool = nullptr);
+    ~SSDDetector();
+    const std::shared_ptr<zzt::qrcode::NcnnMemoryPool>& memoryPool() const noexcept { return pool_; }
     int init();
     int init(const unsigned char* param_mem, size_t param_size, const unsigned char* model_mem, size_t model_size);
     std::vector<Mat> forward(Mat img, const int target_width, const int target_height);
@@ -45,8 +51,8 @@ private:
     friend std::vector<zzt::qrcode::eval_hooks::SsdDetection> zzt::qrcode::eval_hooks::ssd_forward_from_f32(
         cv::wechat_qrcode::SSDDetector&, const ncnn::Mat&, int, int);
 #endif
+    std::shared_ptr<zzt::qrcode::NcnnMemoryPool> pool_;
     ncnn::Net net_;
-
 };
 
 }  // namespace wechat_qrcode
