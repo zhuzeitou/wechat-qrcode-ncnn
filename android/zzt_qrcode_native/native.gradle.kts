@@ -22,7 +22,7 @@ val coreAbis = abis.filter { usePrebuilt == "ON" && prebuiltDir(it).file(coreLib
 val prebuiltAbis = coreAbis.filter { prebuiltDir(it).file(jniLib).asFile.isFile }
 
 extensions.configure<LibraryExtension> {
-    ndkVersion = "29.0.14206865"
+    ndkVersion = providers.gradleProperty("zztNdkVersion").get()
     if (prebuiltAbis.isNotEmpty()) {
         val staged = layout.buildDirectory.dir("jniLibs").get().asFile
         val stageJniLibs = tasks.register<Sync>("stageJniLibs") {

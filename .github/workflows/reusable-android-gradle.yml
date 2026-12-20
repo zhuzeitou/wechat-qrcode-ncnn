@@ -26,6 +26,9 @@ jobs:
           distribution: 'temurin'
           cache: gradle
 
+      - name: Provision Android NDK
+        run: bash setup-ndk.sh
+
       - name: Download Core and JNI
         uses: actions/download-artifact@v8.0.1
         with:

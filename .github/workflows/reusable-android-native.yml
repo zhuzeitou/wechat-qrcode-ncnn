@@ -7,9 +7,6 @@ on:
         description: "The name of the uploaded artifact"
         value: "android-core-libs"
 
-env:
-  ANDROID_NDK_VERSION: "29.0.14206865"
-
 jobs:
   build-abi:
     strategy:
@@ -41,17 +38,12 @@ jobs:
           sudo apt-get install -y ninja-build
 
       - name: Provision Android NDK
-        run: |
-          ndk_home="$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION"
-          if [ ! -f "$ndk_home/build/cmake/android.toolchain.cmake" ]; then
-            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$ANDROID_NDK_VERSION"
-          fi
-          echo "ANDROID_NDK_HOME=$ndk_home" >> "$GITHUB_ENV"
+        run: bash android/setup-ndk.sh
 
       - name: ccache
         uses: hendrikmuhs/ccache-action@v1.2.28
         with:
-          key: ccache-android-native-${{ matrix.abi }}
+          key: ccache-android-native-${{ env.ANDROID_NDK_VERSION }}-${{ matrix.abi }}
 
       - name: Build ${{ matrix.abi }}
         run: |
