@@ -65,7 +65,7 @@ Ref<BitMatrix> Binarizer::getBlackMatrix(ErrorHandler& err_handler) {
 Ref<BitArray> Binarizer::getBlackRow(int y, Ref<BitArray> row, ErrorHandler& err_handler) {
     if (!matrix_) {
         matrix_ = getBlackMatrix(err_handler);
-        if (err_handler.ErrCode()) return Ref<BitArray>();
+        if (err_handler.ErrCode() || !matrix_) return Ref<BitArray>();
     }
 
     matrix_->getRow(y, row);

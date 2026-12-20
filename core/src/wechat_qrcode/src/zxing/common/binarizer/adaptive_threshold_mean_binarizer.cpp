@@ -173,6 +173,13 @@ Ref<BitMatrix> AdaptiveThresholdMeanBinarizer::getBlackMatrix(ErrorHandler& err_
 
 int AdaptiveThresholdMeanBinarizer::binarizeImage(ErrorHandler& err_handler) {
     if (width >= BLOCK_SIZE && height >= BLOCK_SIZE) {
+        const int window = width / 10;
+        const int bs = window + window % 2 - 1;
+        if (bs <= 1) {
+            err_handler = IllegalArgumentErrorHandler("Adaptive threshold window too small.");
+            return -1;
+        }
+
         // A luminance source may materialize a new array on each request.
         const auto gray = getLuminanceSource()->getMatrix();
         if (!gray || static_cast<uint64_t>(gray->size()) < static_cast<uint64_t>(width) * height) {
@@ -183,9 +190,6 @@ int AdaptiveThresholdMeanBinarizer::binarizeImage(ErrorHandler& err_handler) {
         if (err_handler.ErrCode()) return -1;
         const auto* src = reinterpret_cast<const unsigned char*>(gray->data());
         auto* dst = matrix->getPtr();
-        int bs = width / 10;
-        bs = bs + bs % 2 - 1;
-        if (!(bs % 2 == 1 && bs > 1)) return -1;
         adaptiveThresholdGaussianToBitMatrix(src, dst, height, width, bs, Bias);
         if (err_handler.ErrCode()) return -1;
         matrix0_ = matrix;

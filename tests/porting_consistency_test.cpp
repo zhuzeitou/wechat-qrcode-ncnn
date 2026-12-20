@@ -1043,7 +1043,15 @@ void test_small_size_fallback_and_binarizer_immutability() {
         }
     }
 
-    const int sizes[][2] = {{20, 20}, {21, 21}, {24, 24}, {25, 25}, {29, 29}, {30, 30},
+    // The base implementation can return an empty matrix without setting an error.
+    {
+        zxing::Binarizer empty(ImgSource::create(pixels.data(), 40, 40));
+        zxing::ErrorHandler err;
+        CHECK(empty.getBlackRow(0, zxing::Ref<zxing::BitArray>(), err).empty());
+    }
+
+    const int sizes[][2] = {{20, 20}, {21, 21}, {24, 24}, {25, 25}, {26, 40}, {27, 25}, {28, 31},
+                            {29, 29}, {29, 100}, {29, 24}, {30, 25}, {30, 30},
                             {39, 39}, {40, 40}, {41, 41}, {24, 100}, {100, 24}, {39, 100}, {100, 39}};
     for (const auto &[w, h] : sizes) {
         auto input = make_pattern(w, h, Pattern::Checker);
@@ -1055,9 +1063,18 @@ void test_small_size_fallback_and_binarizer_immutability() {
             auto bits = bin->getBlackMatrix(err);
             CHECK(std::memcmp(source->getMatrix()->data(), input.data(), input.size()) == 0);
             const int method = manager.GetCurBinarizer();
-            // The Gaussian kernel is only defined for widths >= 30; smaller windows
-            // still exercise source ownership, including the <25 histogram fallback.
-            if (method != BinarizerMgr::AdaptiveThreshold || w >= 30 || std::min(w, h) < 25) {
+            if (method == BinarizerMgr::AdaptiveThreshold && w >= 25 && w < 30 && h >= 25) {
+                CHECK(err.ErrCode() != 0 && bits.empty());
+                err.Reset();
+                CHECK(bin->getBlackRow(0, zxing::Ref<zxing::BitArray>(), err).empty() && err.ErrCode() != 0);
+
+                // The failed fourth attempt must still be a normal decode miss.
+                DecoderMgr decoder;
+                std::vector<std::string> texts;
+                std::vector<std::vector<cv::Point2f>> points;
+                CHECK(decoder.decodeImage(gray_mat(input, w, h), false, texts, points) == -1);
+                CHECK(texts.empty() && points.empty());
+            } else {
                 CHECK(!err.ErrCode() && bits && bits->getWidth() == w && bits->getHeight() == h);
                 if (method == BinarizerMgr::Hybrid || method == BinarizerMgr::AdaptiveThreshold) {
                     for (int i = 0; i < w * h; ++i) CHECK(bits->getPtr()[i] == (input[i] == 0));
