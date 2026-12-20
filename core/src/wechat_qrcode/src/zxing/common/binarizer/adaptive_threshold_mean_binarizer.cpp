@@ -6,6 +6,7 @@
 // Copyright (C) 2020 THL A29 Limited, a Tencent company. All rights reserved.
 #include "../../../precomp.hpp"
 #include "adaptive_threshold_mean_binarizer.hpp"
+#include <new>
 #ifdef ZZT_QRCODE_ENABLE_PORTING_EVAL_HOOKS
 #include "porting_eval_hooks.h"
 #endif
@@ -14,7 +15,13 @@ using zxing::AdaptiveThresholdMeanBinarizer;
 namespace {
 const int BLOCK_SIZE = 25;
 const int Bias = 10;
-}  // namespace
+constexpr size_t kTileWidth = 256;
+
+#if defined(_MSC_VER) || defined(__GNUC__) || defined(__clang__)
+#define ZZT_RESTRICT __restrict
+#else
+#define ZZT_RESTRICT
+#endif
 
 static std::vector<double> generateGaussianKernel(int kernelSize) {
     double sigma = 0.3 * (((kernelSize - 1) / 2.0) - 1) + 0.8;
@@ -36,72 +43,90 @@ static std::vector<double> generateGaussianKernel(int kernelSize) {
     return kernel;
 }
 
-static void adaptiveThresholdGaussianToBitMatrix(const unsigned char* grayImage,
-                                                 unsigned char* bitMatrix,
-                                                 int rows,
-                                                 int cols,
-                                                 int kernelSize,
-                                                 int bias) {
-    const std::vector<double> kernel = generateGaussianKernel(kernelSize);
-    const int padding = kernelSize / 2;
-    const size_t row_elems = static_cast<size_t>(cols);
-    const size_t total_elems = static_cast<size_t>(rows) * row_elems;
+// Each tap supplies a contiguous span of columns. Spans can overlap or repeat
+// at the border, but never alias the destination. Keep each pixel's tap order.
+template <typename Tap>
+void convolveColumns(double* ZZT_RESTRICT dst, size_t count, const double* ZZT_RESTRICT weights,
+                     int size, Tap tap) {
+    const auto* a = tap(0);
+    const auto* b = tap(1);
+    const auto* c = tap(2);
+    for (size_t x = 0; x < count; ++x)
+        dst[x] = a[x] * weights[0] + b[x] * weights[1] + c[x] * weights[2];
 
-    std::vector<double> padded(row_elems + static_cast<size_t>(2 * padding));
-    std::vector<double> blurred_h(total_elems);
-    std::vector<double> row_blur(row_elems);
-
-    const double* kernel_ptr = kernel.data();
-    double* padded_ptr = padded.data();
-    double* blurred_ptr = blurred_h.data();
-    double* row_blur_ptr = row_blur.data();
-
-    // Horizontal pass with edge-replicated border padding
-    for (int y = 0; y < rows; ++y) {
-        const unsigned char* src_row = grayImage + static_cast<size_t>(y) * row_elems;
-        double* dst_h = blurred_ptr + static_cast<size_t>(y) * row_elems;
-
-        const double first_val = static_cast<double>(src_row[0]);
-        const double last_val = static_cast<double>(src_row[cols - 1]);
-        for (int i = 0; i < padding; ++i) {
-            padded_ptr[i] = first_val;
-        }
-        for (int x = 0; x < cols; ++x) {
-            padded_ptr[padding + x] = static_cast<double>(src_row[x]);
-        }
-        for (int i = 0; i < padding; ++i) {
-            padded_ptr[padding + cols + i] = last_val;
-        }
-
-        for (int x = 0; x < cols; ++x) {
-            double sum = 0.0;
-            const double* window = padded_ptr + x;
-            for (int k = 0; k < kernelSize; ++k) {
-                sum += window[k] * kernel_ptr[k];
-            }
-            dst_h[x] = sum;
+    int k = 3;
+    for (; k <= size - 4; k += 4) {
+        const auto* p0 = tap(k);
+        const auto* p1 = tap(k + 1);
+        const auto* p2 = tap(k + 2);
+        const auto* p3 = tap(k + 3);
+        for (size_t x = 0; x < count; ++x) {
+            double sum = dst[x] + p0[x] * weights[k];
+            sum += p1[x] * weights[k + 1];
+            sum += p2[x] * weights[k + 2];
+            dst[x] = sum + p3[x] * weights[k + 3];
         }
     }
-
-    // Vertical pass in row-major order, summing k=0..kernelSize-1 bottom-to-top to match original
-    for (int y = 0; y < rows; ++y) {
-        std::fill(row_blur_ptr, row_blur_ptr + cols, 0.0);
-        for (int k = 0; k < kernelSize; ++k) {
-            const int sy = std::clamp(y + padding - k, 0, rows - 1);
-            const double w = kernel_ptr[k];
-            const double* src_h = blurred_ptr + static_cast<size_t>(sy) * row_elems;
-            for (int x = 0; x < cols; ++x) {
-                row_blur_ptr[x] += src_h[x] * w;
-            }
-        }
-
-        const unsigned char* src_row = grayImage + static_cast<size_t>(y) * row_elems;
-        unsigned char* dst_row = bitMatrix + static_cast<size_t>(y) * row_elems;
-        for (int x = 0; x < cols; ++x) {
-            dst_row[x] = (static_cast<double>(src_row[x]) > row_blur_ptr[x] - bias) ? 0 : 1;
+    if (k < size) {  // Odd kernel: exactly two taps remain.
+        const auto* p0 = tap(k);
+        const auto* p1 = tap(k + 1);
+        for (size_t x = 0; x < count; ++x) {
+            const double sum = dst[x] + p0[x] * weights[k];
+            dst[x] = sum + p1[x] * weights[k + 1];
         }
     }
 }
+
+void blurHorizontalRow(const unsigned char* ZZT_RESTRICT src, double* ZZT_RESTRICT padded,
+                       double* ZZT_RESTRICT dst, size_t width, const double* weights, int size) {
+    const size_t pad = size / 2;
+    std::fill_n(padded, pad, src[0]);
+    std::copy_n(src, width, padded + pad);
+    std::fill_n(padded + pad + width, pad, src[width - 1]);
+    convolveColumns(dst, width, weights, size, [padded](int k) { return padded + k; });
+}
+
+#undef ZZT_RESTRICT
+
+void adaptiveThresholdGaussianToBitMatrix(const unsigned char* grayImage,
+                                          unsigned char* bitMatrix, int rows, int cols,
+                                          int kernelSize, int bias) {
+    const auto kernel = generateGaussianKernel(kernelSize);
+    const int padding = kernelSize / 2;
+    const size_t width = cols;
+    const int ringRows = std::min(rows, kernelSize);
+    const size_t paddedWidth = width + 2 * padding;
+    const uint64_t elements = paddedWidth + static_cast<uint64_t>(ringRows) * width;
+    if (elements > SIZE_MAX / sizeof(double)) throw std::bad_array_new_length();
+    std::unique_ptr<double[]> scratch(new double[static_cast<size_t>(elements)]);
+    auto* ring = scratch.get() + paddedWidth;
+    const auto row = [=](int sy) { return ring + (sy % ringRows) * width; };
+
+    alignas(32) double blur[kTileWidth];
+    int computed = 0;
+    for (int y = 0; y < rows; ++y) {
+        // The newest horizontal row can only evict one above the live window.
+        const int bottom = y + std::min(padding, rows - 1 - y);
+        for (; computed <= bottom; ++computed) {
+            blurHorizontalRow(grayImage + computed * width, scratch.get(), row(computed),
+                              width, kernel.data(), kernelSize);
+        }
+
+        const auto* src = grayImage + y * width;
+        auto* dst = bitMatrix + y * width;
+        for (size_t start = 0; start < width; start += kTileWidth) {
+            const size_t count = std::min(kTileWidth, width - start);
+            // Accumulate bottom to top, including repeated edge rows.
+            convolveColumns(blur, count, kernel.data(), kernelSize, [&](int k) {
+                const int sy = y + std::clamp(padding - k, -y, rows - 1 - y);
+                return row(sy) + start;
+            });
+            for (size_t x = 0; x < count; ++x)
+                dst[start + x] = src[start + x] > blur[x] - bias ? 0 : 1;
+        }
+    }
+}
+}  // namespace
 
 #ifdef ZZT_QRCODE_ENABLE_PORTING_EVAL_HOOKS
 namespace zzt::qrcode::eval_hooks {
