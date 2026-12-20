@@ -20,6 +20,7 @@
 #include <future>
 #include <initializer_list>
 #include <iostream>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -569,7 +570,69 @@ void test_ssd_bicubic_cache_isolation_and_concurrency() {
     for (auto &worker : workers) worker.get();
 }
 
-void test_ssd_bicubic_log_reentrancy() {
+// Full-image reference: no padding buffers, row reuse, tiling or tap grouping.
+void check_gaussian(const std::vector<unsigned char> &pixels, int w, int h, int size, int bias) {
+    const int radius = size / 2;
+    const double sigma = 0.3 * (radius - 1) + 0.8;
+    std::vector<double> weights(size);
+    double norm = 0;
+    for (int k = 0; k < size; ++k) {
+        const double t = (k - radius) / sigma;
+        weights[k] = std::exp(-0.5 * std::pow(t, 2));
+        norm += weights[k];
+    }
+    for (double &weight : weights) weight /= norm;
+
+    std::vector<double> rows(pixels.size());
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            double sum = 0;
+            for (int k = 0; k < size; ++k)
+                sum += pixels[y * w + std::clamp(x + k - radius, 0, w - 1)] * weights[k];
+            rows[y * w + x] = sum;
+        }
+    }
+    std::vector<unsigned char> got(pixels.size(), 0xff);
+    adaptive_threshold_gaussian(pixels.data(), got.data(), h, w, size, bias);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            double sum = 0;
+            for (int k = 0; k < size; ++k)
+                sum += rows[std::clamp(y + radius - k, 0, h - 1) * w + x] * weights[k];
+            CHECK(got[y * w + x] == (pixels[y * w + x] > sum - bias ? 0 : 1));
+        }
+    }
+}
+
+void test_gaussian_borders_and_concurrency() {
+    const int shapes[][3] = {{1, 1, 3}, {1, 1, 11}, {40, 1, 9}, {1, 40, 9}, {60, 5, 11}, {5, 60, 11},
+                             {255, 25, 25}, {256, 26, 25}, {257, 51, 25}, {320, 67, 31}, {512, 65, 63}};
+    for (const auto &[w, h, size] : shapes) {
+        check_gaussian(make_pattern(w, h, Pattern::Noise), w, h, size, w * h == 1 ? 10 : 0);
+        check_gaussian(make_pattern(w, h, Pattern::Checker), w, h, size, -3);
+        check_gaussian(make_pattern(w, h, Pattern::HorizontalRamp), w, h, size, 1);
+        check_gaussian(make_pattern(w, h, Pattern::VerticalRamp), w, h, size, 1);
+    }
+    check_gaussian({0}, 1, 1, 3, 0);  // Equality is black, not white.
+    std::vector<unsigned char> dots(257 * 47, 255);
+    dots[0] = dots.back() = 0;
+    check_gaussian(dots, 257, 47, 31, 10);
+
+    const int sizes[] = {80, 160, 320, 512, 80, 160, 320};
+    std::array<std::future<void>, 3> workers;
+    for (size_t t = 0; t < workers.size(); ++t) {
+        workers[t] = std::async(std::launch::async, [&, t] {
+            for (size_t i = 0; i < std::size(sizes); ++i) {
+                const int side = sizes[(i + t) % std::size(sizes)];
+                auto pixels = make_pattern(side, side, Pattern::Noise, static_cast<uint32_t>(17 * t + i + 1));
+                check_gaussian(pixels, side, side, side / 10 + (side / 10) % 2 - 1, 10);
+            }
+        });
+    }
+    for (auto &worker : workers) worker.get();
+}
+
+void test_decode_log_reentrancy() {
     struct State {
         zzt_qrcode_detector_h detector;
         const GrayFrame &small, &large;
@@ -580,6 +643,7 @@ void test_ssd_bicubic_log_reentrancy() {
             if (s.fired || event->level != ZZT_QRCODE_LOG_LEVEL_VERBOSE) return;
             s.fired = true;
             try {
+                check_gaussian(make_pattern(81, 57, Pattern::Noise), 81, 57, 7, 10);
                 check_decode(s.detector, s.small, "ZZT-QRCODE-V2-TEST-001");
                 check_decode(s.detector, s.large, "HELLO");
             } catch (...) {
@@ -697,7 +761,7 @@ void test_adaptive_threshold_small_kernels() {
             }
         }
 
-        // Deterministic low-contrast noise and QR: strictly {0,1}, repeatable.
+        // Low-contrast noise and QR against the full-image reference.
         for (bool use_qr : {false, true}) {
             auto img = make_pattern(w, h, Pattern::Noise);
             if (use_qr) {
@@ -705,13 +769,7 @@ void test_adaptive_threshold_small_kernels() {
                 render_qr_onto_canvas(img, w, h, w, gray, kQrV1Hello, 21, offset, offset, module, 4);
             }
             for (auto &pixel : img) pixel = static_cast<unsigned char>(104 + (pixel >> 2));
-            std::vector<unsigned char> out2(total, 0xFF);
-            adaptive_threshold_gaussian(img.data(), out.data(), h, w, bs, 10);
-            adaptive_threshold_gaussian(img.data(), out2.data(), h, w, bs, 10);
-            for (size_t i = 0; i < total; ++i) {
-                CHECK(out[i] == 0 || out[i] == 1);
-            }
-            CHECK(out == out2);
+            check_gaussian(img, w, h, bs, 10);
         }
     }
 }
@@ -1230,7 +1288,8 @@ int main() try {
     test_ssd_bicubic_and_forward_hooks();
     test_ssd_bicubic_reference_parity();
     test_ssd_bicubic_cache_isolation_and_concurrency();
-    test_ssd_bicubic_log_reentrancy();
+    test_decode_log_reentrancy();
+    test_gaussian_borders_and_concurrency();
     test_superscale_sr_boundary_and_bicubic_fallback();
     test_adaptive_threshold_small_kernels();
     test_colored_qr_grayscale_conversion();
