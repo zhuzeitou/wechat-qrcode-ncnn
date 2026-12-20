@@ -6,6 +6,9 @@ on:
       native-artifact-name:
         required: true
         type: string
+      jni-artifact-name:
+        required: true
+        type: string
 
 jobs:
   build-aar:
@@ -29,10 +32,16 @@ jobs:
       - name: Provision Android NDK
         run: bash setup-ndk.sh
 
-      - name: Download Core and JNI
+      - name: Download Core SDK
         uses: actions/download-artifact@v8.0.1
         with:
           name: ${{ inputs.native-artifact-name }}
+          path: android/zzt_qrcode_native/prebuilt
+
+      - name: Download temporary JNI libraries
+        uses: actions/download-artifact@v8.0.1
+        with:
+          name: ${{ inputs.jni-artifact-name }}
           path: android/zzt_qrcode_native/prebuilt
 
       - name: Run Unit Tests
@@ -68,3 +77,10 @@ jobs:
           name: aar-zzt_qrcode_kotlin
           path: android/zzt_qrcode_kotlin/build/outputs/aar/zzt_qrcode_kotlin-release.aar
           if-no-files-found: error
+
+      - name: Clean up temporary JNI libraries
+        if: always()
+        uses: geekyeggo/delete-artifact@v6
+        with:
+          name: ${{ inputs.jni-artifact-name }}
+          useGlob: false

@@ -45,6 +45,7 @@ jobs:
     uses: ./.github/workflows/reusable-android-gradle.yml
     with:
       native-artifact-name: android-core-libs
+      jni-artifact-name: _tmp-android-jni-libs
 
   android-jni-host-tests:
     needs: [linux-build]

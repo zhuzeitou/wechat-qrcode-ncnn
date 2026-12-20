@@ -78,19 +78,30 @@ jobs:
           path: final_install
           merge-multiple: true
 
-      - name: Verify Android libs
+      - name: Verify and separate Core and JNI
         run: |
           for abi in arm64-v8a armeabi-v7a x86 x86_64; do
             test -s "final_install/$abi/lib/libzzt_qrcode.so"
             test -s "final_install/$abi/lib/libzzt_qrcode_jni.so"
             test -s "final_install/$abi/include/zzt_qrcode/qrcode.h"
+            mkdir -p "jni_install/$abi/lib"
+            mv "final_install/$abi/lib/libzzt_qrcode_jni.so" "jni_install/$abi/lib/"
           done
 
-      - name: Upload Native Artifacts
+      - name: Upload Core SDK
         uses: actions/upload-artifact@v6
         with:
           name: android-core-libs
           path: final_install/
+          if-no-files-found: error
+
+      - name: Upload temporary JNI libraries
+        uses: actions/upload-artifact@v6
+        with:
+          name: _tmp-android-jni-libs
+          path: jni_install/
+          if-no-files-found: error
+          retention-days: 1
 
       - name: Cleanup temporary artifacts
         if: always()
