@@ -940,20 +940,7 @@ namespace ZZT.QRCode.Tests
             scheduler.RunAll();
             Assert.AreEqual(5, collector.Count);
             CheckQr(collector[4]);
-
-            var camera = new WebCamTexture(width, height) { videoVerticallyMirrored = true };
-            try
-            {
-                camera.SetPixels32(source.Frame);
-                Assert.AreEqual(QrcodeFrameSubmitResult.Accepted, processor.Submit(camera, region));
-                scheduler.RunAll();
-                Assert.AreEqual(6, collector.Count);
-                CheckQr(collector[5]);
-            }
-            finally
-            {
-                UnityEngine.Object.DestroyImmediate(camera);
-            }
+            AssertPointsMatch(reference.Results[0].Points, collector[4].Results[0].Points, 2f);
         }
 
         private sealed class ResultCollector

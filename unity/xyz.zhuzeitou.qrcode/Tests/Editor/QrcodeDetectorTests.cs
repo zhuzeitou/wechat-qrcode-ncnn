@@ -509,7 +509,7 @@ namespace ZZT.QRCode.Tests
         }
 
         [Test]
-        public void NativeWebCamRoiHonorsMirroringBufferReuseAndPublicOverloads()
+        public void NativeWebCamRoiHonorsMirroringAndBufferReuse()
         {
             using var detector = new QrcodeDetector();
             const int width = 320;
@@ -553,22 +553,6 @@ namespace ZZT.QRCode.Tests
             var ownedResult = WaitResult(detector.DetectAndDecode(source, region));
             CheckQr(ownedResult);
             AssertPointsMatch(mirrorReference.Results[0].Points, ownedResult.Results[0].Points, 2f);
-
-            var camera = new WebCamTexture(width, height) { videoVerticallyMirrored = true };
-            try
-            {
-                camera.SetPixels32(source.Frame);
-                var cameraSync = detector.DetectAndDecodeSync(camera, region);
-                CheckQr(cameraSync);
-                AssertPointsMatch(mirrorReference.Results[0].Points, cameraSync.Results[0].Points, 2f);
-
-                var cameraAsync = detector.DetectAndDecode(camera, region, new Color32[count]);
-                CheckQr(WaitResult(cameraAsync));
-            }
-            finally
-            {
-                UnityEngine.Object.DestroyImmediate(camera);
-            }
         }
 
         [Test]

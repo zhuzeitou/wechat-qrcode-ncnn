@@ -441,17 +441,24 @@ namespace UnityEngine
         public int height { get; }
         public string deviceName { get; }
         public bool isPlaying => _isPlaying && !IsDestroyed;
-        public bool didUpdateThisFrame { get; set; }
-        public bool videoVerticallyMirrored { get; set; }
+        public bool didUpdateThisFrame { get; private set; }
+        public bool videoVerticallyMirrored { get; }
 
         public WebCamTexture(int width, int height, int fps = 30)
+            : this(width, height, null, false)
+        {
+        }
+
+        // Only host tests can supply a synthetic camera frame. Unity exposes read-only camera data.
+        internal WebCamTexture(int width, int height, Color32[] pixels, bool verticallyMirrored)
         {
             this.width = width;
             this.height = height;
             deviceName = "stub-camera";
-            _pixels = width > 0 && height > 0
+            _pixels = pixels ?? (width > 0 && height > 0
                 ? new Color32[checked(width * height)]
-                : Array.Empty<Color32>();
+                : Array.Empty<Color32>());
+            videoVerticallyMirrored = verticallyMirrored;
         }
 
         public WebCamTexture(string deviceName, int width, int height, int fps = 30)
@@ -469,29 +476,6 @@ namespace UnityEngine
         public void Stop()
         {
             _isPlaying = false;
-        }
-
-        public void SetPixels32(Color32[] colors)
-        {
-            if (IsDestroyed)
-            {
-                throw new UnityException("WebCamTexture has been destroyed.");
-            }
-
-            if (colors == null)
-            {
-                throw new ArgumentNullException(nameof(colors));
-            }
-
-            if (colors.Length < _pixels.Length)
-            {
-                throw new ArgumentException(
-                    $"Expected at least {_pixels.Length} pixels for {width}x{height}, got {colors.Length}.",
-                    nameof(colors));
-            }
-
-            Array.Copy(colors, _pixels, _pixels.Length);
-            didUpdateThisFrame = true;
         }
 
         public Color32[] GetPixels32(Color32[] colors = null)

@@ -14,6 +14,7 @@
     <Compile Include="../../unity/xyz.zhuzeitou.qrcode/Runtime/**/*.cs" />
     <Compile Include="../../unity/xyz.zhuzeitou.qrcode/Tests/Editor/**/*.cs" />
     <Compile Include="UnityStubs.cs" />
+    <Compile Include="WebCamTextureTests.cs" />
     <Compile Include="MiniNUnit.cs" />
     <Compile Include="Program.cs" />
   </ItemGroup>
