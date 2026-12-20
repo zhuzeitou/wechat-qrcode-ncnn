@@ -23,6 +23,7 @@
 #include <iterator>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -693,6 +694,86 @@ void check_bicubic_monotonic(const cv::Mat &dst) {
     CHECK(row[dst.cols / 4] < row[(3 * dst.cols) / 4]);
 }
 
+// Evaluate the cubic polynomial at each sample rather than using phase tables.
+// ncnn folds repeated border taps unless either axis is shorter than the kernel.
+struct ReferenceTaps {
+    int index[4];
+    float weight[4];
+};
+
+std::vector<ReferenceTaps> reference_axis_2x(int size, bool fold) {
+    std::vector<ReferenceTaps> axis(2 * size);
+    for (int d = 0; d < 2 * size; ++d) {
+        const double pos = (d + 0.5) / 2 - 0.5;
+        const int base = static_cast<int>(std::floor(pos));
+        double weights[4];
+        bicubic_coeffs(pos - base, weights);
+        auto &t = axis[d];
+        for (int i = 0; i < 4; ++i) {
+            t.index[i] = std::clamp(base + i - 1, 0, size - 1);
+            t.weight[i] = static_cast<float>(weights[i]);
+            if (fold && i && t.index[i] == t.index[i - 1]) {
+                t.weight[i] += t.weight[i - 1];
+                t.weight[i - 1] = 0;
+            }
+        }
+    }
+    return axis;
+}
+
+void check_bicubic_2x(cv::wechat_qrcode::SuperScale &scaler, int w, int h,
+                      std::vector<unsigned char> pixels) {
+    const bool fold = w >= 4 && h >= 4;
+    const auto xs = reference_axis_2x(w, fold);
+    const auto ys = reference_axis_2x(h, fold);
+    std::vector<unsigned char> expected(4 * w * h);
+    for (int y = 0; y < 2 * h; ++y) {
+        for (int x = 0; x < 2 * w; ++x) {
+            float sum = 0;
+            for (int i = 0; i < 4; ++i) {
+                const auto *row = pixels.data() + ys[y].index[i] * w;
+                float horizontal = 0;
+                for (int j = 0; j < 4; ++j)
+                    horizontal += row[xs[x].index[j]] * xs[x].weight[j];
+                sum += horizontal * ys[y].weight[i];
+            }
+            expected[y * 2 * w + x] = static_cast<unsigned char>(std::clamp(sum, 0.f, 255.f));
+        }
+    }
+    const auto dst = scaler.processImageScale(gray_mat(pixels, w, h), 2.f, false);
+    CHECK(!dst.empty() && dst.cols == 2 * w && dst.rows == 2 * h && dst.channels() == 1);
+    CHECK(std::memcmp(dst.data, expected.data(), expected.size()) == 0);
+}
+
+void test_bicubic_2x_parity_and_concurrency() {
+    cv::wechat_qrcode::SuperScale scaler;
+    const int sizes[][2] = {{1, 1}, {2, 2}, {3, 3}, {1, 5}, {5, 1}, {3, 11}, {11, 3}, {4, 4},
+                            {7, 19}, {32, 24}, {160, 160}, {163, 159}, {255, 64}, {256, 64},
+                            {257, 64}, {318, 160}, {320, 240}, {512, 64}};
+    for (const auto &[w, h] : sizes) {
+        for (auto kind : kAllPatterns)
+            check_bicubic_2x(scaler, w, h, make_pattern(w, h, kind));
+        for (unsigned char v : {0, 255})
+            check_bicubic_2x(scaler, w, h, std::vector<unsigned char>(w * h, v));
+    }
+    std::vector<unsigned char> qr(145 * 145, 255);
+    render_qr_onto_canvas(qr, 145, 145, 145, gray, kQrV1Hello, 21, 0, 0, 5, 4);
+    check_bicubic_2x(scaler, 145, 145, std::move(qr));
+    // A vertical partial sum overshoots 256; exact fixed-point arithmetic
+    // would truncate the center sample one gray level below binary32.
+    check_bicubic_2x(scaler, 4, 4, {255, 0, 1, 255, 0, 255, 255, 0,
+                                    214, 0, 7, 253, 242, 254, 0, 254});
+
+    std::array<std::future<void>, 4> workers;
+    for (size_t i = 0; i < workers.size(); ++i) {
+        workers[i] = std::async(std::launch::async, [&, i] {
+            for (int w : {256, 257, 255, 318})
+                check_bicubic_2x(scaler, w, 47, make_pattern(w, 47, Pattern::Noise, 1u + static_cast<uint32_t>(i)));
+        });
+    }
+    for (auto &worker : workers) worker.get();
+}
+
 void test_superscale_sr_boundary_and_bicubic_fallback() {
     cv::wechat_qrcode::SuperScale scaler;
     CHECK(scaler.init() == 0);
@@ -1308,6 +1389,7 @@ int main() try {
     test_decode_log_reentrancy();
     test_gaussian_borders_and_concurrency();
     test_superscale_sr_boundary_and_bicubic_fallback();
+    test_bicubic_2x_parity_and_concurrency();
     test_adaptive_threshold_small_kernels();
     test_colored_qr_grayscale_conversion();
     test_imgsource_storage_and_crop();
