@@ -10,6 +10,8 @@
 #include "zxing/common/binarizer/global_histogram_binarizer.hpp"
 #include "zxing/common/binarizer/fast_window_binarizer.hpp"
 #include "zxing/common/unicomblock.hpp"
+#include "zxing/decodehints.hpp"
+#include "zxing/qrcode/detector/finder_pattern_finder.hpp"
 
 #include <algorithm>
 #include <array>
@@ -21,6 +23,7 @@
 #include <initializer_list>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -1372,6 +1375,151 @@ void test_connected_components() {
     }
 }
 
+using Finder = zxing::qrcode::FinderPatternFinder;
+using Centers = std::vector<zxing::Ref<zxing::qrcode::FinderPattern>>;
+
+struct TestableFinderPatternFinder : Finder {
+    using Finder::Finder;
+    using Finder::findRowSkip;
+    using Finder::hasSkipped_;
+    using Finder::possibleCenters_;
+    using Finder::tryToPushToCenters;
+};
+
+// Reference the original insertion-order search, independent of spatial buckets.
+bool ref_try_to_push(Centers &centers, float y, float x, float size,
+                     Finder::CrossCheckState h, Finder::CrossCheckState v) {
+    for (auto &center : centers) {
+        if (!center->aboutEquals(size, y, x)) continue;
+        auto merged = center->combineEstimate(y, x, size);
+        merged->setHorizontalCheckState(h == Finder::NORMAL ? center->getHorizontalCheckState() : h);
+        merged->setVerticalCheckState(v == Finder::NORMAL ? center->getVerticalCheckState() : v);
+        center = merged;
+        return false;
+    }
+    centers.emplace_back(new zxing::qrcode::FinderPattern(x, y, size));
+    centers.back()->setHorizontalCheckState(h);
+    centers.back()->setVerticalCheckState(v);
+    return true;
+}
+
+struct FinderReplay {
+    zxing::ErrorHandler error;
+    TestableFinderPatternFinder finder;
+    Centers reference;
+
+    explicit FinderReplay(int width = 512, int height = 512)
+        : finder(zxing::Ref<zxing::BitMatrix>(width ? new zxing::BitMatrix(width, height, error)
+                                                    : nullptr),
+                 zxing::Ref<zxing::UnicomBlock>()) {
+        CHECK(!error.ErrCode());
+    }
+
+    void push(float y, float x, float size, Finder::CrossCheckState h = Finder::NORMAL,
+              Finder::CrossCheckState v = Finder::NORMAL) {
+        const bool added = ref_try_to_push(reference, y, x, size, h, v);
+        CHECK(finder.tryToPushToCenters(y, x, size, h, v) == added);
+        CHECK(finder.possibleCenters_.size() == reference.size());
+        for (size_t i = 0; i < reference.size(); ++i) {
+            const auto &a = reference[i], &b = finder.possibleCenters_[i];
+            const float expected[] = {a->getX(), a->getY(), a->getEstimatedModuleSize()};
+            const float actual[] = {b->getX(), b->getY(), b->getEstimatedModuleSize()};
+            CHECK(std::memcmp(expected, actual, sizeof(actual)) == 0);
+            CHECK(a->getCount() == b->getCount());
+            CHECK(a->getHorizontalCheckState() == b->getHorizontalCheckState());
+            CHECK(a->getVerticalCheckState() == b->getVerticalCheckState());
+        }
+    }
+};
+
+void test_finder_pattern_spatial_index() {
+    FinderReplay replay;
+    replay.push(15.8f, 15.8f, 4);
+    replay.push(50, 34, 2);
+    replay.push(50, 37, 2);
+    replay.push(90, 33, 2);
+    replay.push(90, 30, 2);
+    while (replay.reference.size() < 64)
+        replay.push(130, 5.f * replay.reference.size(), 2);
+    replay.push(50, 36, 2);  // Same cell, newer candidate is closer.
+    replay.push(90, 31, 2);  // Earlier candidate in a later cell.
+    CHECK(replay.reference[1]->getCount() == 2 && replay.reference[3]->getCount() == 2);
+    replay.push(19.6f, 19.6f, 4);
+    replay.push(20.5f, 20.5f, 3);  // Query excludes the old cell on both axes.
+    CHECK(replay.reference.front()->getCount() == 3);
+    replay.push(15.8f, 63.8f, 1.5f);
+    replay.push(16.6f, 64.6f, 1.5f);
+    replay.push(17.5f, 65.5f, 1.5f);
+
+    FinderReplay wide(1200000, 1), noImage(0);
+    for (int i = 0; i < 100; ++i) {
+        wide.push(0, 32.f * i + 31, 2);
+        noImage.push(0, 32.f * i + 31, 2);
+    }
+    for (int i = 0; i < 50; ++i) {
+        wide.push(0, 32.f * i + 33, 2);
+        noImage.push(0, 32.f * i + 33, 2);
+    }
+
+    replay.push(-3, 518, 4);
+    replay.push(-2, 519, 3);
+    replay.push(256, 256, 400);
+    replay.push(256, 256, 2);
+    replay.push(256, 256, 2);
+    replay.push(256, 256, -1);
+    for (float f : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
+        replay.push(f, 5, 1);
+        replay.push(5, f, 1);
+        replay.push(5, 5, f);
+    }
+    uint32_t seed = 137;
+    for (int i = 0; i < 600; ++i) {
+        const auto coord = [&] { return (xorshift32(seed) % 32) * 16.f + (i % 7 - 3) * .25f; };
+        const float y = coord(), x = coord();
+        replay.push(y, x, 1.f + xorshift32(seed) % 8, static_cast<Finder::CrossCheckState>(i % 5),
+                    static_cast<Finder::CrossCheckState>(i / 5 % 5));
+    }
+}
+
+void check_dense_finder() {
+    constexpr int w = 360, h = 216;
+    std::vector<unsigned char> pixels(w * h, 255);
+    render_qr_onto_canvas(pixels, w, h, w, gray, kQrV1Hello, 21, 16, 16, 6, 4);
+    // Tile the top-left 7x7 finder alone: 300 independent 1:1:3:1:1 crosses.
+    for (int y = 4; y < 204; y += 10)
+        for (int x = 204; x < 354; x += 10)
+            render_qr_onto_canvas(pixels, w, h, w, gray, kQrV1Hello, 7, x, y, 1, 0);
+
+    std::vector<unsigned char> bits(pixels.size());
+    std::transform(pixels.begin(), pixels.end(), bits.begin(), [](unsigned char p) { return !p; });
+    auto matrix = make_matrix(w, h, bits);
+    zxing::Ref<zxing::UnicomBlock> block(new zxing::UnicomBlock(w, h));
+    block->Init();
+    block->Reset(matrix);
+    zxing::ErrorHandler error;
+    Finder finder(matrix, block);
+    auto infos = finder.find(zxing::DecodeHints(), error);
+    CHECK(!error.ErrCode() && !infos.empty());
+    CHECK(infos.front()->getTopLeft()->getX() == 61 && infos.front()->getTopLeft()->getY() == 61);
+
+    cv::wechat_qrcode::WeChatQRCode detector;
+    auto image = gray_mat(pixels, w, h);
+    std::vector<cv::Mat> points;
+    auto texts = detector.detectAndDecode(image, points);
+    CHECK(texts.size() == 1 && texts[0] == "HELLO");
+    CHECK(points.size() == 1 && points[0].rows == 3 && points[0].cols == 2);
+    const float expected[] = {61, 145, 61, 61, 145, 61};
+    CHECK(std::memcmp(points[0].data, expected, sizeof(expected)) == 0);
+}
+
+void test_dense_finder_concurrency() {
+    FailMaskGuard guard;
+    zzt_qrcode_test_set_model_init_fail_mask(3);  // Scan the full frame, not an SSD crop.
+    std::array<std::future<void>, 4> jobs;
+    for (auto &job : jobs) job = std::async(std::launch::async, check_dense_finder);
+    for (auto &job : jobs) job.get();
+}
+
 void test_zxing_working_memory() {
     test_fast_window_and_inversion();
     test_row_counters();
@@ -1395,6 +1543,8 @@ int main() try {
     test_imgsource_storage_and_crop();
     test_small_size_fallback_and_binarizer_immutability();
     test_zxing_working_memory();
+    test_finder_pattern_spatial_index();
+    test_dense_finder_concurrency();
     std::cout << "All porting consistency tests passed.\n";
     return 0;
 } catch (const std::exception &e) {

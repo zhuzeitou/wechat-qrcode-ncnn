@@ -11,6 +11,9 @@
 #ifndef __ZXING_QRCODE_DETECTOR_FINDER_PATTERN_FINDER_HPP_
 #define __ZXING_QRCODE_DETECTOR_FINDER_PATTERN_FINDER_HPP_
 
+#include <cstddef>
+#include <vector>
+
 #include "../../common/bitmatrix.hpp"
 #include "../../common/counted.hpp"
 #include "../../common/unicomblock.hpp"
@@ -71,7 +74,26 @@ private:
 
     vector<vector<HorizontalCheckedResult> > _horizontalCheckedResult;
 
-    // INI CONFIG
+    // During the two scan passes, indices are stable even when the vector grows.
+    static constexpr size_t kSpatialIndexThreshold = 64;
+    static constexpr int kMinGridCellSize = 16;
+    static constexpr size_t kMaxGridCells = 65536;  // At most 256 KiB of bucket heads.
+    int centerGridCellSize_;
+    int centerGridCols_;
+    int centerGridRows_;
+    std::vector<int> centerGridHeads_;
+    std::vector<int> centerGridNext_;
+
+    bool centerGridActive() const;
+    void resetCenterGrid();
+    bool ensureCenterGrid();
+    int centerGridCol(double x) const;
+    int centerGridRow(double y) const;
+    int centerGridCell(float x, float y) const;
+    void linkCenterInGrid(int index, int cell);
+    void relocateCenterInGrid(int index, int oldCell, int newCell);
+    size_t findMatchingCenterLinear(float centerI, float centerJ, float moduleSize) const;
+    size_t findMatchingCenterIndexed(float centerI, float centerJ, float moduleSize) const;
 
 protected:
     Ref<BitMatrix> image_;

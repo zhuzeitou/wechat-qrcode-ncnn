@@ -13,6 +13,9 @@
 #include "../../common/mathutils.hpp"
 #include "../../decodehints.hpp"
 #include "../../errorhandler.hpp"
+#include <cassert>
+#include <cstdint>
+#include <limits>
 
 using zxing::Ref;
 using zxing::qrcode::FinderPattern;
@@ -305,6 +308,8 @@ std::vector<Ref<FinderPatternInfo>> FinderPatternFinder::find(DecodeHints const&
         }
     }
 
+    // Selection sorts and erases centers, invalidating scan-time indices.
+    resetCenterGrid();
     vector<Ref<FinderPatternInfo>> patternInfos = getPatternInfosFileMode(hints, err_handler);
     if (err_handler.ErrCode()) {
         return std::vector<Ref<FinderPatternInfo>>();
@@ -318,29 +323,153 @@ std::vector<Ref<FinderPatternInfo>> FinderPatternFinder::find(DecodeHints const&
     return patternInfos;
 }
 
+bool FinderPatternFinder::centerGridActive() const {
+    return !centerGridHeads_.empty() && centerGridNext_.size() == possibleCenters_.size();
+}
+
+void FinderPatternFinder::resetCenterGrid() {
+    std::vector<int>().swap(centerGridHeads_);
+    std::vector<int>().swap(centerGridNext_);
+    centerGridCellSize_ = centerGridCols_ = centerGridRows_ = 0;
+}
+
+bool FinderPatternFinder::ensureCenterGrid() {
+    const size_t count = possibleCenters_.size();
+    if (count >= static_cast<size_t>((std::numeric_limits<int>::max)())) {
+        resetCenterGrid();
+        return false;
+    }
+    if (centerGridActive()) return true;
+    if (image_.empty()) return false;
+    const int width = image_->getWidth();
+    const int height = image_->getHeight();
+    if (width <= 0 || height <= 0) return false;
+
+    int cellSize = kMinGridCellSize;
+    for (;;) {
+        const int cols = (width - 1) / cellSize + 1;
+        const int rows = (height - 1) / cellSize + 1;
+        const uint64_t cells = static_cast<uint64_t>(cols) * rows;
+        if (cells <= kMaxGridCells) {
+            centerGridCellSize_ = cellSize;
+            centerGridCols_ = cols;
+            centerGridRows_ = rows;
+            centerGridHeads_.assign(static_cast<size_t>(cells), -1);
+            break;
+        }
+        if (cellSize >= (1 << 29)) return false;
+        cellSize *= 2;
+    }
+    centerGridNext_.resize(count);
+    for (size_t i = 0; i < count; ++i) {
+        const auto& center = possibleCenters_[i];
+        linkCenterInGrid(static_cast<int>(i), centerGridCell(center->getX(), center->getY()));
+    }
+    return true;
+}
+
+int FinderPatternFinder::centerGridCol(double x) const {
+    if (!(x > 0)) return 0;
+    const double col = x / centerGridCellSize_;
+    return col >= centerGridCols_ - 1 ? centerGridCols_ - 1 : static_cast<int>(col);
+}
+
+int FinderPatternFinder::centerGridRow(double y) const {
+    if (!(y > 0)) return 0;
+    const double row = y / centerGridCellSize_;
+    return row >= centerGridRows_ - 1 ? centerGridRows_ - 1 : static_cast<int>(row);
+}
+
+int FinderPatternFinder::centerGridCell(float x, float y) const {
+    return centerGridRow(y) * centerGridCols_ + centerGridCol(x);
+}
+
+void FinderPatternFinder::linkCenterInGrid(int index, int cell) {
+    centerGridNext_[index] = centerGridHeads_[cell];
+    centerGridHeads_[cell] = index;
+}
+
+void FinderPatternFinder::relocateCenterInGrid(int index, int oldCell, int newCell) {
+    int* link = &centerGridHeads_[oldCell];
+    while (*link != -1 && *link != index) link = &centerGridNext_[*link];
+    assert(*link == index);
+    if (*link == index) *link = centerGridNext_[index];
+    linkCenterInGrid(index, newCell);
+}
+
+size_t FinderPatternFinder::findMatchingCenterLinear(float centerI, float centerJ,
+                                                     float moduleSize) const {
+    for (size_t index = 0; index < possibleCenters_.size(); ++index) {
+        if (possibleCenters_[index]->aboutEquals(moduleSize, centerI, centerJ)) return index;
+    }
+    return possibleCenters_.size();
+}
+
+size_t FinderPatternFinder::findMatchingCenterIndexed(float centerI, float centerJ,
+                                                      float moduleSize) const {
+    if (!std::isfinite(centerI) || !std::isfinite(centerJ) || !std::isfinite(moduleSize))
+        return findMatchingCenterLinear(centerI, centerJ, moduleSize);
+    const size_t count = possibleCenters_.size();
+    if (moduleSize < 0) return count;
+
+    // aboutEquals subtracts in float. Round the search window outwards; only
+    // aboutEquals decides membership, including exact module-size boundaries.
+    const double radius = moduleSize + (std::max)(1.0, moduleSize * 1e-6);
+    const int x0 = centerGridCol(centerJ - radius);
+    const int x1 = centerGridCol(centerJ + radius);
+    const int y0 = centerGridRow(centerI - radius);
+    const int y1 = centerGridRow(centerI + radius);
+    if (static_cast<uint64_t>(x1 - x0 + 1) * (y1 - y0 + 1) >= count)
+        return findMatchingCenterLinear(centerI, centerJ, moduleSize);
+
+    // Bucket order differs from insertion order, especially after a move.
+    size_t best = count;
+    for (int y = y0; y <= y1; ++y) {
+        for (int x = x0; x <= x1; ++x) {
+            const int head = centerGridHeads_[y * centerGridCols_ + x];
+            for (int i = head; i != -1; i = centerGridNext_[i]) {
+                if (static_cast<size_t>(i) < best &&
+                    possibleCenters_[i]->aboutEquals(moduleSize, centerI, centerJ)) {
+                    best = i;
+                }
+            }
+        }
+    }
+    return best;
+}
+
 bool FinderPatternFinder::tryToPushToCenters(float centerI, float centerJ,
                                              float estimatedModuleSize,
                                              CrossCheckState horizontalState,
                                              CrossCheckState verticalState) {
-    for (size_t index = 0; index < possibleCenters_.size(); index++) {
-        Ref<FinderPattern> center = possibleCenters_[index];
-        // Look for about the same center and module size:
-        if (center->aboutEquals(estimatedModuleSize, centerI, centerJ)) {
-            possibleCenters_[index] =
-                center->combineEstimate(centerI, centerJ, estimatedModuleSize);
-            possibleCenters_[index]->setHorizontalCheckState(
-                horizontalState == FinderPatternFinder::NORMAL ? center->getHorizontalCheckState()
-                                                               : horizontalState);
-            possibleCenters_[index]->setVerticalCheckState(
-                verticalState == FinderPatternFinder::NORMAL ? center->getVerticalCheckState()
-                                                             : verticalState);
-            return false;
+    const size_t count = possibleCenters_.size();
+    const bool useGrid = count >= kSpatialIndexThreshold && ensureCenterGrid();
+    const size_t index = useGrid ? findMatchingCenterIndexed(centerI, centerJ, estimatedModuleSize)
+                                 : findMatchingCenterLinear(centerI, centerJ, estimatedModuleSize);
+    if (index < count) {
+        const auto& center = possibleCenters_[index];
+        auto merged = center->combineEstimate(centerI, centerJ, estimatedModuleSize);
+        merged->setHorizontalCheckState(
+            horizontalState == NORMAL ? center->getHorizontalCheckState() : horizontalState);
+        merged->setVerticalCheckState(
+            verticalState == NORMAL ? center->getVerticalCheckState() : verticalState);
+        if (useGrid) {
+            const int oldCell = centerGridCell(center->getX(), center->getY());
+            const int newCell = centerGridCell(merged->getX(), merged->getY());
+            if (oldCell != newCell)
+                relocateCenterInGrid(static_cast<int>(index), oldCell, newCell);
         }
+        possibleCenters_[index] = merged;
+        return false;
     }
     Ref<FinderPattern> newPattern(new FinderPattern(centerJ, centerI, estimatedModuleSize));
     newPattern->setHorizontalCheckState(horizontalState);
     newPattern->setVerticalCheckState(verticalState);
     possibleCenters_.push_back(newPattern);
+    if (useGrid) {
+        centerGridNext_.push_back(-1);
+        linkCenterInGrid(static_cast<int>(count), centerGridCell(centerJ, centerI));
+    }
     return true;
 }
 
@@ -1493,6 +1622,9 @@ float FinderPatternFinder::distance(Ref<ResultPoint> p1, Ref<ResultPoint> p2) {
 FinderPatternFinder::FinderPatternFinder(Ref<BitMatrix> image, Ref<UnicomBlock> block)
     : finder_time(0),
       compared_finder_counts(0),
+      centerGridCellSize_(0),
+      centerGridCols_(0),
+      centerGridRows_(0),
       image_(image),
       possibleCenters_(),
       hasSkipped_(false),
