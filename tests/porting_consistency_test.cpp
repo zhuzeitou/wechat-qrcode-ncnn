@@ -1403,10 +1403,40 @@ bool ref_try_to_push(Centers &centers, float y, float x, float size,
     return true;
 }
 
+// Original pair order and comparison boundary, without confirmed-index bounds.
+int ref_find_row_skip(const Centers &centers, int &compared, bool &skipped) {
+    const int count = static_cast<int>(centers.size());
+    if (count <= 1 || count <= compared) return 0;
+    for (int i = 0; i < count - 1; ++i) {
+        const auto &a = centers[i];
+        if (a->getCount() < 2) continue;
+        for (int j = i < compared ? compared : i + 1; j < count; ++j) {
+            const auto &b = centers[j];
+            if (b->getCount() >= 2 &&
+                std::abs(a->getEstimatedModuleSize() - b->getEstimatedModuleSize()) < 1.f) {
+                skipped = true;
+                return static_cast<int>(std::abs(a->getX() - b->getX()) -
+                                        std::abs(a->getY() - b->getY())) / 2;
+            }
+        }
+    }
+    compared = count;
+    return 0;
+}
+
 struct FinderReplay {
     zxing::ErrorHandler error;
     TestableFinderPatternFinder finder;
     Centers reference;
+    int compared = 0;
+    bool skipped = false;
+
+    int skip() {
+        const int expected = ref_find_row_skip(reference, compared, skipped);
+        CHECK(finder.findRowSkip() == expected);
+        CHECK(finder.hasSkipped_ == skipped);
+        return expected;
+    }
 
     explicit FinderReplay(int width = 512, int height = 512)
         : finder(zxing::Ref<zxing::BitMatrix>(width ? new zxing::BitMatrix(width, height, error)
@@ -1481,6 +1511,69 @@ void test_finder_pattern_spatial_index() {
     }
 }
 
+void test_finder_pattern_row_skip() {
+    FinderReplay suffix;
+    CHECK(suffix.skip() == 0);
+    for (int i = 0; i < 200; ++i) {
+        suffix.push(20.f + 20 * (i / 20), 20.f + 20 * (i % 20), 2);
+        CHECK(suffix.skip() == 0);
+    }
+    // These two confirm behind the comparison boundary. A new singleton
+    // cannot make them an eligible pair, even after it confirms in place.
+    suffix.push(20, 20, 2);
+    suffix.push(20, 40, 2);
+    CHECK(suffix.skip() == 0);
+    suffix.push(20, 460, 2);
+    CHECK(suffix.skip() == 0);
+    suffix.push(20, 460, 2);
+    CHECK(suffix.skip() == 0 && !suffix.skipped);
+
+    auto twice = [](FinderReplay &r, float y, float x, float size) {
+        r.push(y, x, size);
+        r.push(y, x, size);
+    };
+    FinderReplay single;
+    single.push(10, 10, 2);
+    twice(single, 10, 50, 2);
+    CHECK(single.skip() == 0);
+    single.push(10, 10, 2);
+    CHECK(single.skip() == 0 && !single.skipped);
+    twice(single, 10, 80, 3);  // Exactly one module apart: still not a pair.
+    CHECK(single.skip() == 0 && !single.skipped);
+    single.push(10, 80, 2);
+    single.push(10, 100, 2);
+    CHECK(single.skip() == 0 && !single.skipped);
+
+    FinderReplay ordered;
+    twice(ordered, 10, 10, 2);
+    CHECK(ordered.skip() == 0);
+    twice(ordered, 11, 54, 2.5f);
+    twice(ordered, 80, 10, 2);
+    CHECK(ordered.skip() == 21 && ordered.skipped);
+    CHECK(ordered.skip() == 21);  // A hit does not consume the pair.
+    FinderReplay negative;
+    twice(negative, 80, 10, 2);
+    twice(negative, 10, 11, 2);
+    CHECK(negative.skip() == -34 && negative.skipped);
+    FinderReplay zero;
+    twice(zero, 10, 10, 2);
+    twice(zero, 30, 30, 2);
+    CHECK(zero.skip() == 0 && zero.skipped);
+
+    for (uint32_t seed : {1u, 742u, 1193u, 22091u}) {
+        FinderReplay r;
+        for (int i = 0; i < 320; ++i) {
+            const int cell = static_cast<int>(xorshift32(seed) % 400);
+            const float y = 16.f * (cell / 20 + 1) - .25f;
+            const float x = 16.f * (cell % 20 + 1) - .25f;
+            const float size = 1.f + (xorshift32(seed) % 12) * .25f;
+            r.push(y, x, size);
+            if (i > 80 && i % 4 == 0) r.push(y + 1, x + 1, size);
+            r.skip();
+        }
+    }
+}
+
 void check_dense_finder() {
     constexpr int w = 360, h = 216;
     std::vector<unsigned char> pixels(w * h, 255);
@@ -1544,6 +1637,7 @@ int main() try {
     test_small_size_fallback_and_binarizer_immutability();
     test_zxing_working_memory();
     test_finder_pattern_spatial_index();
+    test_finder_pattern_row_skip();
     test_dense_finder_concurrency();
     std::cout << "All porting consistency tests passed.\n";
     return 0;

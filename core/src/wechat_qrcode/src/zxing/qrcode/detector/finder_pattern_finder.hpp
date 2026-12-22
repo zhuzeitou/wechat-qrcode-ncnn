@@ -66,6 +66,9 @@ private:
     int finder_time;
     CrossCheckState CURRENT_CHECK_STATE;
     int compared_finder_counts;
+    int firstConfirmedCenter_;
+    int confirmedCenterEnd_;
+    void noteConfirmedCenter(size_t index);
 
     struct HorizontalCheckedResult {
         size_t centerI;

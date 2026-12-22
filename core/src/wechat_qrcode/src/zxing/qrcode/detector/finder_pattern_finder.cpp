@@ -460,12 +460,14 @@ bool FinderPatternFinder::tryToPushToCenters(float centerI, float centerJ,
                 relocateCenterInGrid(static_cast<int>(index), oldCell, newCell);
         }
         possibleCenters_[index] = merged;
+        if (merged->getCount() >= CENTER_QUORUM) noteConfirmedCenter(index);
         return false;
     }
     Ref<FinderPattern> newPattern(new FinderPattern(centerJ, centerI, estimatedModuleSize));
     newPattern->setHorizontalCheckState(horizontalState);
     newPattern->setVerticalCheckState(verticalState);
     possibleCenters_.push_back(newPattern);
+    if (newPattern->getCount() >= CENTER_QUORUM) noteConfirmedCenter(count);
     if (useGrid) {
         centerGridNext_.push_back(-1);
         linkCenterInGrid(static_cast<int>(count), centerGridCell(centerJ, centerI));
@@ -1270,26 +1272,42 @@ bool FinderPatternFinder::handlePossibleCenter(int* stateCount, size_t i, size_t
     return false;
 }
 
+// Counts only increase and centers retain their indices throughout both scans.
+void FinderPatternFinder::noteConfirmedCenter(size_t index) {
+    if (index >= static_cast<size_t>((std::numeric_limits<int>::max)())) return;
+    const int i = static_cast<int>(index);
+    firstConfirmedCenter_ = (std::min)(firstConfirmedCenter_, i);
+    confirmedCenterEnd_ = (std::max)(confirmedCenterEnd_, i + 1);
+}
+
 // return the number of rows we could safely skip during scanning, based on the
 // first two finder patterns that have been located. In some cases their
 // position will allow us to infer that the third pattern must lie below a
 // certain point farther down the image.
 int FinderPatternFinder::findRowSkip() {
-    int max = possibleCenters_.size();
+    const int max = static_cast<int>(possibleCenters_.size());
     if (max <= 1) {
         return 0;
     }
 
     if (max <= compared_finder_counts) return 0;
 
+    // Every eligible pair has i < j and j >= compared_finder_counts. A failed
+    // search consumes even the unconfirmed suffix, but a match must not.
+    const int confirmedEnd = (std::min)(max, confirmedCenterEnd_);
+    if (confirmedEnd <= compared_finder_counts || firstConfirmedCenter_ >= confirmedEnd - 1) {
+        compared_finder_counts = max;
+        return 0;
+    }
+
     Ref<FinderPattern> firstConfirmedCenter, secondConfirmedCenter;
 
-    for (int i = 0; i < max - 1; i++) {
+    for (int i = firstConfirmedCenter_; i < confirmedEnd - 1; i++) {
         firstConfirmedCenter = possibleCenters_[i];
         if (firstConfirmedCenter->getCount() >= CENTER_QUORUM) {
             float firstModuleSize = firstConfirmedCenter->getEstimatedModuleSize();
             int j_start = (i < compared_finder_counts) ? compared_finder_counts : i + 1;
-            for (int j = j_start; j < max; j++) {
+            for (int j = j_start; j < confirmedEnd; j++) {
                 secondConfirmedCenter = possibleCenters_[j];
                 if (secondConfirmedCenter->getCount() >= CENTER_QUORUM) {
                     float secondModuleSize = secondConfirmedCenter->getEstimatedModuleSize();
@@ -1622,6 +1640,8 @@ float FinderPatternFinder::distance(Ref<ResultPoint> p1, Ref<ResultPoint> p2) {
 FinderPatternFinder::FinderPatternFinder(Ref<BitMatrix> image, Ref<UnicomBlock> block)
     : finder_time(0),
       compared_finder_counts(0),
+      firstConfirmedCenter_((std::numeric_limits<int>::max)()),
+      confirmedCenterEnd_(0),
       centerGridCellSize_(0),
       centerGridCols_(0),
       centerGridRows_(0),
