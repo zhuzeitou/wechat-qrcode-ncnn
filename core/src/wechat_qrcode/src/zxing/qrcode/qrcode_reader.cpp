@@ -66,11 +66,15 @@ vector<Ref<Result>> QRCodeReader::decode(Ref<BinaryBitmap> image, DecodeHints hi
     Ref<BitMatrix> imageBitMatrix = image->getBlackMatrix(err_handler);
     if (err_handler.ErrCode() || imageBitMatrix == NULL) return result_list;
 
+    image->m_poUnicomBlock->Init();
+    image->m_poUnicomBlock->Reset(imageBitMatrix);
     vector<Ref<Result>> rst = decodeMore(image, imageBitMatrix, hints, err_handler);
     if (err_handler.ErrCode() || rst.empty()) {
         // black white mirro!!!
         Ref<BitMatrix> invertedMatrix = image->getInvertedMatrix(err_handler);
         if (err_handler.ErrCode() || invertedMatrix == NULL) return result_list;
+        // Reuse the partition discovered for the original polarity.
+        image->m_poUnicomBlock->ResetInverted(invertedMatrix);
         vector<Ref<Result>> tmp_rst = decodeMore(image, invertedMatrix, hints, err_handler);
         if (err_handler.ErrCode() || tmp_rst.empty()) return result_list;
         return tmp_rst;
@@ -85,8 +89,6 @@ vector<Ref<Result>> QRCodeReader::decodeMore(Ref<BinaryBitmap> image, Ref<BitMat
     std::string ept;
     vector<Ref<Result>> result_list;
     if (imageBitMatrix == NULL) return result_list;
-    image->m_poUnicomBlock->Init();
-    image->m_poUnicomBlock->Reset(imageBitMatrix);
 
     for (int tryTimes = 0; tryTimes < 1; tryTimes++) {
         Ref<Detector> detector(new Detector(imageBitMatrix, image->m_poUnicomBlock));

@@ -8,7 +8,6 @@
 #include "unicomblock.hpp"
 
 namespace zxing {
-short UnicomBlock::SEARCH_POS[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
 UnicomBlock::UnicomBlock(int iMaxHeight, int iMaxWidth)
     : m_iHeight(iMaxHeight), m_iWidth(iMaxWidth), m_bInit(false) {}
 
@@ -18,8 +17,6 @@ void UnicomBlock::Init() {
     if (m_bInit) return;
     const size_t pixels = static_cast<size_t>(m_iHeight) * m_iWidth;
     m_vcIndex.resize(pixels);
-    // Only the index needs a sentinel. BFS writes each position before dequeue.
-    m_vcQueue.reset(new int[pixels]);
     m_bInit = true;
 }
 
@@ -27,18 +24,36 @@ void UnicomBlock::Reset(Ref<BitMatrix> poImage) {
     m_poImage = poImage;
     if (componentCount_ != 0) std::fill(m_vcIndex.begin(), m_vcIndex.end(), 0u);
     componentCount_ = 0;
+    inverted_ = false;
+}
+
+void UnicomBlock::ResetInverted(Ref<BitMatrix> poImage) {
+    // Complementing all bits preserves the partition, but not query order.
+    m_poImage = poImage;
+    inverted_ = true;
+    invertedCount_ = 0;
 }
 
 unsigned int UnicomBlock::componentIndex(int y, int x) {
     const int pos = y * m_iWidth + x;
-    if (!m_vcIndex[pos]) Bfs(y, x);
-    return m_vcIndex[pos];
+    if (!m_vcIndex[pos]) Discover(y, x);
+    const unsigned int index = m_vcIndex[pos];
+    // Any getter is a first touch in inverted polarity too: assign the
+    // inverse ID now so its order matches first-access order.
+    if (inverted_) {
+        ComponentInfo &info = component(index);
+        if (!info.inverseId) info.inverseId = ++invertedCount_;
+    }
+    return index;
 }
 
 unsigned short UnicomBlock::GetUnicomBlockIndex(int y, int x) {
     if (y >= m_iHeight || x >= m_iWidth) return 0;
-    // Preserve the reader's 16-bit IDs, but never truncate a metadata lookup.
-    return static_cast<unsigned short>(componentIndex(y, x));
+    // Preserve the reader's 16-bit IDs (wrapping at 65536), but never
+    // truncate a metadata lookup. In inverted polarity the public ID is
+    // the inverse ID; metadata still resolves through the original index.
+    const unsigned int index = componentIndex(y, x);
+    return static_cast<unsigned short>(inverted_ ? component(index).inverseId : index);
 }
 
 int UnicomBlock::GetUnicomBlockSize(int y, int x) {
@@ -62,56 +77,54 @@ int UnicomBlock::GetMaxPoint(int y, int x, int &iMaxY, int &iMaxX) {
     return 0;
 }
 
-void UnicomBlock::Bfs(int y, int x) {
+void UnicomBlock::Discover(int y, int x) {
     if (componentCount_ == pages_.size() * kPageSize) {
         const auto count = std::min(kPageSize, m_vcIndex.size() - componentCount_);
         pages_.push_back(std::unique_ptr<ComponentInfo[]>(new ComponentInfo[count]));
     }
     const unsigned int index = ++componentCount_;
 
-    int iFront = 0;
-    int iTail = 0;
-    int iCount = 1;
+    const int width = m_poImage->getWidth();
+    const int height = m_poImage->getHeight();
+    const auto* bits = m_poImage->getPtr();
+    const bool value = bits[y * width + x] != 0;
+    int count = 0;
+    int minX = x, minY = y, maxX = x, maxY = y;
 
-    int iMaxX = x, iMaxY = y;
-    int iMinX = x, iMinY = y;
+    // A run is labelled in full before being pushed. An unlabelled seed
+    // therefore belongs to a wholly unlabelled run, even at a branch.
+    const auto labelRun = [&](int row, int seed) {
+        const auto* pixels = bits + row * width;
+        int left = seed, right = seed;
+        while (left > 0 && (pixels[left - 1] != 0) == value) --left;
+        while (right + 1 < width && (pixels[right + 1] != 0) == value) ++right;
+        auto* labels = m_vcIndex.data() + row * m_iWidth;
+        std::fill(labels + left, labels + right + 1, index);
+        count += right - left + 1;
+        minX = std::min(minX, left);
+        maxX = std::max(maxX, right);
+        minY = std::min(minY, row);
+        maxY = std::max(maxY, row);
+        liveSpans_.push_back({row, left, right});
+        return right;
+    };
 
-    const bool bValue = (m_poImage->get(x, y) != (unsigned char)0);
-
-    m_vcIndex[y * m_iWidth + x] = index;
-    m_vcQueue[iTail++] = y << 16 | x;
-
-    while (iFront < iTail) {
-        int iNode = m_vcQueue[iFront++];
-        int iX = iNode & (0xFFFF);
-        int iY = iNode >> 16;
-        iMaxX = max(iX, iMaxX);
-        iMaxY = max(iY, iMaxY);
-        iMinX = min(iX, iMinX);
-        iMinY = min(iY, iMinY);
-
-        iCount++;
-
-        for (int i = 0; i < 4; ++i) {
-            const int iNextX = iX + SEARCH_POS[i][0], iNextY = iY + SEARCH_POS[i][1];
-            const int iPosition = iNextY * m_iWidth + iNextX;
-
-            if (iPosition >= 0 && iPosition < int(m_vcIndex.size()) && 0 == m_vcIndex[iPosition]) {
-                if (iNextX < 0 || iNextX >= m_poImage->getWidth() || iNextY < 0 ||
-                    iNextY >= m_poImage->getHeight() ||
-                    bValue != (m_poImage->get(iNextX, iNextY) != (unsigned char)0))
-                    continue;
-
-                m_vcIndex[iPosition] = index;
-                m_vcQueue[iTail++] = iNextY << 16 | iNextX;
+    labelRun(y, x);
+    while (!liveSpans_.empty()) {
+        const Span span = liveSpans_.back();
+        liveSpans_.pop_back();
+        for (int row : {span.y - 1, span.y + 1}) {
+            if (row < 0 || row >= height) continue;
+            const auto* pixels = bits + row * width;
+            const auto* labels = m_vcIndex.data() + row * m_iWidth;
+            for (int col = span.x0; col <= span.x1; ++col) {
+                if (!labels[col] && (pixels[col] != 0) == value)
+                    col = labelRun(row, col);
             }
         }
     }
 
-    if (iCount >= (1 << 16) - 1) iCount = 0xFFFF;
-
-    const int iMinCombine = iMinY << 16 | iMinX;
-    const int iMaxCombine = iMaxY << 16 | iMaxX;
-    component(index) = {iCount, iMinCombine, iMaxCombine};
+    // The historical size includes an extra pixel and saturates at 65535.
+    component(index) = {std::min(count, 65534) + 1, minY << 16 | minX, maxY << 16 | maxX, 0u};
 }
 }  // namespace zxing

@@ -618,6 +618,19 @@ void test_gaussian_borders_and_concurrency() {
         check_gaussian(make_pattern(w, h, Pattern::VerticalRamp), w, h, size, 1);
     }
     check_gaussian({0}, 1, 1, 3, 0);  // Equality is black, not white.
+    check_gaussian({0, 0, 0}, 3, 1, 3, 0);
+    // Odd widths just past the 256-wide SIMD tile (1-wide tail, two tiles plus
+    // tail), with rows < K so the ring buffer never fills, at bias zero.
+    check_gaussian(make_pattern(257, 3, Pattern::Noise), 257, 3, 31, 0);
+    check_gaussian(make_pattern(513, 2, Pattern::Checker), 513, 2, 25, 0);
+    check_gaussian(make_pattern(255, 4, Pattern::Noise), 255, 4, 31, 1);
+    // Near-threshold: a lone impulse on a flat field straddles the threshold.
+    {
+        std::vector<unsigned char> impulse(257 * 3, 128);
+        impulse[257 + 128] = 255;
+        impulse[257 + 129] = 0;
+        check_gaussian(impulse, 257, 3, 31, 0);
+    }
     std::vector<unsigned char> dots(257 * 47, 255);
     dots[0] = dots.back() = 0;
     check_gaussian(dots, 257, 47, 31, 10);
@@ -1365,6 +1378,15 @@ void test_connected_components() {
         int lo_y = -1, lo_x = -1, hi_y = -1, hi_x = -1;
         CHECK(ub.GetMinPoint(259, 259, lo_y, lo_x) == 0 && lo_y == 259 && lo_x == 259);
         CHECK(ub.GetMaxPoint(259, 259, hi_y, hi_x) == 0 && hi_y == 259 && hi_x == 259);
+        // Visit the complement in reverse order, including inverse ID 65536
+        // (public ID zero). Its metadata must still use the full original ID.
+        zxing::ErrorHandler err;
+        ub.ResetInverted(big->createInverted(err));
+        CHECK(!err.ErrCode());
+        for (int pos = 260 * 260 - 1; pos >= 0; --pos) {
+            const int y = pos / 260, x = pos % 260;
+            check_comp(ub, y, x, static_cast<unsigned short>(260 * 260 - pos), 2, y, x, y, x);
+        }
         // Single 67600-pixel component: size caps at 0xFFFF.
         auto ones = make_matrix(260, 260, std::vector<unsigned char>(260 * 260, 1));
         ub.Reset(ones);
@@ -1372,6 +1394,47 @@ void test_connected_components() {
         CHECK(ub.GetUnicomBlockSize(0, 0) == 0xFFFF);
         CHECK(ub.GetMinPoint(0, 0, lo_y, lo_x) == 0 && lo_y == 0 && lo_x == 0);
         CHECK(ub.GetMaxPoint(0, 0, hi_y, hi_x) == 0 && hi_y == 259 && hi_x == 259);
+    }
+    {
+        // The middle run joins three teeth on each side. The right column
+        // is a separate component. All nonzero bytes have the same polarity.
+        auto mat = make_matrix(7, 3, {  1, 0, 1,   0, 1, 0, 255,
+                                      255, 7, 1, 255, 1, 0, 255,
+                                        1, 0, 1,   0, 1, 0,   0});
+        zxing::ErrorHandler err;
+        auto inverse = mat->createInverted(err);
+        CHECK(!err.ErrCode());
+        zxing::UnicomBlock ub(3, 7);
+        ub.Init();
+        for (int pass = 0; pass < 2; ++pass) {
+            ub.Reset(mat);
+            check_comp(ub, 0, 2, 1, 12, 0, 0, 2, 4);
+            check_comp(ub, 2, 0, 1, 12, 0, 0, 2, 4);
+            check_comp(ub, 0, 6, 2, 3, 0, 6, 1, 6);
+
+            // Interleave reused and unseen components. Bounds and size
+            // queries must consume IDs even before the first index query.
+            ub.ResetInverted(inverse);
+            int y, x;
+            CHECK(ub.GetMaxPoint(1, 6, y, x) == 0 && y == 1 && x == 6);
+            CHECK(ub.GetUnicomBlockSize(2, 6) == 5);
+            CHECK(ub.GetMinPoint(0, 1, y, x) == 0 && y == 0 && x == 1);
+            check_comp(ub, 2, 4, 4, 12, 0, 0, 2, 4);
+            check_comp(ub, 0, 6, 1, 3, 0, 6, 1, 6);
+            check_comp(ub, 0, 5, 2, 5, 0, 5, 2, 6);
+            check_comp(ub, 0, 1, 3, 2, 0, 1, 0, 1);
+        }
+    }
+    {
+        zxing::UnicomBlock row(1, 5), col(5, 1);
+        row.Init();
+        col.Init();
+        row.Reset(make_matrix(5, 1, {255, 1, 2, 0, 1}));
+        col.Reset(make_matrix(1, 5, {255, 1, 2, 0, 1}));
+        check_comp(row, 0, 1, 1, 4, 0, 0, 0, 2);
+        check_comp(col, 1, 0, 1, 4, 0, 0, 2, 0);
+        check_comp(row, 0, 4, 2, 2, 0, 4, 0, 4);
+        check_comp(col, 4, 0, 2, 2, 4, 0, 4, 0);
     }
 }
 
@@ -1586,7 +1649,7 @@ void check_dense_finder() {
     std::vector<unsigned char> bits(pixels.size());
     std::transform(pixels.begin(), pixels.end(), bits.begin(), [](unsigned char p) { return !p; });
     auto matrix = make_matrix(w, h, bits);
-    zxing::Ref<zxing::UnicomBlock> block(new zxing::UnicomBlock(w, h));
+    zxing::Ref<zxing::UnicomBlock> block(new zxing::UnicomBlock(h, w));
     block->Init();
     block->Reset(matrix);
     zxing::ErrorHandler error;

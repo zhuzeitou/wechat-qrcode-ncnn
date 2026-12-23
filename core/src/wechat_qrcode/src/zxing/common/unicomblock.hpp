@@ -19,6 +19,11 @@ public:
 
     void Init();
     void Reset(Ref<BitMatrix> poImage);
+    // Switch once, after Reset(original), to its exact binary complement.
+    // Inverting preserves equality of neighbouring pixels, so the discovered
+    // partition is reused unchanged; only inverse IDs are reassigned in
+    // first-access order (see componentIndex).
+    void ResetInverted(Ref<BitMatrix> poImage);
 
     unsigned short GetUnicomBlockIndex(int y, int x);
 
@@ -28,12 +33,19 @@ public:
     int GetMaxPoint(int y, int x, int &iMaxY, int &iMaxX);
 
 private:
-    void Bfs(int y, int x);
+    void Discover(int y, int x);
     unsigned int componentIndex(int y, int x);
     struct ComponentInfo {
         int count;
         int minPoint;
         int maxPoint;
+        // ID assigned on first access after ResetInverted; zeroed on discovery.
+        unsigned int inverseId;
+    };
+    struct Span {
+        int y;
+        int x0;
+        int x1;  // inclusive
     };
 
     int m_iHeight;
@@ -50,8 +62,10 @@ private:
         const size_t offset = index - 1;
         return pages_[offset / kPageSize][offset % kPageSize];
     }
-    std::unique_ptr<int[]> m_vcQueue;
-    static short SEARCH_POS[4][2];
+    // Reused LIFO stack of live spans for Discover; capacity persists.
+    std::vector<Span> liveSpans_;
+    bool inverted_ = false;
+    unsigned int invertedCount_ = 0;
 
     Ref<BitMatrix> m_poImage;
 };

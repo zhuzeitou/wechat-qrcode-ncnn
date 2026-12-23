@@ -78,10 +78,11 @@ public:
     vector<Ref<Result>> decode(Ref<BinaryBitmap> image) override;
     vector<Ref<Result>> decode(Ref<BinaryBitmap> image, DecodeHints hints) override;
 
-    vector<Ref<Result>> decodeMore(Ref<BinaryBitmap> image, Ref<BitMatrix> imageBitMatrix,
-                           DecodeHints hints, ErrorHandler& err_handler);
-
 private:
+    // decode() prepares the component cache for this matrix's polarity.
+    vector<Ref<Result>> decodeMore(Ref<BinaryBitmap> image, Ref<BitMatrix> imageBitMatrix,
+                                   DecodeHints hints, ErrorHandler& err_handler);
+
     QBAR_QRCODE_DETECT_INFO possibleQrcodeInfo_;
 
 protected:

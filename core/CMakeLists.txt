@@ -83,6 +83,36 @@ if (NOT TARGET ncnn)
     endif()
 endif()
 
+# Probe the target compiler rather than the host CPU (cross and universal builds).
+# Keep the optimized kernel outside the source glob and the baseline LTO unit.
+function(zzt_configure_gaussian)
+    if (MSVC)
+        set(flags /arch:AVX2 /fp:precise)
+    elseif (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        set(flags -mavx2 -mno-fma -ffp-contract=off)
+    else ()
+        return()
+    endif ()
+
+    include(CheckCXXSourceCompiles)
+    string(JOIN " " CMAKE_REQUIRED_FLAGS ${flags})
+    set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+    check_cxx_source_compiles("
+        #if !defined(__AVX2__) || defined(_M_ARM64EC)
+        #error Not an AVX2 target
+        #endif
+        int main() { return 0; }" ZZT_CAN_BUILD_GAUSSIAN_AVX2)
+    if (ZZT_CAN_BUILD_GAUSSIAN_AVX2)
+        add_library(zzt_gaussian_avx2 STATIC src/simd/gaussian_avx2.cpp)
+        set_target_properties(zzt_gaussian_avx2 PROPERTIES
+                POSITION_INDEPENDENT_CODE ON INTERPROCEDURAL_OPTIMIZATION FALSE
+                CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+        target_compile_options(zzt_gaussian_avx2 PRIVATE ${flags})
+        target_compile_definitions(zzt_gaussian_avx2 PUBLIC ZZT_HAVE_GAUSSIAN_AVX2=1)
+    endif ()
+endfunction()
+zzt_configure_gaussian()
+
 file(GLOB_RECURSE wechat_qrcode_srcs src/wechat_qrcode/src/*.cpp)
 
 add_library(zzt_qrcode SHARED
@@ -113,6 +143,9 @@ target_compile_definitions(zzt_qrcode PRIVATE DETECT_USE_OPT_MODEL)
 target_compile_definitions(zzt_qrcode PRIVATE SR_USE_OPT_MODEL)
 
 target_link_libraries(zzt_qrcode PRIVATE ncnn)
+if (TARGET zzt_gaussian_avx2)
+    target_link_libraries(zzt_qrcode PRIVATE zzt_gaussian_avx2)
+endif ()
 
 if ((WIN32 AND NOT MSVC) OR APPLE)
     target_link_libraries(zzt_qrcode PRIVATE iconv)
